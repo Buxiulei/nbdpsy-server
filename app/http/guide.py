@@ -266,6 +266,18 @@ CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 CHANGELOG_ENTRIES = [
     {
         "date": "2026-08-16",
+        "title": "热修:笔记删除自 0.24.3 起全部崩,已恢复",
+        "kind": "fix",
+        "summary": "2026-08-13(0.24.3)起所有删除请求都以「删除任务异常:name 'payload' "
+                   "is not defined」失败——接线层 NameError,报错发生在任何浏览器动作之前,"
+                   "无半删副作用。若你这几天有删除单收到该文案,原样重发即可。",
+        "endpoints": [
+            "/api/accounts/{account_id}/note-deletions",
+            "/api/note-deletions/{deletion_id}",
+        ],
+    },
+    {
+        "date": "2026-08-16",
         "title": "发布笔记支持 @ 账号:缺省自动 @人文薯/心理薯/薯队长",
         "kind": "feature",
         "summary": "POST /api/publish-jobs 新增 mentions 数组字段:不传=默认 @ 三个官方号,"

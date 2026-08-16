@@ -112,7 +112,8 @@ async def execute(account_id: int, payload: dict) -> dict:
         async with account_locks.get(account_id):
             async with browser_slot():
                 result = await asyncio.to_thread(
-                    _delete_sync, account_id, cookies, title, count
+                    _delete_sync, account_id, cookies, title, count,
+                    bool((payload or {}).get("allow_ambiguous")),
                 )
         if deletion_id:
             await _finalize(
@@ -136,7 +137,8 @@ async def execute(account_id: int, payload: dict) -> dict:
         return {"error": f"删除任务异常:{exc}"}
 
 
-def _delete_sync(account_id: int, cookies: list[dict], title: str, count: int) -> dict:
+def _delete_sync(account_id: int, cookies: list[dict], title: str, count: int,
+                 allow_ambiguous: bool = False) -> dict:
     """同一线程内:建 SyncClient → start → 按标题删除 → stop 收尾(finally 防泄漏)。"""
     # 删除要在笔记管理页悬停/点击真实卡片,保留图片渲染(block_images 会缺封面影响布局)
     client = SyncClient(account_id, cookies)
@@ -145,7 +147,7 @@ def _delete_sync(account_id: int, cookies: list[dict], title: str, count: int) -
         if not start.get("success"):
             raise NoteDeleteError(f"browser_start_failed: {start.get('error')}")
         return delete_notes_by_title(client.page, account_id, title, count,
-            allow_ambiguous=bool((payload or {}).get("allow_ambiguous")))
+                                     allow_ambiguous=allow_ambiguous)
     finally:
         client.stop()
 
