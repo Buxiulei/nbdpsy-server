@@ -2,17 +2,24 @@
 
 分层与话题(#tag)一一对应,因为机制同构:
 - 判据层 ``app/browser/mention_dropdown.py``:JS 只枚举浮层,挑哪一项全在 Python 里判,
-  所以**不需要真浏览器**就能测死"锚定编辑器""精确名优先""官方标记优先"。
+  所以手写 payload 就能测死"锚定编辑器""昵称逐字相等""官方标记只断平手"。
   (对照 tests/test_topic_dropdown.py 之于 topic_dropdown.py。)
-- 编排层 ``step6b_add_mentions``:守接线 —— 采集 JS → 判据 → 取证 → 回删,以及
+- 编排层 ``step6b_add_mentions``:守接线 —— 采集 JS → 判据 → 取证 → 回删/清场,以及
   "单个 @ 失败不阻断其余、也不阻断发布"。替身沿用 tests/test_publish_logic.py 的
   ``_TopicPage`` / ``_TopicHuman`` 手法。
+- 契约层:manifest 必须把 mentions_failed 的**全部** reason 说清楚(漏一个码 = 调用方
+  漏一种处置)。
 - REST 层:默认三薯注入 / 显式覆盖 / 显式空关闭 三种入参各自落库成什么。
+
+**手写 payload 测不到采集 JS 本身**(它对 DOM 结构没有牙),那一层归
+``tests/test_mention_dropdown_realdom.py`` —— 真 chromium 灌真 DOM,守的是"候选必须
+收口成行":山寨行内的查询词高亮片段逐字等于目标昵称,按后代逐个成候选就会点中假号。
 
 为什么"官方标记优先"只是**平手裁决**而不是准入门槛:@ 错山寨号既白蹭又丢人,但"哪个
 class 表示红V"在真号 DOM 上**尚未取证**(本功能不做真号验证,上线后由运营首发验证)。
-所以决定性判据是**昵称精确相等**,官方标记只在"两条候选昵称一模一样"时才拿来断平手 ——
-猜错了也退化回"按出现顺序取第一条",不会比没有它更糟。
+所以决定性判据是**昵称逐字相等**,官方标记只在"两条候选昵称一模一样"时才拿来断平手 ——
+猜错了也退化回"按出现顺序取第一条",不会比没有它更糟。反过来说,**平手裁决绝不能发生在
+名字不同的候选之间**:山寨企业号往往真的带认证标记,那样排序会主动把假号排到第一。
 """
 
 import json
@@ -86,14 +93,55 @@ def test_mention_official_badge_breaks_the_tie():
     assert out["y"] == 980.0
 
 
-def test_mention_matches_first_segment_when_row_carries_extra_text():
-    """整行带小红书号等后缀时,按**首段**精确相等命中(首段仍是精确相等,不是前缀)。"""
+def test_mention_strips_xhs_id_suffix_before_comparing():
+    """整行带「小红书号:…」尾段时,剥掉尾段后剩余整段精确相等才算命中。"""
     layer = _mention_layer([("薯队长 小红书号:12345", True), ("薯队长助手 小红书号:9", False)])
 
     out = select_mention_option({"layers": [layer]}, "薯队长", editor_rect=_EDITOR_RECT)
 
     assert out["success"] is True
     assert out["matched"] == "薯队长 小红书号:12345"
+
+
+def test_mention_multiword_nickname_is_not_truncated_to_first_segment():
+    """反向:昵称**本身带空格**时必须能匹配上。
+
+    取首段那套判据在这里恒空 —— 「A B」的首段只有「A」,两轮全落空,回执报
+    ``mention_no_exact_match``,反过来误导调用方"平台没这个号",而号明明就在下拉里。
+    """
+    layer = _mention_layer([("人文薯 の日常 小红书号:7", False), ("别的号", False)])
+
+    out = select_mention_option(
+        {"layers": [layer]}, "人文薯 の日常", editor_rect=_EDITOR_RECT
+    )
+
+    assert out["success"] is True
+    assert out["matched"] == "人文薯 の日常 小红书号:7"
+
+
+def test_mention_multiword_lookalike_does_not_capture_short_target():
+    """正向:目标「人文薯」绝不能命中「人文薯 の日常」——取首段那套判据恰好会中招。"""
+    layer = _mention_layer([("人文薯 の日常 小红书号:7", True)])
+
+    out = select_mention_option({"layers": [layer]}, "人文薯", editor_rect=_EDITOR_RECT)
+
+    assert out["success"] is False
+    assert out["reason"] == "mention_no_exact_match"
+
+
+def test_mention_official_badge_never_promotes_a_lookalike_across_rows():
+    """官方标记只在**逐字同名**的候选之间断平手,绝不把带标记的山寨号抬到真号前面。
+
+    山寨企业号往往**真的**带认证标记(企业号也是认证号),若排序发生在"名字不同"的
+    候选之间,这条裁决就比没有它更糟 —— 它会主动把假号排到第一。
+    """
+    layer = _mention_layer([("人文薯官方旗舰 小红书号:1", True), ("人文薯", False)])
+
+    out = select_mention_option({"layers": [layer]}, "人文薯", editor_rect=_EDITOR_RECT)
+
+    assert out["success"] is True
+    assert out["matched"] == "人文薯"      # 带认证标记的山寨号根本不该进候选
+    assert out["official"] is False
 
 
 def test_mention_dropdown_anchored_to_editor_rejects_preview_panel():
@@ -288,6 +336,68 @@ def test_step6b_skips_mentions_when_body_near_abs_limit():
     assert human.typed == [], "被闸掉就一个字都不该打进正文"
 
 
+def test_residual_typed_len_measures_what_actually_landed():
+    """回删长度按正文实际残留量算:全落算全长,落一半算一半,一个没落算 0。"""
+    from app.browser.atomic_tasks import residual_typed_len
+
+    assert residual_typed_len("正文内容 @人文薯", " @人文薯") == 5
+    assert residual_typed_len("正文内容 @人文", " @人文薯") == 4   # 逐字敲到一半抛错
+    assert residual_typed_len("正文内容", " @人文薯") == 0        # 一个字都没落
+    assert residual_typed_len("", " @人文薯") == 0
+
+
+def test_step6b_exception_midflight_cleans_up_the_bare_text():
+    """**在飞时抛异常必须清场**:关浮层 + 回删已敲进去的裸文本,绝不让它随发布带出去。
+
+    异常点选在"敲完字、还没选中/回删"之间(采集 evaluate 抛错就是真实形态:click 超时、
+    bounding_box 打到 detached handle 同理)。只记账不清场的话,正文尾巴上挂着
+    「 @人文薯」跟着 step7 发出去,正好违背本步自己声明的「绝不留裸文本」。
+    """
+    def _collect(_name):
+        raise RuntimeError("evaluate 挂了")
+
+    out, page, human = _run_step6b(_collect, ["人文薯", "心理薯"])
+
+    # 不阻断发布,两个都如实记账
+    assert out["success"] is True
+    assert out["mentions_applied"] == []
+    assert [f["mention"] for f in out["mentions_failed"]] == ["人文薯", "心理薯"]
+    assert out["mentions_failed"][0]["reason"].startswith("exception:")
+    # 清场:先 Escape 关浮层,再按实际残留长度回删(" @人文薯" = 5 键)
+    assert human.typed == [" @人文薯"], "只敲了第一个就抛了"
+    assert page.keys[0] == "Escape", "浮层没关,step7 点发布可能被它盖住"
+    assert page.keys.count("Backspace") == len(" @人文薯")
+
+
+def test_step6b_exception_before_typing_deletes_nothing():
+    """异常发生在**敲字之前**(比如找框那一步炸了):一下 Backspace 都不许按。
+
+    盲删会啃掉正文本身 —— 正文比一个 @ 值钱得多。
+    """
+    from app.browser.atomic_tasks import XHSPublishAtomicTasks
+
+    page = _MentionPage(lambda _n: {"layers": []})
+    tasks = XHSPublishAtomicTasks.__new__(XHSPublishAtomicTasks)
+    tasks.page = page
+    tasks.human = _MentionHuman(page)
+    tasks.current_step = 0
+    tasks.enable_debug = False
+    tasks.job_tag = ""
+    tasks.screenshot_dir = "/tmp"
+    monkey = type(page).query_selector
+    type(page).query_selector = lambda self, sel: (_ for _ in ()).throw(
+        RuntimeError("页面没了")
+    )
+    try:
+        out = tasks.step6b_add_mentions(["人文薯"])
+    finally:
+        type(page).query_selector = monkey
+
+    assert out["success"] is True
+    assert out["mentions_failed"][0]["reason"].startswith("exception:")
+    assert page.keys == [], "没敲过字就不该按任何键"
+
+
 def test_step6b_empty_mentions_is_a_clean_noop():
     """显式空:不找正文框、不打字、不点击,干干净净什么都不做。"""
     out, _page, human = _run_step6b(lambda _n: {"layers": []}, [])
@@ -297,7 +407,46 @@ def test_step6b_empty_mentions_is_a_clean_noop():
 
 
 # =============================================================================
-# 四、接线:publish_note 调 step6b、publish_once 把结果抬进 applied 回显
+# 四、契约:manifest 必须把 mentions_failed 的**全部** reason 说清楚
+# =============================================================================
+
+
+def test_manifest_documents_every_mention_failure_reason():
+    """manifest 是接口的一部分:调用方按它写分支,漏一个码就漏一种处置。
+
+    上一版宣称"码一律 mention_ 前缀"却只列了 4 个 —— 复用话题族的
+    ``content_box_not_found`` / ``content_box_focus_failed``(逐字同名、无前缀)和
+    ``exception: …`` 兜底全没提,那句"一律带前缀"本身还是错的。
+    """
+    from app.browser.mention_dropdown import MENTION_FAILURE_REASONS
+    from app.http.publish_rest import MANIFEST_ENTRIES
+
+    status_entry = next(
+        e for e in MANIFEST_ENTRIES
+        if e["method"] == "GET" and e["path"] == "/api/publish-jobs/{job_id}"
+    )
+    doc = status_entry["returns"] + status_entry["notes"]
+
+    missing = [r for r in MENTION_FAILURE_REASONS if r not in doc]
+    assert not missing, f"manifest 漏了这些 reason: {missing}"
+    assert "exception:" in doc, "自由文本兜底也要说"
+
+
+def test_manifest_declares_the_mentions_request_field():
+    """建任务端点必须声明 mentions 及其三态语义(省略 / 显式列表 / 显式空)。"""
+    from app.http.publish_rest import MANIFEST_ENTRIES
+
+    create = next(
+        e for e in MANIFEST_ENTRIES
+        if e["method"] == "POST" and e["path"] == "/api/publish-jobs"
+    )
+    assert "mentions" in create["params"]
+    for shu in ("人文薯", "心理薯", "薯队长"):
+        assert shu in create["params"]["mentions"]
+
+
+# =============================================================================
+# 五、接线:publish_note 调 step6b、publish_once 把结果抬进 applied 回显
 # =============================================================================
 
 
@@ -394,7 +543,7 @@ def test_publish_once_echoes_mentions_requested_applied_failed(monkeypatch):
 
 
 # =============================================================================
-# 五、config 默认值
+# 六、config 默认值
 # =============================================================================
 
 
@@ -405,8 +554,23 @@ def test_default_mentions_parses_to_three_shu():
     assert Settings(PUBLISH_DEFAULT_MENTIONS="").default_mentions == []
 
 
+def test_default_mentions_accepts_full_width_comma():
+    """全角「,」照样分隔:这一行填的是中文昵称,运营在中文输入法下必然踩。
+
+    不归一的话整串糊成一个假昵称,三个 @ 一个不落全失败,且回执只报
+    mention_no_exact_match —— 看不出根因其实在配置里。
+    """
+    assert Settings(
+        PUBLISH_DEFAULT_MENTIONS="人文薯，心理薯，薯队长"
+    ).default_mentions == ["人文薯", "心理薯", "薯队长"]
+    # 全半角混用也收
+    assert Settings(
+        PUBLISH_DEFAULT_MENTIONS="人文薯，心理薯,薯队长"
+    ).default_mentions == ["人文薯", "心理薯", "薯队长"]
+
+
 # =============================================================================
-# 六、REST:mentions 三态(默认 / 覆盖 / 关闭)落库成什么
+# 七、REST:mentions 三态(默认 / 覆盖 / 关闭)落库成什么
 # =============================================================================
 
 

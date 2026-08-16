@@ -223,6 +223,21 @@ def mention_failure_detail(name: str, option_pos: Optional[Dict[str, Any]],
     return detail
 
 
+def residual_typed_len(editor_tail: str, typed: str) -> int:
+    """正文尾巴上还挂着多少个刚敲进去的字符 —— 取 ``typed`` 中被正文尾部命中的最长前缀长度。
+
+    异常清场要回删,但**不能按 typed 全长盲删**:``type_text`` 半途抛错时只落了一部分
+    (拟人化是逐字敲的),盲删 5 下会把正文本身啃掉 4 个字,而正文比一个 @ 值钱得多。
+    按前缀量:全落了返回全长,落了一半返回一半,一个没落返回 0(那就一下都不删)。
+    """
+    if not typed or not editor_tail:
+        return 0
+    for n in range(len(typed), 0, -1):
+        if editor_tail.endswith(typed[:n]):
+            return n
+    return 0
+
+
 def read_editor_length(content_el) -> Optional[int]:
     """回读正文框当前内容的**字符数**;读不到返回 None(与"读到 0"严格区分)。
 
@@ -2258,6 +2273,34 @@ class XHSPublishAtomicTasks:
 
     # ==================== 步骤6b: 正文末尾 @ 账号 ====================
 
+    def _cleanup_inflight_mention(self, content_el, typed: str) -> None:
+        """异常清场:关掉联想浮层 + 回删**正文里实际残留**的那截 @ 文本。
+
+        为什么不是"记账就够了":异常若发生在 ``type_text`` 之后、选中/回删之前
+        (``evaluate`` 抛错 / ``click`` 超时 / ``bounding_box`` 打到 detached handle),
+        正文尾巴上就留着一串裸文本「 @名字」,随 step7 一起发出去 —— 正好违背本步自己
+        声明的「绝不留裸文本」,而且浮层还开着,step7 点发布时可能被它盖住。
+
+        回删长度按 ``residual_typed_len`` 从正文回读现算,不按 typed 全长盲删(理由见那)。
+        全程 best-effort:清场本身再抛异常也只记一行日志 —— 它是补救,不该反过来变成新故障。
+        """
+        if not typed:
+            return
+        try:
+            self.page.keyboard.press("Escape")
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"   清场 Escape 异常(忽略): {exc}")
+        n = residual_typed_len(read_editor_tail(content_el), typed) if content_el else 0
+        if not n:
+            logger.info("   清场:正文尾巴没有残留的 @ 文本,不回删")
+            return
+        try:
+            for _ in range(n):
+                self.page.keyboard.press("Backspace")
+            logger.info(f"   清场:回删正文尾部残留的 @ 文本 {n} 字")
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"   清场回删异常(忽略): {exc}")
+
     def step6b_add_mentions(self, mentions: Optional[List[str]] = None) -> Dict[str, Any]:
         """步骤6b: 在正文末尾 @ 指定账号(默认三薯,蹭小红书官方运营号流量)。
 
@@ -2290,6 +2333,10 @@ class XHSPublishAtomicTasks:
 
         def _fail_rest(reason: str, pending: List[str]) -> None:
             mentions_failed.extend({"mention": n, "reason": reason} for n in pending)
+
+        # 在 try 之外先立住:异常清场要用它们,而异常可能发生在赋值之前
+        content_el = None
+        in_flight = ""   # 刚敲进正文、还没被选中或回删的那一段(异常清场按它回删)
 
         try:
             content_el = self._find_content_box()
@@ -2329,6 +2376,8 @@ class XHSPublishAtomicTasks:
             logger.info(f"6b.1 下拉精选流 @ 账号: {accepted}")
             for idx, name in enumerate(accepted):
                 typed = mention_text(name)
+                # 先登记再敲:type_text 自己半途抛错时,已落地的那半截也得能被清掉
+                in_flight = typed
                 self.human.type_text(None, typed, click_first=False)
                 logger.info(f"   [{idx+1}/{len(accepted)}] 输入 @: {typed.strip()}")
                 self.human.wait(1.5, 2.5, context="等待 @ 下拉")
@@ -2378,13 +2427,18 @@ class XHSPublishAtomicTasks:
                             self.page.keyboard.press("Backspace")
                     except Exception as _be:  # noqa: BLE001
                         logger.info(f"   回删 @ 异常: {_be}")
+                # 这一个已经有归宿(选中了 / 回删了),不再算在飞
+                in_flight = ""
                 self.human.wait(0.8, 1.5, context="@ 处理")
             logger.info(f"✓ @ 提及完成: {len(mentions_applied)}/{len(accepted)} 个")
             return {"success": True, "mentions_applied": mentions_applied,
                     "mentions_failed": mentions_failed}
 
         except Exception as e:  # noqa: BLE001 — @ 提及绝不阻断发布
-            logger.warning(f"@ 提及失败({e}),跳过不阻断发布")
+            logger.warning(f"@ 提及失败({e}),清场后跳过不阻断发布")
+            # 只记账不清场是不够的:在飞的那截裸文本会随 step7 一起发出去,浮层还可能
+            # 盖住发布按钮。清自己的场 —— 话题侧的同病属存量,本分支不动。
+            self._cleanup_inflight_mention(content_el, in_flight)
             done = set(mentions_applied) | {f["mention"] for f in mentions_failed}
             _fail_rest(f"exception: {e}"[:80], [n for n in names if n not in done])
             return {"success": True, "mentions_applied": mentions_applied,

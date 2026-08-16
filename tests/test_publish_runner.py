@@ -101,6 +101,70 @@ async def test_runner_materializes_images_and_cleans_workdir(
         assert (await s.get(PublishJob, job_id)).status == "published"
 
 
+async def test_runner_threads_mentions_from_job_to_publish_once(
+    db_factory, monkeypatch, tmp_path
+):
+    """runner 把 ``mentions_json`` 原样透传给拟人层;NULL(老任务)= 不 @。
+
+    为什么单独守一条:``app/publish/scheduler.py`` 里那行透传是**这条路径唯一的接线点**,
+    误删之后全套件照样绿、@ 只是静默不生效 —— 正是"参数被静默丢弃"那一类,而这一类在
+    话题上已经让运营白删过一篇笔记(2026-08-03)。account_worker 那条路径由
+    tests/test_account_worker.py::test_publish_passes_mentions_from_job_and_null_means_no_mention
+    对称守住。
+    """
+    from app.publish import scheduler as scheduler_mod
+
+    monkeypatch.setattr(scheduler_mod.settings, "UPLOAD_DIR", str(tmp_path))
+    _patch_dewatermark(monkeypatch)
+    monkeypatch.setattr(
+        scheduler_mod, "materialize_images", lambda images, workdir: []
+    )
+
+    # 两条任务分属两个账号:同号连发会被冷却闸顺延,第二条根本跑不到拟人层
+    async def _make_account(name):
+        async with db_factory() as s:
+            acc = XhsAccount(name=name)
+            s.add(acc)
+            await s.commit()
+            return acc.id
+
+    async def _make(account_id, mentions_json):
+        async with db_factory() as s:
+            job = PublishJob(
+                account_id=account_id, title="T", content="C",
+                images_json="[]", topics_json="[]", status="pending",
+                mentions_json=mentions_json,
+            )
+            s.add(job)
+            await s.commit()
+            return job.id
+
+    with_mentions = await _make(
+        await _make_account("acc-a"), json.dumps(["人文薯", "心理薯"], ensure_ascii=False)
+    )
+    legacy = await _make(await _make_account("acc-b"), None)  # 本功能上线前建的任务
+
+    seen = []
+
+    def fake_publish_once(
+        acc_id, cookies, title, content, image_paths, topics, components=None,
+        video_path=None, cover_path=None, audio_path=None, podcast_collection=None,
+        mentions=None,
+    ):
+        seen.append(mentions)
+        from app.browser.sync_client import PublishResult
+        return PublishResult(success=True, note_url="https://xhs/ok")
+
+    monkeypatch.setattr(scheduler_mod.sync_client, "publish_once", fake_publish_once)
+
+    scheduler = PublishScheduler(db_factory)
+    runner = make_publish_runner(db_factory, scheduler, AccountLocks())
+    await runner(with_mentions)
+    await runner(legacy)
+
+    assert seen == [["人文薯", "心理薯"], []]
+
+
 async def test_runner_dewatermark_failure_aborts_publish(db_factory, monkeypatch, tmp_path):
     """闸拦下(回滚位同款 fail-closed):任一张去水印失败 → publish_once 不被调用,job 排重试。"""
     from app.publish import scheduler as scheduler_mod

@@ -396,8 +396,15 @@ class Settings(BaseSettings):
 
     @property
     def default_mentions(self) -> list[str]:
-        """把逗号分隔的默认 @ 账号字符串解析为昵称列表(空段丢弃)。"""
-        return [x.strip() for x in self.PUBLISH_DEFAULT_MENTIONS.split(",") if x.strip()]
+        """把逗号分隔的默认 @ 账号字符串解析为昵称列表(空段丢弃)。
+
+        分隔前把全角「,」归一成半角:这一行填的是**中文昵称**,运营在中文输入法下敲逗号
+        十有八九是全角,不归一的话整串会糊成一个假昵称「人文薯,心理薯,薯队长」——
+        它当然匹配不到任何号,于是三个 @ 一个不落全失败,而且是**静默**的
+        (回执只会说 mention_no_exact_match,看不出根因在配置里)。
+        """
+        raw = (self.PUBLISH_DEFAULT_MENTIONS or "").replace("，", ",")
+        return [x.strip() for x in raw.split(",") if x.strip()]
 
 
 settings = Settings()

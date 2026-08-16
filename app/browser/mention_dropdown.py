@@ -12,8 +12,19 @@
 **① 昵称精确相等,没有前缀/包含的降级档。** 话题允许"完整 tagName 开头 + 剩余不是汉字"
 的第二轮(剩余是浏览量统计文案),@ 不行:``人文薯官方`` / ``人文薯er`` 这类山寨号在
 小红书上遍地都是,前缀匹配等于把流量和体面一起送给假号。**没有精确同名项就宁可不 @**
-(调用方那侧的处置是回删整段、照常发布)。唯一的归一化是"整行文案"与"首段文案"两轮:
-下拉行常常是「昵称 小红书号:12345」,首段仍是精确相等,不是前缀。
+(调用方那侧的处置是回删整段、照常发布)。
+
+比对的**对象是行容器的完整归一文本**,不是任意后代节点的文本 —— 这条是被审出来的血:
+采集若按 ``querySelectorAll('div,li,a,span,p')`` 把每个嵌套后代独立成候选,山寨行内的
+**查询词高亮片段** ``<span>人文薯</span>`` 会以"整行文案 == 昵称"命中,而它的中心坐标
+落在**山寨号那一行**上 —— 判据看着最严,点下去正中假号。故采集端先把候选收口成"行"
+(见 ``rowOf``),一行只出一个候选、坐标取整行中心。
+
+比对的**规则是"剥掉『小红书号:…』尾段后剩余整段 == 昵称"**,而不是"首段 == 昵称"。
+首段截断在两个方向上都是错的:正向,目标「人文薯」会命中「人文薯 の日常 小红书号:x」
+(首段恰好相等 = 换个写法的前缀匹配);反向,昵称**本身带空格**(「A B」)时首段永远只有
+「A」,两轮全空,恒报 ``mention_no_exact_match`` 还反过来误导调用方"平台没这个号"。
+剥尾段则两个方向都对:前者剩「人文薯 の日常」≠「人文薯」,后者剩「A B」== 「A B」。
 
 **② 官方认证标记只做平手裁决,绝不做准入门槛。** 老板要的是别 @ 到山寨号,最强的
 保证是①;而"哪个 class / 哪张图表示红V"在真号 DOM 上**尚未取证**(本功能不做真号验证)。
@@ -32,11 +43,17 @@ reason 三态与话题一一对应,理由也一样 —— "没弹出来"和"没�
 - ``mention_no_exact_match``:浮层弹了、里面有选项、就是没有同名的那个号。只有这一个
   才是"这个号 @ 不到",调用方据此换名字才有意义。
 
-三个码一律带 ``mention_`` 前缀,与话题那族(``topic_*``)分开:两族的语义近似但**处置不
-同**(话题失败换个词就行,@ 失败换名字可能压根没有那个号),错误码注册表按族管理,同名
-共用会把两种处置糊成一种。
+本模块产出的这三个码带 ``mention_`` 前缀,与话题那族分开:语义近似但**处置不同**
+(话题失败换个词就行,@ 失败可能压根没有那个号),同名共用会把两种处置糊成一种。
+
+⚠️ 但**别把"@ 的码一律带前缀"当成契约**:``mentions_failed`` 里还会出现调用方
+(``step6b_add_mentions``)自己产的码,其中 ``content_box_not_found`` /
+``content_box_focus_failed`` **故意与话题路径逐字同名** —— 那两件事在两条路径上原因、
+取证、处置完全一样,同一件事不该有两个码。全集见 ``MENTION_FAILURE_REASONS``,
+manifest 按它逐条核对(测试守住)。
 """
 
+import re
 from typing import Any, Dict, List, Optional
 
 from app.browser.topic_dropdown import (
@@ -48,6 +65,24 @@ from app.browser.topic_dropdown import (
 
 # 单条候选文案长于它就不是一行用户(下拉行 = 昵称 [+ 小红书号]),与话题同阈值
 MAX_MENTION_TEXT = 50
+
+# ``mentions_failed[].reason`` 的**全集**(自由文本的 ``exception: …`` 除外),分两族:
+# 前 5 个是 @ 独有的,带 ``mention_`` 前缀;后 2 个**与话题路径同码同处置**,故意不加
+# 前缀 —— 同一件事(正文框没找到 / 点不进去)不该有两个码,注册表里也只该有一条。
+#
+# 它不是给代码读的枚举(判据里照旧写字面量,读起来才直白),而是**契约的单一来源**:
+# tests/test_publish_mentions.py 拿它逐条核对 manifest 有没有漏写。上一版 manifest 就
+# 宣称"码一律 mention_ 前缀"却只列了 4 个,把复用话题族的那两个和 exception 兜底全漏了,
+# 调用方按 manifest 写的分支处理必然漏判(审查确认项 M4)。
+MENTION_FAILURE_REASONS = (
+    "mention_no_exact_match",
+    "mention_dropdown_not_shown",
+    "mention_dropdown_not_found",
+    "mention_body_limit_exceeded",
+    "mention_editor_length_unknown",
+    "content_box_not_found",
+    "content_box_focus_failed",
+)
 # 取证里带回多少候选文案 / 多少个被拒层的 class(与话题同口径)
 MAX_CANDIDATES = 10
 MAX_REJECTED_CLASSES = 5
@@ -59,13 +94,17 @@ OFFICIAL_HINTS = (
     "官方", "认证", "企业号", "品牌号",
 )
 
-# 浮层采集 JS:**只枚举,不判断**。相对 COLLECT_LAYERS_JS 的唯一增量是给每个可点行多带
-# 一个 ``official`` 布尔 —— 话题行没有认证标记这回事,不值得为它去动已在生产上跑稳的
-# 话题采集脚本(改共用脚本 = 让话题跟着 @ 一起承担回归风险)。
+# 浮层采集 JS:**只枚举,不判断**。相对 COLLECT_LAYERS_JS 有两处增量,都是 @ 特有的:
 #
-# ``official`` 怎么算:标记图标通常是昵称的**兄弟节点**而不是子节点,所以从命中行往上
-# 取一层"行容器"(``closest('li')`` 兜底 ``parentElement``)再扫它的子树。同一行里的
-# 每个子项都会被标成 True —— 无所谓,它只在同名平手时才被读到。
+# ① **候选收口成"行"**:话题那边一个候选就是一行文字,拆不拆无所谓;@ 的一行是
+#    「头像 + 昵称 + 小红书号 + 可能的认证图标」的复合结构,按后代逐个成候选会让
+#    **山寨行内的查询词高亮片段**(``<span>人文薯</span>``)以"整行 == 昵称"命中,
+#    坐标却落在山寨号那一行 —— 判据看着最严,点下去正中假号。故先用 ``rowOf`` 把
+#    候选归到行容器上,同一行只出一个候选、坐标取整行中心。
+# ② **每行多带一个 ``official`` 布尔**:话题行没有认证标记这回事。
+#
+# 两处增量都不值得去动已在生产上跑稳的话题采集脚本(改共用脚本 = 让话题跟着 @ 一起
+# 承担回归风险),故本模块另起一份。
 COLLECT_MENTION_LAYERS_JS = r"""
 (name) => {
     const HINTS = OFFICIAL_HINTS_JSON;
@@ -75,8 +114,8 @@ COLLECT_MENTION_LAYERS_JS = r"""
         if (!c) return '';
         return typeof c === 'string' ? c : (c.baseVal || '');
     };
-    const officialOf = (item) => {
-        const row = (item.closest && item.closest('li')) || item.parentElement || item;
+    // 认证标记通常是昵称的**兄弟节点**而非子节点,所以扫的是整行子树
+    const officialOf = (row) => {
         let hay = clsOf(row);
         for (const n of row.querySelectorAll('*')) {
             hay += ' ' + clsOf(n)
@@ -87,6 +126,15 @@ COLLECT_MENTION_LAYERS_JS = r"""
         }
         hay = hay.toLowerCase();
         return HINTS.some((h) => hay.includes(h));
+    };
+    // 候选节点 → 它所属的"行":优先 li(平台下拉多是 ul>li),否则取**这一层的直接子元素**
+    // 里包含它的那个祖先。两条都落空(候选就是层自己)才退回节点本身。
+    const rowOf = (layer, node) => {
+        const li = node.closest && node.closest('li');
+        if (li && layer.contains(li) && li !== layer) return li;
+        let n = node;
+        while (n && n.parentElement && n.parentElement !== layer) n = n.parentElement;
+        return (n && n.parentElement === layer) ? n : node;
     };
     const layers = [];
     for (const el of document.querySelectorAll('*')) {
@@ -99,16 +147,23 @@ COLLECT_MENTION_LAYERS_JS = r"""
         if (rect.width > 800 || rect.height > 600) continue;
         if (rect.width < 10 || rect.height < 10) continue;
         const items = [];
-        for (const item of el.querySelectorAll('div, li, a, span, p')) {
-            const t = (item.innerText || '').trim().replace(/\s+/g, ' ');
+        const seenRows = new Set();
+        for (const node of el.querySelectorAll('div, li, a, span, p')) {
+            if (!(node.innerText || '').trim()) continue;
+            const row = rowOf(el, node);
+            if (seenRows.has(row)) continue;
+            seenRows.add(row);
+            const t = (row.innerText || '').trim().replace(/\s+/g, ' ');
+            // 60 是取证的余量,匹配判据仍是 ≤50。行比话题行高(头像那一列),
+            // 故高度上限从 80 放到 140;再高就不是一行了,是包裹容器。
             if (!t || t.length > 60) continue;
-            const r = item.getBoundingClientRect();
-            if (r.width <= 5 || r.height <= 5 || r.height >= 80) continue;
+            const r = row.getBoundingClientRect();
+            if (r.width <= 5 || r.height <= 5 || r.height >= 140) continue;
             items.push({
                 text: t,
                 x: r.x + r.width / 2,
                 y: r.y + r.height / 2,
-                official: officialOf(item),
+                official: officialOf(row),
             });
             if (items.length >= MAX_ITEMS) break;
         }
@@ -132,10 +187,19 @@ COLLECT_MENTION_LAYERS_JS = r"""
 )
 
 
-def _name_of(text: str, whole_row: bool) -> str:
-    """把一条候选文案归一成"待比对的昵称":整行,或首段(空格前那截)。"""
-    t = (text or "").strip()
-    return t if whole_row else t.split(" ", 1)[0].strip()
+# 下拉行常带的尾段:「昵称 小红书号:12345」。剥它**不是**按空格切首段 —— 首段截断在
+# 两个方向都出错(正向命中「人文薯 の日常」,反向让带空格的昵称永远匹配不上),详见模块
+# docstring。只剥这一种**已知**尾段:没见过的后缀宁可留着让比对失败(报"没这个号"、
+# 回删、照常发布),也不瞎剥出一个更短的串去撞上别人的昵称。
+_ROW_LABEL_SUFFIX_RE = re.compile(r"[\s　]*小红书号[\s　]*[:：]?[\s　]*\S*$")
+
+
+def row_nickname(text: str) -> str:
+    """把一行下拉文案归一成**待比对的昵称**:剥掉「小红书号:…」尾段后的剩余整段。
+
+    昵称内部的空格原样保留(「A B」还是「A B」),这正是它比"取首段"对的地方。
+    """
+    return _ROW_LABEL_SUFFIX_RE.sub("", (text or "").strip()).strip()
 
 
 def _forensics(layer: Optional[Dict[str, Any]], layers: List[Dict[str, Any]],
@@ -181,27 +245,28 @@ def select_mention_option(payload: Optional[Dict[str, Any]], name: str,
         ok = is_anchored_to_editor(layer, editor_rect) if editor_rect else bool(layer.get("items"))
         (accepted if ok else rejected).append(layer)
 
-    # 两轮:整行精确相等 → 首段精确相等。**每轮内**带官方标记的优先(平手裁决);
-    # 标记相同则按枚举顺序取第一条(sort 稳定)。
+    # 单轮**唯一**判据:行昵称(剥掉「小红书号:…」尾段)与目标逐字相等。没有第二档 ——
+    # 前缀/包含/首段截断三种降级档都被证明会命中山寨号(详见模块 docstring)。
+    # 命中多条(平台确有重名)才用官方标记断平手;标记相同按枚举顺序取第一条(sort 稳定)。
+    # 平手裁决只在**已经全部逐字同名**的候选之间发生,所以标记猜错也换不来一个山寨号。
     if target:
-        for whole_row in (True, False):
-            hits = [
-                item
-                for layer in accepted
-                for item in (layer.get("items") or [])
-                if 0 < len((item.get("text") or "").strip()) <= MAX_MENTION_TEXT
-                and _name_of(item.get("text", ""), whole_row) == target
-            ]
-            if hits:
-                hits.sort(key=lambda it: 0 if it.get("official") else 1)
-                best = hits[0]
-                return {
-                    "success": True,
-                    "x": best.get("x"),
-                    "y": best.get("y"),
-                    "matched": (best.get("text") or "").strip(),
-                    "official": bool(best.get("official")),
-                }
+        hits = [
+            item
+            for layer in accepted
+            for item in (layer.get("items") or [])
+            if 0 < len((item.get("text") or "").strip()) <= MAX_MENTION_TEXT
+            and row_nickname(item.get("text", "")) == target
+        ]
+        if hits:
+            hits.sort(key=lambda it: 0 if it.get("official") else 1)
+            best = hits[0]
+            return {
+                "success": True,
+                "x": best.get("x"),
+                "y": best.get("y"),
+                "matched": (best.get("text") or "").strip(),
+                "official": bool(best.get("official")),
+            }
 
     with_items = [ly for ly in accepted if (ly.get("items") or [])]
     if not layers:
