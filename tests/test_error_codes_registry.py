@@ -31,9 +31,43 @@ _SELF = "error_codes.py"
 # 而它是个真码。放宽后实测只多收它这一个(176 → 177),没有引入误伤。
 _CODE_PAT = re.compile(r'''["']([a-z][a-z0-9_]{3,60}):''')
 
+# 形态二:**结构化 reason**——码不写在 ``"码: 现场"`` 串里,而是单独赋给 reason
+# 字段/形参。只认冒号的形态一对整族这样的码是瞎的:``topic_dropdown_not_shown`` /
+# ``comment_entry_detached`` / ``content_box_not_found`` 等 13 个真码一直在仓里,
+# 守卫一次都没看见过——"新码不入册即红"这句话对它们从来没生效。
+_CODE = r'''([a-z][a-z0-9_]{3,60})'''
+_STRUCTURED_PATS = (
+    # reason = "码" / reason, focus = "码"(元组解包)/ {"reason": "码"}
+    re.compile(r'''\breason\b["'\]\s,\w]*[:=]\s*["']''' + _CODE + r'''["']'''),
+    # _fail_rest("码", pending) —— 把同一个码记给剩下所有目标的批量记账帮手
+    re.compile(r'''_fail_rest\(\s*["']''' + _CODE + r'''["']'''),
+)
+
 # 显式豁免:扫描出来但**不是**错误码的字符串(正则误伤)。
 # 加条目必须写清为什么不是码——这个清单越长,说明扫描口径越该修,而不是越该豁免。
-EXEMPT: dict[str, str] = {}
+EXEMPT: dict[str, str] = {
+    "no_textarea": "JS 取证块 _TEXTAREA_READY_JS 的内部子原因,拼在 "
+                   "``comment_input_not_ready:`` 后面出去,自己从来不是码。",
+    "zero_rect": "同 no_textarea:_TEXTAREA_READY_JS 的内部子原因,"
+                 "只作为 comment_input_not_ready 的现场文案出现。",
+}
+
+# 注册表里有、扫描器**看不见**的码。这是 test_every_registered_code_exists_in_repo
+# 的白名单,每条必须写清属于哪一类,且**只有这两类**配得上:
+#   ① 码是 f-string 拼出来的,仓里根本没有静态字面量可扫(wall 族);
+#   ② 预登记的待合并分支码——发射点在别的分支上,合车后从这里删掉。
+# 它削弱的是"幽灵码"那道闸,所以宁短勿长:想不清属于哪一类,就别往表里加那个码。
+_UNSCANNABLE: dict[str, str] = {
+    "wall": "① note_comments_read 里是裸 error=\"wall\",无下划线、无冒号,两道过滤都拦。",
+    "wall_scan_qr": "① 发射形态是 f\"wall_{kind}: …\",花括号断掉字面量。",
+    "wall_rate_limit": "① 同上,f\"wall_{kind}: …\" / f\"wall_{wall['wall_type']}: …\"。",
+    "wall_unknown": "① 同上,f-string 拼接。",
+    "mention_dropdown_not_shown": "② 预登记:发射点在 feature/publish-mentions。",
+    "mention_dropdown_not_found": "② 预登记:发射点在 feature/publish-mentions。",
+    "mention_no_exact_match": "② 预登记:发射点在 feature/publish-mentions。",
+    "mention_body_limit_exceeded": "② 预登记:发射点在 feature/publish-mentions。",
+    "mention_editor_length_unknown": "② 预登记:发射点在 feature/publish-mentions。",
+}
 
 # 强制入册的前缀:引用/封面/笔记三族是本周两次误导的案发区,不许有漏网的。
 _MANDATORY_PREFIXES = ("quote_", "cover_", "note_")
@@ -62,13 +96,14 @@ def _scan_repo_codes() -> dict[str, list[str]]:
                 # 解析用正则会平白撞红这道闸,逼后来者去弱化闸而不是修口径。
                 if "re.compile" in line:
                     continue
-                for m in _CODE_PAT.finditer(line):
-                    code = m.group(1)
-                    if "_" not in code:  # 单词不是本仓的码形态
-                        continue
-                    found.setdefault(code, []).append(
-                        f"app/{path.relative_to(app_dir)}:{lineno}"
-                    )
+                for pat in (_CODE_PAT, *_STRUCTURED_PATS):
+                    for m in pat.finditer(line):
+                        code = m.group(1)
+                        if "_" not in code:  # 单词不是本仓的码形态
+                            continue
+                        found.setdefault(code, []).append(
+                            f"app/{path.relative_to(app_dir)}:{lineno}"
+                        )
     return found
 
 
@@ -81,11 +116,33 @@ def test_scanner_actually_finds_codes():
 def test_every_registered_code_exists_in_repo():
     """表里的每个码,仓里真的存在(防幽灵码)。"""
     found = _scan_repo_codes()
-    ghosts = sorted(set(ERROR_CODES) - set(found))
+    ghosts = sorted(set(ERROR_CODES) - set(found) - set(_UNSCANNABLE))
     assert not ghosts, (
         f"注册表里这些码在 app/{{{','.join(_SCAN_DIRS)}}} 里找不到,"
         f"疑似被改名或删除而表没跟着动: {ghosts}"
     )
+
+
+def test_unscannable_entries_are_registered_and_reasoned():
+    """白名单只能装**表里有、扫不到**的码,且每条写清理由。
+
+    装了个表里没有的码 = 这条白名单在放行一个不存在的东西(多半是合车后忘了删),
+    它会一直挡着幽灵码那道闸不让它对这个名字生效。
+
+    "扫得到就不许留在这里"是它的**自清扫机制**:② 类那几个待合并分支码,合车当天
+    扫描器就看得见了,这条闸当场红一次提醒把它们删掉——不然白名单只会越攒越长,
+    而攒长了的白名单等于没有幽灵码那道闸。
+    """
+    found = _scan_repo_codes()
+    for code, why in _UNSCANNABLE.items():
+        assert why.strip(), f"白名单 {code} 没写理由"
+        assert code in ERROR_CODES, (
+            f"{code} 在 _UNSCANNABLE 里却不在注册表里——合车/改名后请把它删掉"
+        )
+        assert code not in found, (
+            f"{code} 现在扫得到了({found[code][0]}),不再需要白名单——请把它从 "
+            f"_UNSCANNABLE 里删掉,让幽灵码那道闸重新管住它"
+        )
 
 
 def test_mandatory_prefix_codes_all_registered():
@@ -101,6 +158,20 @@ def test_mandatory_prefix_codes_all_registered():
     )
 
 
+def test_mandatory_prefix_codes_cannot_be_exempted():
+    """三族的码不许走 EXEMPT 后门——否则上面那道"底线"是可以绕开的。
+
+    上面那条带着 ``and code not in EXEMPT``,与全量闸零增量差异:任何一个三族的码
+    只要塞进 EXEMPT,两道闸同时哑掉,"不可下调的底线"就成了一句话。EXEMPT 的自述是
+    "扫描出来但**不是**错误码的字符串(正则误伤)",而 quote_/cover_/note_ 开头的
+    snake_case 串不可能是误伤,所以这条收紧零代价。
+    """
+    smuggled = sorted(c for c in EXEMPT if c.startswith(_MANDATORY_PREFIXES))
+    assert not smuggled, (
+        f"quote_/cover_/note_ 开头的码不许豁免,必须入册: {smuggled}"
+    )
+
+
 def test_every_repo_code_is_registered():
     """全量覆盖:仓里每个失败码都要入册,否则加进 EXEMPT 并写明为什么不是码。"""
     found = _scan_repo_codes()
@@ -110,6 +181,20 @@ def test_every_repo_code_is_registered():
         f"确认不是错误码则加进 EXEMPT 并注明理由: "
         + ", ".join(f"{c}({found[c][0]})" for c in missing)
     )
+
+
+def test_structured_reason_codes_are_scanned():
+    """扫描器认得**结构化 reason** 形态——防口径退回只认冒号那一版。
+
+    这一族(``reason = "码"`` / ``{"reason": "码"}`` / ``_fail_rest("码", …)``)整族
+    绕过过守卫:码全在仓里、闸全绿。挑三个不同形态、且**只以结构化形态出现**的真码
+    钉住,任何一个形态被从口径里去掉都会红。
+    """
+    found = _scan_repo_codes()
+    for code in ("topic_dropdown_not_shown",   # reason, focus = "码", None(元组解包)
+                 "content_box_not_found",      # {"tag": …, "reason": "码"}
+                 "comment_entry_detached"):    # {"status": "error", "reason": "码"}
+        assert code in found, f"{code} 只以结构化形态发射,扫描口径漏了它"
 
 
 def test_exempt_entries_have_reasons():
@@ -194,6 +279,7 @@ def test_fix_request_requires_high_confidence():
 # 显式钉死是防**指标注水**:investigating 占比是本表要对外报告的诚实数字,
 # 把"其实不知道怎么办"的码随手塞进 fix_request 能让那个数好看,但会直接误导调用方。
 # 新增一条必须动这里,让它成为一次自觉的决定而不是顺手。
+# 场景分支的成员写成 ``码[场景:判别词]``(与 _all_verdicts 的标签同形),当前一条都没有。
 _FIX_REQUEST_ROSTER = {
     "activity_not_found",
     "add_images_empty",
@@ -203,6 +289,7 @@ _FIX_REQUEST_ROSTER = {
     "comment_text_empty",
     "content_too_long_for_note",
     "expected_image_count_missing",
+    "mention_body_limit_exceeded",
     "no_component_requested",
     "note_id_missing",
     "note_not_eligible",
@@ -212,9 +299,13 @@ _FIX_REQUEST_ROSTER = {
 
 
 def test_fix_request_roster_is_explicit():
-    """fix_request 的成员必须与名册完全一致(防把未知码塞进来粉饰 investigating 占比)。"""
+    """fix_request 的成员必须与名册完全一致(防把未知码塞进来粉饰 investigating 占比)。
+
+    收集口径与其它语义闸对齐(``_all_verdicts``):只看表层的话,场景分支里填一个
+    fix_request 就能绕开名册——一码多义的码正是最该被钉住的那种。
+    """
     actual = {
-        c for c, e in ERROR_CODES.items() if e["remediation"] == "fix_request"
+        label for label, v in _all_verdicts() if v["remediation"] == "fix_request"
     }
     assert actual == _FIX_REQUEST_ROSTER, (
         f"多出的: {sorted(actual - _FIX_REQUEST_ROSTER)}; "
@@ -273,6 +364,27 @@ def test_same_code_different_reason_yields_different_verdict():
     assert "scene" not in fallback
     # 裸码同样只拿到保守回落(所以文档反复强调要传整条 reason)
     assert lookup("note_not_found")["remediation"] == "investigating"
+
+
+def test_scene_match_is_anchored_not_substring():
+    """判别子串只认**码后那截现场文案的开头**,不在整条 reason 里乱捞。
+
+    两个发射点都把**用户可控的笔记标题**内插进 reason(``note_delete`` 的
+    「未找到标题「{title}」的卡片」、``matrix_interact`` 的「标题「{title}」的笔记卡」),
+    而两支判别词恰好是对方文案里的常见词。整串找子串 + 首中即返时,标题里带上另一支的
+    判别词就把场景串了过去——两支裁决相反,串过去等于把互刷那支**有假阳性在案**的
+    investigating 判成删除场景的 manual/high,凭一个笔记标题就熔断一篇。
+    """
+    # 互刷场景,笔记标题里恰好含另一支的判别词「笔记管理页」
+    interact = lookup(
+        "note_not_found: 发布者主页未找到 note_id='68abc' / 标题「笔记管理页怎么用」的笔记卡"
+    )
+    assert interact["scene"] == "发布者主页", "标题里的词把互刷串成了删除场景"
+    assert interact["remediation"] == "investigating"
+    # 删除场景,笔记标题里恰好含另一支的判别词「发布者主页」
+    delete = lookup("note_not_found: 笔记管理页未找到标题「发布者主页改版了吗」的卡片")
+    assert delete["scene"] == "笔记管理页", "标题里的词把删除串成了互刷场景"
+    assert delete["remediation"] == "manual"
 
 
 def test_lookup_accepts_full_reason_string():

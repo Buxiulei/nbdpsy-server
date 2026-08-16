@@ -8,8 +8,13 @@
 **这张表只回答一个问题**:拿到这个码,下一步该干什么。它**不**替代 reason 文案里的现场
 细节(哪张卡、滚了几次、量到什么矩形)——那些留在原地,本表不改任何现有 reason 字符串。
 
-**收录口径**:``app/browser/`` 与 ``app/services/`` 里出现在失败 reason/error 字符串
-开头的 snake_case 码。
+**收录口径**:``app/browser/`` 与 ``app/services/`` 里所有进入回执 reason/error 的
+snake_case 码,**两种发射形态都算**——写成 ``"码: 中文现场"`` 的串,和把码单独赋给
+``reason`` 字段/形参的结构化形态(``reason = "码"`` / ``{"reason": "码"}`` /
+``_fail_rest("码", …)``)。后者曾整族绕过守卫:守卫原先只认码后面那个冒号,于是
+``topic_dropdown_*`` / ``comment_*_detached`` 这些真码一个都没被看见。少数**良性跳过**
+(``no_cover_requested`` / ``no_crop_modal``)也在册:它们同样从这个字段出去,调用方
+一样要认,语义写清「不是失败」比把它们藏起来安全。
 
 **未收录清单**(有意不收,不是漏了):
 
@@ -74,7 +79,13 @@ def _e(meaning: str, remediation: str = "investigating",
 
 def _scene(match: str, meaning: str, remediation: str, confidence: str,
            note: str = "") -> dict:
-    """一个场景分支。``match`` 是在整条 reason 里找的判别子串。"""
+    """一个场景分支。``match`` 是**码后现场文案开头**的判别前缀,不是整串子串。
+
+    锚到开头是必须的:两个发射点都把用户可控的笔记标题内插进 reason,而两支的判别词
+    恰好是对方文案里的常见词——整串找子串时,一个叫《笔记管理页怎么用》的笔记在互刷里
+    失败,会被串成删除场景判 manual/high。判别词只在码后那一截的**开头**才是场景标志,
+    出现在标题里只是巧合。
+    """
     scene = {
         "match": match, "meaning": meaning,
         "remediation": remediation, "confidence": confidence,
@@ -269,8 +280,37 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "original_not_applied": _e("点满封顶轮数开关仍未进入目标态"),
     "original_exception": _e("原创声明步抛异常中断"),
 
+    # --- 正文框(content_box):话题与 @ 提及共用的入口 -----------------------------
+    # 两条路径(补话题 / @ 账号)第一步都要先找到并聚焦正文框,失败时同码同处置。
+    "content_box_not_found": _e(
+        "四种选择器都没命中正文编辑框,本步整批跳过(不阻断发布,笔记照发)"),
+    "content_box_focus_failed": _e(
+        "点了正文框但 activeElement 回读仍不在 contenteditable 里,连点两次都没聚上",
+        note="不验焦点就打字 = 把话题/@ 打进虚空还以为是「下拉没匹配」。"
+             "RCA 2026-08-09(号6播客)起失败条目自带当场取证字段,成因仍未明。",
+    ),
+
     # --- 话题(topics) -----------------------------------------------------------
     "topic_not_confirmed_on_readback": _e("编辑器内点选了话题,但回读平台实况没有确认生效"),
+    "topic_dropdown_not_shown": _e(
+        "输入 #话题 后联想浮层压根没弹,或弹了个 0 选项的空壳(外壳先挂、内容异步填)",
+        "retry", "provisional",
+        note="这是**时序/输入问题,不是「平台没这个词」**——调用方绝不能据此换词。"
+             "重试有意义,但重试成功率没有实证支撑。",
+    ),
+    "topic_dropdown_not_found": _e(
+        "有浮层但没一个通过锚定判据——我们没认出真下拉(多半又抓到右侧预览面板的镜像容器)",
+        "manual", "high",
+        note="这是**我们的定位判据失灵**,不是平台侧的事:改入参、原样重试都救不了,"
+             "要人改代码。对外契约(publish_rest)已写明「请带 job_id 上报」。",
+    ),
+    "no_exact_match": _e(
+        "浮层弹了、里面有选项,就是没有与目标话题完全相同的那条",
+        "change_target", "high",
+        note="**只有这一支**才是「平台没这个词」,据此换词才有意义。"
+             "0 选项的空壳容器不构成这个结论的证据,RCA 2026-08-09 起已被分流到 "
+             "topic_dropdown_not_shown——正是那次分流让本码配得上 change_target。",
+    ),
     "topic_truncated_over_cap": _e(
         "现有话题已够多,补上会超过平台话题数上限,本个未补(追加语义:先来的先补)",
         "fix_request", "high",
@@ -363,6 +403,14 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "podcast_collection_unverified": _e("点了目标合集但表单里回读不到它"),
     "podcast_collection_exception": _e("播客合集任务抛异常中断"),
     "audio_cover_set_input_failed": _e("往播客音频封面通道灌文件失败"),
+    "no_cover_requested": _e("调用方没传封面路径,本步零动作(不是失败)"),
+    "audio_cover_input_not_found": _e(
+        "弹窗里认不出音频封面的 file input,本次不设封面(笔记照发)",
+        note="两个 file input 的 class 完全一样,全靠 accept 分辨;这一刻区分不出来时"
+             "**宁可不设封面也绝不把封面灌进音频位**(那会把已传好的音频顶掉)。",
+    ),
+    "no_crop_modal": _e("没弹裁剪窗且创建按钮已可点,这张封面不需要裁剪确认,零动作(不是失败)"),
+    "crop_confirm_not_found": _e("等到超时也没出现封面裁剪的确认按钮"),
 
     # --- 会话与账号级(session / profile) -----------------------------------------
     "profile_not_loaded": _e(
@@ -381,10 +429,84 @@ ERROR_CODES: dict[str, dict[str, str]] = {
 
     # --- 评论(comment) ----------------------------------------------------------
     "comment_text_empty": _e("调用方没提供评论文案", "fix_request", "high"),
+    "comment_entry_not_found": _e("三套选择器都没命中评论输入区入口"),
+    "comment_entry_detached": _e("选择器命中了评论入口,取元素时它已从页面上脱落"),
     "comment_input_not_ready": _e("评论输入框未就绪"),
+    "comment_textarea_detached": _e("输入区已就绪,但取 textarea 元素时它已从页面上脱落"),
     "comment_submit_disabled": _e("评论发送键仍是禁用态"),
+    "comment_submit_detached": _e("发送键已可用,但取元素时它已从页面上脱落"),
     "comment_unverified": _e("发送后评论没有出现在列表里"),
     "comment_exception": _e("评论任务抛异常中断"),
+
+    # --- 风控验证墙(wall) --------------------------------------------------------
+    # 判据是**URL 被重定向到 captcha / website-login**(``is_wall_url``),硬判据不是文案
+    # 启发式;页面正文只用来给墙分型。整族的共同处置:**立即停手,先处理这个号**——
+    # 撞墙时继续起会话 / 继续滚只会把号推得更深,这是本族没有 retry 的原因。
+    # 发射形态是 ``f"wall_{kind}: ..."``(``note_extract_comments`` / ``audience_collect``)
+    # 与裸 ``error="wall"``(``note_comments_read``),两种都拼不出静态字面量,
+    # 守卫的 ``_UNSCANNABLE`` 里为此族记了一笔。
+    "wall": _e(
+        "只读评论抓取途中撞上风控验证墙,已停手(已抓到的评论仍原样交出,未分型)",
+        "manual", "high",
+        note="这一支不带墙型(``note_comments_read`` 不做文案分型)。要知道是扫码还是限流,"
+             "看走 ``note_extract_comments`` 那条链路的 ``wall_*`` 码与 ``wall`` 取证字段。",
+    ),
+    "wall_scan_qr": _e(
+        "撞墙且文案判定为扫码验证身份",
+        "manual", "high",
+        note="运营用手机小红书 App 扫码即可恢复,**解完再发**。对外契约(guide / "
+             "note_extract_rest)已写明:wall_ 开头一律禁止直接重发。",
+    ),
+    "wall_rate_limit": _e(
+        "撞墙且文案判定为请求太频繁(已被限流)",
+        "manual", "high",
+        note="处置是**晾置这个号**,不是重试——继续起会话只会更糟。枚举里没有「等待」这一值,"
+             "这里取 manual 的「自动化到此为止」义:得由人决定晾多久、什么时候放回调度。",
+    ),
+    "wall_unknown": _e(
+        "撞墙确凿(URL 判据),但页面文案不属于已知的任何一种墙",
+        "manual", "high",
+        note="留证等人分辨墙型——``wall.page_text`` 里带着当场正文。认出新墙型后回来"
+             "给 ``login_detector`` 补一支,别让它长期停在 unknown。",
+    ),
+
+    # --- @ 提及(mention):**预登记**,发射点在 feature/publish-mentions -----------
+    # 这一族的码在本分支的 app/ 里还不存在(见守卫的 ``_UNSCANNABLE``),先按实现方给出的
+    # 语义入册,合车时不必再补。三态与话题族(topic_dropdown_not_shown /
+    # topic_dropdown_not_found / no_exact_match)**一一对应,处置也照抄同一支**——两族
+    # 的分型逻辑是同一份代码的两份实例,语义近似但**目标不同**:话题换个词就行,
+    # @ 换名字可能压根没有那个号,所以码分前缀不共用。
+    "mention_dropdown_not_shown": _e(
+        "输入 @昵称 后联想浮层压根没弹,或弹了个 0 选项的空壳",
+        "retry", "provisional",
+        note="时序/输入问题,**不是「平台没这个号」**——别据此换名字。同 topic_dropdown_not_shown。",
+    ),
+    "mention_dropdown_not_found": _e(
+        "有浮层但没一个通过锚定判据——多半又抓到了右侧预览面板的镜像容器",
+        "manual", "high",
+        note="**我们的定位判据失灵**,改入参与原样重试都救不了,要人改代码;对外契约"
+             "(publish_rest)写的是「请带 job_id 上报」。同 topic_dropdown_not_found。",
+    ),
+    "mention_no_exact_match": _e(
+        "浮层弹了、里面有选项,就是没有昵称完全相同的那个号",
+        "change_target", "high",
+        note="@ 只认精确同名,山寨号(「人文薯官方」之于「人文薯」)一律不认。"
+             "**只有这一支**才是「这个号 @ 不到」,换名字才有意义;0 选项空壳已被分流到 "
+             "mention_dropdown_not_shown。同 no_exact_match。",
+    ),
+    "mention_body_limit_exceeded": _e(
+        "正文+话题+@ 拼装后会超平台 1000 字硬上限,本个 @ 跳过",
+        "fix_request", "high",
+        note="回执带 projected_length 与 limit,把正文写短再发即可。**蹭流量让位于发布成功**:"
+             "超限会被平台拦下,为一个 @ 废掉一篇图都传完的笔记不划算。"
+             "逐个而非整批裁决,装得下几个是几个。",
+    ),
+    "mention_editor_length_unknown": _e(
+        "正文框回读失败,量不到当前长度,过不了长度闸,故一个 @ 都不打",
+        "retry", "provisional",
+        note="宁可不 @:量不到长度就上,超限会被平台拦下,拿一篇图都传完的笔记去赌,"
+             "换来的最多是一次蹭流量。回读失败按瞬态处理,重试成功率无实证支撑。",
+    ),
 
     # --- 服务层包装(services) ----------------------------------------------------
     "interact_exception": _e("互动任务在 service 层抛异常中断"),
@@ -399,17 +521,20 @@ def lookup(reason: str) -> dict | None:
     """按码查处置建议。**传整条 reason,不要只传码。**
 
     ``reason`` 形如 ``"code: 中文现场"``,取冒号前那截当码。对带 ``scenes`` 的一码多义
-    码,再拿整条原文去匹配场景——传裸码就只能拿到保守的表层回落,拿不到真正可用的裁决。
-    命中场景时回执多一个 ``scene`` 字段标明是哪一支。
+    码,再拿**冒号后那截现场文案的开头**去匹配场景——判别词写在句首是发射点的约定,
+    在句中出现(比如内插进来的笔记标题里)只是巧合,不作数。传裸码就只能拿到保守的
+    表层回落,拿不到真正可用的裁决。命中场景时回执多一个 ``scene`` 字段标明是哪一支。
     """
-    entry = ERROR_CODES.get(reason.split(":", 1)[0].strip())
+    code, sep, detail = reason.partition(":")
+    entry = ERROR_CODES.get(code.strip())
     if entry is None:
         return None
     scenes = entry.get("scenes")
     if not scenes:
         return entry
+    hint = detail.lstrip() if sep else ""  # 无冒号的裸码没有现场文案可判别
     for scene in scenes:
-        if scene["match"] in reason:
+        if hint.startswith(scene["match"]):
             resolved = {k: v for k, v in entry.items() if k != "scenes"}
             resolved.update({k: v for k, v in scene.items() if k != "match"})
             resolved["scene"] = scene["match"]
