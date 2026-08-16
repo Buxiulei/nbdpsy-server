@@ -329,7 +329,33 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "close_btn_not_found": _e("目标序号图的容器里没有删除按钮"),
     "close_btn_rect_unreadable": _e("目标序号图的删除按钮矩形读不出,拿不到落点"),
     "close_point_unverifiable": _e("删除按钮落点上是什么元素无法回读,拒绝盲点"),
-    "close_point_mismatch": _e("删除按钮落点上命中的不是删除按钮,拒绝盲点"),
+    "close_point_mismatch": _e(
+        "删除按钮的落点不可信,拒绝盲点",
+        note="⚠️ **本码一码两义,查它必须传整条 reason**(见 scenes):一支是「落点上站着别的"
+             "元素」(算得出落点,但那个点被谁占了),另一支是「算不出落点」(按钮与卡片的交集"
+             "退化)。两支要查的东西完全不同——前者查是谁盖在上面,后者查两个矩形怎么变的。"
+             "表层这条是认不出场景时的保守回落,不是任一支的裁决。",
+        scenes=[
+            _scene(
+                "落点",
+                "落点上站着别的元素:elementFromPoint 回来的不是这张卡的删除按钮",
+                "investigating", "provisional",
+                note="reason 里已经带了占位者的 tag/class 与它所属的图容器文案,先看那个。"
+                     "已知一例:图一换行,第二行的删除按钮被「展开所有图片」折叠条"
+                     "(.img-list-footer)整条压住(号 7,job 558a28db / 7fca6eec)。"
+                     "**不要自动重试**——发射点本来就不重试,落点不是它就是不知道该点哪。",
+            ),
+            _scene(
+                "内元素矩形",
+                "算不出落点:删除按钮与它所属图卡的矩形交集为空或过薄",
+                "investigating", "provisional",
+                note="按钮常态压在卡片右上角、交集实测 11x11(夹具 update_editor_images_12)。"
+                     "退化说明相对几何变了(平台改版 / 半渲染 / 读到了别人的矩形)。"
+                     "reason 里带了两个矩形原文,拿去和夹具比对——这是**几何变更**的信号,"
+                     "不是遮挡,重试没有意义。",
+            ),
+        ],
+    ),
     "viewport_unreadable": _e("读不出视口高度,无法确认目标图在视口内"),
     "image_card_rect_unreadable": _e("目标序号图的矩形读不出或为空"),
     "image_card_not_in_viewport": _e("滚了封顶轮数,目标序号图仍没进视口"),

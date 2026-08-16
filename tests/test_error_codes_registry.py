@@ -342,6 +342,34 @@ def test_note_not_found_scene_verdicts():
     assert scenes["发布者主页"]["confidence"] == "provisional"
 
 
+def test_close_point_mismatch_scene_verdicts():
+    """close_point_mismatch 一码两义:「落点上站着别人」与「算不出落点」要查的东西不同。
+
+    两支目前**处置相同**(都是 investigating),分场景的价值在 meaning/note ——
+    前者叫人去查是谁盖在上面,后者叫人拿两个矩形去比对夹具。表层照例是保守回落。
+    """
+    entry = ERROR_CODES["close_point_mismatch"]
+    assert (entry["remediation"], entry["confidence"]) == (
+        "investigating", "provisional"
+    ), "表层必须是保守回落,填任一场景的裁决就是在复刻一码两义的坑"
+
+    occluded = lookup(
+        "close_point_mismatch: 落点 (443,229) 上是 tag='DIV' class='img-list-footer' "
+        "所属图容器文案=None,不是第 7 张图的删除按钮,拒绝点击"
+    )
+    degenerate = lookup(
+        "close_point_mismatch: 内元素矩形 {'x': 913} 与容器矩形 {'x': 832} 的交集只有 "
+        "1.0x11.0(下限 4.0),算不出可信落点,拒绝点击"
+    )
+
+    assert occluded["scene"] == "落点" and degenerate["scene"] == "内元素矩形"
+    assert occluded["meaning"] != degenerate["meaning"], "两支的诊断必须真的不同"
+    assert "img-list-footer" in occluded["note"], "遮挡那支要带上已知的那个占位者"
+    assert "几何" in degenerate["note"], "退化那支要说清这是几何变更信号"
+    # 认不出场景 → 回落表层,且不带 scene 字段
+    assert "scene" not in lookup("close_point_mismatch: 还没登记过的新写法")
+
+
 def test_same_code_different_reason_yields_different_verdict():
     """同一个码、不同 reason 原文 → 不同处置。scenes 机制的核心断言。"""
     delete = lookup("note_not_found: 笔记管理页未找到标题「为什么心理咨询不给建议」的卡片")

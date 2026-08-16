@@ -201,6 +201,25 @@ _SCROLL_STEP = 500.0
 _FIXTURE12 = load_scene("update_editor_images_12")
 _CARDS12 = [c["rect"] for c in _FIXTURE12["dom"][nei._IMG_CONTAINER]]
 _BTNS12 = [b["rect"] for b in _FIXTURE12["extra"]["close_btn_after_hover"]]
+_AREA12 = _FIXTURE12["dom"][nei._IMG_AREA][0]["rect"]
+_ROW2_FIRST = 8          # 0-based:第 9 张 = 第二行首(第一行 8 张)
+
+# 「展开所有图片」折叠条的带子。**推定件,不是实拍** —— `.img-list-footer` 全仓库零命中,
+# 任何夹具都没采过它的矩形。推定依据是两份实拍的图片区高度差:6 图(未换行)高 100、
+# 第一行卡片底 220、区底 228(8px 内边距);12 图(换行)同宽却高 130、区底 258 ——
+# 多出来的 30px 就是那条功能条,落在第一行卡片底与图片区底之间。
+# 真号探针 scripts/probe_img_row2_occlusion.py 的 `img_list_footer[0].rect` 回来后按实测校准。
+_FOOTER_BAND = {
+    "x": _AREA12["x"],
+    "y": _CARDS12[0]["y"] + _CARDS12[0]["height"],
+    "width": _AREA12["width"],
+    "height": (_AREA12["y"] + _AREA12["height"]) - (_CARDS12[0]["y"] + _CARDS12[0]["height"]),
+}
+
+
+def _inside(rect, x, y):
+    return (rect["x"] <= x <= rect["x"] + rect["width"]
+            and rect["y"] <= y <= rect["y"] + rect["height"])
 
 
 class _El:
@@ -256,7 +275,8 @@ class _Editor:
                  silent_clicks=0, dialog_text=None, renumber=True,
                  upload_renders=True, viewport_readable=True, hit_override=None,
                  file_inputs=None, area=True,
-                 card_rects=None, btn_rects=None, hover_pollutes=False):
+                 card_rects=None, btn_rects=None, hover_pollutes=False,
+                 occluder=None):
         self.labels = [str(i) for i in range(1, count + 1)]
         # 图片区文案(判据 B)默认**跟着各卡序号走**(真页面就是各卡序号顺次拼接);
         # 显式给一个串 = 注入"判据 B 说了别的话"的半截态
@@ -277,6 +297,8 @@ class _Editor:
         # 为它写的)。默认关,开了才复刻——只有重试路径才会带着上一次的 hover 态再认一次卡。
         self._hover_pollutes = hover_pollutes
         self.hovered_position = None
+        # 折叠条:压在这个矩形里的落点,elementFromPoint 一律只看得见它(它在按钮上层)
+        self._occluder = occluder
         self.dialogs = []
         self.events = []       # 交互流水:断言"顺序"用
         self.clicks = []       # 落点坐标
@@ -355,6 +377,10 @@ class _Editor:
         self.events.append(("hit_test", round(x), round(y)))
         if self.hit_override is not None:
             return dict(self.hit_override)
+        if self._occluder is not None and _inside(self._shift(self._occluder), x, y):
+            # 折叠条盖在按钮上层:elementFromPoint 只回最顶层,底下有没有按钮它不管
+            return {"tag": "DIV", "cls": "img-list-footer",
+                    "on_close_btn": False, "card_text": None}
         position = self._btn_at(x, y)
         if position is None:
             return {"tag": "DIV", "cls": "", "on_close_btn": False, "card_text": None}
@@ -696,6 +722,42 @@ def test_anchor_ratio_can_slide_the_point_inside_the_intersection():
     assert bottom[1] == rect["y"] + rect["height"]
     assert bottom[1] > nei._intersection_anchor(btn, card)["point"][1]
     assert btn["y"] <= bottom[1] <= btn["y"] + btn["height"], "压到底也不许跑出按钮"
+
+
+def test_second_row_is_refused_when_a_footer_band_covers_both_points():
+    """**条件锁**:给定折叠条带 220..258,新旧两个落点都被它盖住,照旧拒点、零点击。
+
+    生产实证(号 7,job 558a28db / 7fca6eec):落点 (443,229) 命中 ``.img-list-footer``。
+    夹具几何算下来两个落点都在带内 —— 几何中心 y=229、交集中心 y=233.5,只下移 4.5px。
+
+    **220..258 是推定,不是实测**:见 ``_FOOTER_BAND`` —— 由 6 图(未换行,区高 100)与
+    12 图(换行,区高 130)两份夹具的区高差推出来的,``.img-list-footer`` 的真实矩形
+    任何夹具都没采过。真号探针 ``scripts/probe_img_row2_occlusion.py`` 量到 footer
+    bottom 之后按实测校准本用例:
+      - 实测 bottom < 233.5 → 交集中心本来就在条子下沿之外,这条锁按"第二行可定位"改写;
+      - 233.5 ≤ bottom < 239 → 把 ``_ANCHOR_RATIO`` 的 y 往下压即可救,按新落点改写;
+      - bottom ≥ 239 → 整个交集都被盖住,落点怎么挪都没用,得先展开图片区,这条锁维持。
+    所以本用例锁的**不是**"anchor 救不了第二行"这个结论,而是"给定这条带子,代码不会
+    盲点"这个条件命题 —— 后者与探针结果无关,前者等实测。
+    """
+    card, btn = _CARDS12[_ROW2_FIRST], _BTNS12[_ROW2_FIRST]
+    band_bottom = _FOOTER_BAND["y"] + _FOOTER_BAND["height"]
+    old_y = btn["y"] + btn["height"] / 2
+    new_y = nei._intersection_anchor(btn, card)["point"][1]
+
+    assert old_y == 229, "与生产落点 (443,229) 的 y 逐位吻合,换个夹具就不是这条缺陷了"
+    assert _FOOTER_BAND["y"] <= old_y <= band_bottom
+    assert _FOOTER_BAND["y"] <= new_y <= band_bottom
+
+    page = _Editor(count=12, card_rects=_CARDS12, btn_rects=_BTNS12,
+                   occluder=_FOOTER_BAND)
+
+    out = nei._locate_close_button(page, _Human(page), _ROW2_FIRST + 1)
+
+    assert out["status"] == "error"
+    assert out["reason"].startswith("close_point_mismatch")
+    assert "img-list-footer" in out["reason"]
+    assert page.clicks == [], "定位没过就一次点击都不该发"
 
 
 # ---------------- 按序号认卡的口径(三处必须一致)----------------
