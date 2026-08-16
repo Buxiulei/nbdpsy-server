@@ -315,6 +315,15 @@ ERROR_CODES: dict[str, dict[str, str]] = {
         "现有话题已够多,补上会超过平台话题数上限,本个未补(追加语义:先来的先补)",
         "fix_request", "high",
         note="少给几个话题,或先删掉已有的再补。原样重发只会再被截一次。"),
+    "topic_dropdown_miss": _e(
+        "话题没挂上,但具体败在哪一支没记下来——补话题步交回的失败条目里缺 reason",
+        "investigating", "provisional",
+        note="**兜底默认值,生产从未发射过**(``_finalize_topics`` 里 "
+             "``step_failed[tag].get(\"reason\", …)`` 的默认位)。``append_topics`` 现有的每条"
+             "失败路径都会带上真码(``content_box_focus_failed`` 或 ``topic_failure_detail`` "
+             "给的三支之一),所以它一旦真出现,说明的是**我们自己的记账漏了**,不是平台侧的事:"
+             "别自动重试(拿不到成因,重试就是盲发),把 job_id 连回执一起留证。"
+             "2026-08-16 补口径时才发现它绕过了守卫扫描器整整一个版本。"),
     "topic_body_limit_exceeded": _e(
         "正文加上这个话题会超过平台正文硬天花板(1000 字),本个未补,一个字都没打进去",
         "fix_request", "high",
