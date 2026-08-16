@@ -2940,13 +2940,15 @@ def _finalize_topics(
     - ``applied.topics`` = 回读到的平台实况**全量**话题列表(``None``=没能回读)——验收
       「补 4 个后结果 5 个、原 1 个保留」看的就是它;
     - ``topics_added`` = ``to_add`` 里回读确认真挂上的;``topics_truncated`` = 因超 10 上限
-      没补的;``topics_failed`` = 逐个失败原因(下拉没中 / 回读没确认 / 超上限截断),
-      **不连坐**其余话题也不连坐其余组件;
-    - status 折算:每个 ``to_add`` 是一个单元(回读确认才 True),``truncated`` 各算一个
-      失败单元;``to_add`` 与 ``truncated`` 都空(请求的全已挂)算一个成功单元(幂等成功)。
+      没补的;``topics_failed`` = 逐个失败原因(下拉没中 / 回读没确认 / 超话题数上限截断 /
+      超正文字数天花板),**不连坐**其余话题也不连坐其余组件;
+    - status 折算:每个 ``to_add`` 是一个单元(回读确认才 True),``truncated`` 与
+      ``over_limit`` 各算一个失败单元(它们是"没补上",不能算幂等成功——那会把字数超限
+      谎报成 done);三者都空(请求的全已挂)才算一个成功单元(幂等成功)。
     """
     to_add = plan["to_add"]
     truncated = plan["truncated"]
+    over_limit = plan.get("over_limit") or []
     step_failed = {f["tag"]: f for f in (step or {}).get("failed", [])}
     if topics_after is None:
         confirmed: Optional[List[str]] = None
@@ -2984,16 +2986,25 @@ def _finalize_topics(
             "reason": f"topic_truncated_over_cap: 现有话题够多,补上会超过 {XHS_MAX_TOPICS} "
                       f"个上限,本个未补(追加语义:先来的先补)",
         })
+    for item in over_limit:
+        failed.append({
+            "component": f"topic:{item['tag']}",
+            "reason": f"topic_body_limit_exceeded: 正文加上这个话题共 "
+                      f"{item['projected_length']} 字,超过平台硬天花板 {item['limit']} 字,"
+                      f"本个未补(超长平台会静默剪尾巴,宁可当场报也不交给它剪)",
+            "projected_length": item["projected_length"],
+            "limit": item["limit"],
+        })
     result["topics_failed"] = failed
     result["failed"].extend(failed)
 
     # 折算整体 status:非话题单元(applied 里除 topics 外的三态 bool)+ 话题单元
     non_topic = [v for k, v in result["applied"].items() if k != "topics"]
     topic_units: List[bool] = []
-    if to_add or truncated:
+    if to_add or truncated or over_limit:
         confirmed_set = set(confirmed or [])
         topic_units.extend(tag in confirmed_set for tag in to_add)
-        topic_units.extend([False] * len(truncated))
+        topic_units.extend([False] * (len(truncated) + len(over_limit)))
     else:
         topic_units.append(True)  # 请求的全已挂 = 一个成功单元(幂等成功,零点击)
     units = non_topic + topic_units
@@ -3110,6 +3121,11 @@ def set_note_components(
             成败、失败回删不留残缺、**不连坐**其余话题也不弃提交。回读判据是**平台实况**:
             提交后重进页面读正文里的话题实体,``applied.topics`` 反映真挂上的全量话题
             (不是"点了就算")。请求的全已挂 → 零点击零提交(幂等)。
+            与 ``content`` 同传时,**话题在正文替换之后重挂**:差集按替换后的正文算(替换会把
+            正文内的话题实体一并冲掉,``topics_dropped`` 如实上报),故那个场景下"追加"即
+            达成"设置"。话题实体的字数计入正文长度,正文+话题超 ``XHS_ABS_BODY_LIMIT``
+            的那几个**不打字、当场报 ``topic_body_limit_exceeded``** —— 平台对超长是静默
+            剪尾巴,挂上去再被剪 = 我们报成功而笔记缺尾巴。
 
     Returns:
         ``{"status": "done"|"partially_applied"|"failed", "applied": {...}, "failed": [...],
@@ -3234,7 +3250,11 @@ def set_note_components(
         topic_plan: Optional[Dict[str, Any]] = None
         topic_step: Optional[Dict[str, Any]] = None
         if topics:
-            topic_plan = plan_topic_appends(extract_topics(body_after), topics)
+            # ``body_len`` 传**编辑之后**的正文长度:整体替换正文的请求(运营批量修热线号码)
+            # 会把正文顶到接近天花板,话题实体的字数计入正文,超 1000 平台静默剪尾巴。
+            topic_plan = plan_topic_appends(
+                extract_topics(body_after), topics, body_len=len(body_after or ""),
+            )
             if topic_plan["to_add"]:
                 try:
                     topic_step = append_topics(page, human, topic_plan["to_add"])
@@ -3247,10 +3267,11 @@ def set_note_components(
                 logger.info(
                     f"[note_components] 补话题: {topic_step.get('status')} "
                     f"added={topic_step.get('in_editor_added')} "
-                    f"truncated={topic_plan['truncated']}"
+                    f"truncated={topic_plan['truncated']} "
+                    f"over_limit={[d['tag'] for d in topic_plan['over_limit']]}"
                 )
             else:
-                # 请求的全已挂 / 全被上限截掉:一个都不打字(零点击)
+                # 请求的全已挂 / 全被话题数上限截掉 / 全被正文字数闸拦下:一个都不打字(零点击)
                 topic_step = {"status": "skipped", "in_editor_added": [], "failed": []}
         topics_added_in_editor = bool(topic_step and topic_step.get("in_editor_added"))
 

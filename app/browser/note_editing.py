@@ -29,6 +29,7 @@ import time
 from loguru import logger
 
 from app.browser.atomic_tasks import (
+    XHS_ABS_BODY_LIMIT,
     XHS_MAX_BODY_LENGTH,
     XHS_MAX_TITLE_DISPLAY,
     XHS_MAX_TOPICS,
@@ -694,23 +695,47 @@ def normalize_topic_names(topics: list[str] | None) -> list[str]:
     return out
 
 
+def topic_entity_text(name: str) -> str:
+    """一个话题挂上之后在**正文里占的整段文本**(含前导分隔空格)。
+
+    与 ``mention_text`` 对称,长度闸按它算而**不是**按打字文本 ``" #名字"`` 算:点选之后
+    编辑器把 ``#名字`` 变成实体 ``#名字[话题]#``,平台计长认的是实体这一版。按打字文本算
+    每个话题会低估 6 个字符,正好在天花板边界上把尾巴送给平台静默剪掉。
+    """
+    return f" #{(name or '').lstrip('#').strip()}[话题]#"
+
+
 def plan_topic_appends(
     existing: list[str] | None,
     requested: list[str] | None,
     cap: int = XHS_MAX_TOPICS,
+    body_len: int = 0,
+    limit: int = XHS_ABS_BODY_LIMIT,
 ) -> dict:
     """算出真正要补的话题**差集**(追加语义的纯逻辑,零 DOM 假设,单测直接覆盖)。
 
-    追加语义三步:
+    追加语义三步 + 一道字数闸:
     1. **去重**:``requested`` 规整成纯名字并去重;
     2. **剔除已在**:已经挂在笔记上的(``existing``)不再补——这就是"原话题保留、不重复挂"
        (验收:job278 已有 1 个,补 4 个后应是 5 个,原 1 个保留);
     3. **总数封顶 cap**:``existing`` 占掉的名额先扣掉,``requested`` 里的新话题只补到把
-       总数填满 ``cap``(小红书单篇 ≤10)为止,补不下的进 ``truncated`` 如实回执。
+       总数填满 ``cap``(小红书单篇 ≤10)为止,补不下的进 ``truncated`` 如实回执;
+    4. **正文字数闸**:话题实体的字数**计入正文长度**,正文 + 话题不得超平台硬天花板
+       ``XHS_ABS_BODY_LIMIT``。超了的进 ``over_limit``,**一个字都不打进去**。
+
+    第 4 步存在的理由是平台对超长正文的处理是**静默截断**(运营实锤):挂上去再被剪掉,
+    我们这边一路"成功"、笔记实际缺尾巴 —— 这条产品线最忌讳的假成功。故宁可当场报码让
+    调用方缩正文 / 少给话题,也不把尾巴交给平台去剪。逐个而非整批裁决(与 ``plan_mentions``
+    同款口径):装得下几个是几个,不为最后一个装不下就把前面的也扔了。
+
+    ``body_len`` 默认 0 = **不设字数闸**,老调用方(纯补话题、不改正文)行为不变;编排层
+    在正文可能被替换过的场景下必须显式传入**编辑之后**回读到的正文长度。
 
     Returns:
         ``{"existing":[...规整后...], "to_add":[...要补且补得下的...],
-        "truncated":[...因超上限没补的...], "already":[...请求里本就已挂的...]}``。
+        "truncated":[...因超话题数上限没补的...],
+        "over_limit":[{"tag","projected_length","limit"}...因超正文字数没补的],
+        "already":[...请求里本就已挂的...]}``。
         ``to_add`` 保持 ``requested`` 的原始顺序(先来先补,截断截的是靠后的)。
     """
     existing_names = normalize_topic_names(existing)
@@ -719,10 +744,28 @@ def plan_topic_appends(
     already = [t for t in requested_names if t in existing_set]
     new = [t for t in requested_names if t not in existing_set]
     available = max(0, cap - len(existing_names))
+    within_cap = new[:available]
+
+    to_add: list[str] = []
+    over_limit: list[dict] = []
+    projected = body_len
+    for name in within_cap:
+        cost = len(topic_entity_text(name))
+        if projected + cost > limit:
+            over_limit.append({
+                "tag": name,
+                "projected_length": projected + cost,
+                "limit": limit,
+            })
+            continue
+        projected += cost
+        to_add.append(name)
+
     return {
         "existing": existing_names,
-        "to_add": new[:available],
+        "to_add": to_add,
         "truncated": new[available:],
+        "over_limit": over_limit,
         "already": already,
     }
 

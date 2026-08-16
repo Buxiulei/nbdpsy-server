@@ -79,6 +79,89 @@ def test_plan_appends_existing_already_full_truncates_all():
     assert plan["truncated"] == ["新A", "新B"]
 
 
+# ---------- 正文长度闸(话题字数计入正文,超 1000 平台静默剪尾巴) ----------
+
+
+def _over(plan):
+    """``over_limit`` 是带证据的明细(与 ``plan_mentions`` 的 skipped 同形),取名字看语义。"""
+    return [d["tag"] for d in plan["over_limit"]]
+
+
+def test_topic_entity_text_is_the_entity_not_the_typed_text():
+    """长度成本按**实体**(``#名字[话题]#``)算,不是按打字文本(``#名字``)算。
+
+    点选之后编辑器把 ``#名字`` 变成实体 ``#名字[话题]#``,平台计长认的是实体这一版。
+    按打字文本算会低估 6 个字符/话题,正好在 1000 字边界上把尾巴送给平台静默剪掉。
+    """
+    assert ne.topic_entity_text("失眠") == " #失眠[话题]#"
+    assert ne.topic_entity_text("#失眠") == " #失眠[话题]#"   # 带不带 # 都收
+    assert len(ne.topic_entity_text("失眠")) == len("失眠") + 7
+
+
+def test_plan_appends_body_limit_skips_topics_that_do_not_fit():
+    """正文已顶到天花板附近 → 装不下的话题进 over_limit,**不静默挂上去让平台剪**。"""
+    body_len = ne.XHS_ABS_BODY_LIMIT - 12          # 只剩 12 字余量
+    plan = ne.plan_topic_appends(
+        existing=[], requested=["失眠"], body_len=body_len,
+    )
+    # " #失眠[话题]#" = 9 字,装得下
+    assert plan["to_add"] == ["失眠"]
+    assert plan["over_limit"] == []
+
+    plan = ne.plan_topic_appends(
+        existing=[], requested=["复杂性创伤后应激障碍"], body_len=body_len,
+    )
+    # " #复杂性创伤后应激障碍[话题]#" = 17 字,装不下
+    assert plan["to_add"] == []
+    assert _over(plan) == ["复杂性创伤后应激障碍"]
+    # 证据带回:投影长度与上限(照抄 mention_body_limit_exceeded 的口径)
+    assert plan["over_limit"][0]["projected_length"] == body_len + 17
+    assert plan["over_limit"][0]["limit"] == ne.XHS_ABS_BODY_LIMIT
+
+
+def test_plan_appends_body_limit_is_per_topic_not_whole_batch():
+    """逐个而非整批裁决:装得下几个是几个,不为最后一个装不下就把前面的也扔了。
+
+    与 ``plan_mentions`` 同款语义(@ 那条链已实证过这个口径)。
+    """
+    # 余量 20 字:" #A[话题]#"=8 → 装得下两个(16),第三个超
+    plan = ne.plan_topic_appends(
+        existing=[], requested=["A", "B", "C"],
+        body_len=ne.XHS_ABS_BODY_LIMIT - 20,
+    )
+    assert plan["to_add"] == ["A", "B"]
+    assert _over(plan) == ["C"]
+
+
+def test_plan_appends_body_limit_counts_topics_cumulatively():
+    """闸算的是**累计投影长度**,不是每个话题各自与余量比。"""
+    plan = ne.plan_topic_appends(
+        existing=[], requested=["A", "B", "C", "D", "E"],
+        body_len=ne.XHS_ABS_BODY_LIMIT - 8,       # 只够一个 8 字实体
+    )
+    assert plan["to_add"] == ["A"]
+    assert _over(plan) == ["B", "C", "D", "E"]
+
+
+def test_plan_appends_body_limit_and_cap_are_independent_gates():
+    """数量闸(>10)与字数闸(>1000)各管各的:超数量的进 truncated,超字数的进 over_limit。"""
+    existing = [f"旧{i}" for i in range(8)]        # 数量只剩 2 个名额
+    plan = ne.plan_topic_appends(
+        existing=existing, requested=["A", "B", "C", "D"],
+        body_len=ne.XHS_ABS_BODY_LIMIT - 8,       # 字数只够 1 个
+    )
+    assert plan["to_add"] == ["A"]                # 数量+字数双闸后只剩 1 个
+    assert _over(plan) == ["B"]                   # 名额内但字数装不下
+    assert plan["truncated"] == ["C", "D"]        # 压根没名额
+
+
+def test_plan_appends_without_body_len_keeps_count_only_semantics():
+    """不传 ``body_len`` 时行为与加闸之前完全一致(既有纯补话题调用方不受影响)。"""
+    plan = ne.plan_topic_appends(existing=["旧"], requested=["新A", "新B"])
+    assert plan["to_add"] == ["新A", "新B"]
+    assert plan["over_limit"] == []
+
+
 # ==================== 浏览器步骤:补话题(逐个独立成败) ====================
 
 

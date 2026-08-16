@@ -288,6 +288,7 @@ _FIX_REQUEST_ROSTER = {
     "no_component_requested",
     "note_id_missing",
     "note_not_eligible",
+    "topic_body_limit_exceeded",
     "topic_truncated_over_cap",
     "unsupported_privacy",
 }
