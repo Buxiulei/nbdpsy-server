@@ -44,6 +44,12 @@ class PublishJob(Base):
     cover_path: Mapped[str | None] = mapped_column(Text, default=None)
     # 话题(#tag)列表的 JSON 串
     topics_json: Mapped[str] = mapped_column(Text)
+    # 正文末尾 @ 哪几个账号(昵称列表的 JSON 串)。建 job 那一刻定死:调用方省略 mentions
+    # 就把 ``settings.default_mentions``(三薯)落进来,显式给了以调用方为准,显式 ``[]``
+    # 就是这篇不 @ —— 落库的就是最终值,事后翻 job 行即知当时 @ 了谁,不必去猜那一刻的配置。
+    # **NULL = 本功能上线前建的老任务**,发布链路按"不 @"处理:那些任务的调用方压根没有过
+    # 这个选项,替它们补上默认三薯等于偷偷改了已排队任务的内容。
+    mentions_json: Mapped[str | None] = mapped_column(Text, default=None)
     # 定时发布时刻;None 表示立即入队
     schedule_time: Mapped[datetime | None] = mapped_column(DateTime, default=None)
     # 状态:pending | publishing | published | failed | canceled

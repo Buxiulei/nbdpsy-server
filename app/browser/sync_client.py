@@ -599,6 +599,7 @@ class SyncClient:
         cover_path: Optional[str] = None,
         audio_path: Optional[str] = None,
         podcast_collection: Optional[str] = None,
+        mentions: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """走 step1-6 录入内容 + 三组件(可选)+ step7 真发布。
 
@@ -623,6 +624,11 @@ class SyncClient:
 
         step1 会打开新窗口并把内部 page 引用切到创作中心;这里发布结束后把
         ``self.page`` 同步到 atomic 的最终 page,供 stop() 正确收尾。
+
+        ``mentions``:正文末尾要 @ 的账号昵称列表(空/None = 不 @)。紧跟 step6 话题之后
+        跑(step6b),因为打的是同一个正文框、同一个光标位置,而三组件那几步会把焦点带走。
+        **失败只告警不阻断发布**,语义与话题、三组件一致;逐个成败记在返回值的
+        ``mentions_applied`` / ``mentions_failed`` 里。
 
         ``components``:``{"collection_id","quoted_note_id","activity_id"}``,值全空即
         完全跳过组件那一步(行为与本功能上线前逐字节一致)。设置在 step6 之后、step7 之前
@@ -748,6 +754,14 @@ class SyncClient:
                         f"{r6.get('topics_failed')}"
                     )
 
+            # step6b @ 账号:必须紧跟 step6 —— 打的是同一个正文框、光标接着话题往后走,
+            # 而下面三组件那几步会把焦点带去别处。同样"失败只告警不阻断发布"。
+            r6b = {}
+            if mentions:
+                r6b = atomic.step6b_add_mentions(mentions)
+                if r6b.get("mentions_failed"):
+                    logger.warning(f"步骤6b:部分 @ 未上 | 明细: {r6b.get('mentions_failed')}")
+
             # step6.4 视频封面(仅视频 + 传了 cover_path 才跑):必须排在 step3v 转码完成
             # 之后(封面 UI 在上传未完成时不可交互),又必须赶在发布门之前。
             # 失败**只告警不阻断发布** —— 平台自动截取的第一帧就是兜底,不值得为它废掉
@@ -864,6 +878,8 @@ class SyncClient:
                 "components": component_result,
                 "topics_applied": r6.get("topics_applied", []),
                 "topics_failed": r6.get("topics_failed", []),
+                "mentions_applied": r6b.get("mentions_applied", []),
+                "mentions_failed": r6b.get("mentions_failed", []),
             }
 
         except Exception as e:
@@ -943,6 +959,7 @@ def publish_once(
     cover_path: Optional[str] = None,
     audio_path: Optional[str] = None,
     podcast_collection: Optional[str] = None,
+    mentions: Optional[List[str]] = None,
 ) -> PublishResult:
     """一次性:建 client → start → 录入内容 → 三组件(可选)→ step7 真发布 → stop。
 
@@ -951,6 +968,8 @@ def publish_once(
     ``video_path`` 给了就发**视频笔记**、``audio_path`` 给了就发**播客笔记**(两种情况下
     ``image_paths`` 都应为空列表);``cover_path`` 是二者的自定义封面(可空);
     ``podcast_collection`` 仅播客用,是要加入的合集**名称**。
+    ``mentions`` 是正文末尾要 @ 的账号昵称列表(空 = 不 @);默认值由 REST 入口在建 job
+    那一刻落库,这里不再兜第二次默认 —— 默认值有两处来源就迟早会漂。
     """
     client = SyncClient(account_id, cookies)
     try:
@@ -962,6 +981,7 @@ def publish_once(
             title, content, image_paths, topics, components,
             job_tag=job_tag, video_path=video_path, cover_path=cover_path,
             audio_path=audio_path, podcast_collection=podcast_collection,
+            mentions=mentions,
         )
         return PublishResult(
             success=bool(result.get("success")),
@@ -974,6 +994,9 @@ def publish_once(
                 "topics_requested": list(topics or []),
                 "topics_applied": result.get("topics_applied", []),
                 "topics_failed": result.get("topics_failed", []),
+                "mentions_requested": list(mentions or []),
+                "mentions_applied": result.get("mentions_applied", []),
+                "mentions_failed": result.get("mentions_failed", []),
                 "components": result.get("components") or {},
             } if result.get("success") else None,
         )

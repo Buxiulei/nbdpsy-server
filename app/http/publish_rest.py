@@ -238,6 +238,15 @@ MANIFEST_ENTRIES = [
                                    "**不阻断发布**(笔记照发、不进合集),结果见 "
                                    "applied.components.podcast_collection",
             "topics": "body,list[str]|None(默认[];去重后截断 ≤10,静默不报错)",
+            "mentions": "body,list[str]|None(正文末尾 @ 哪几个账号,填**昵称**不带 @)。"
+                         "**三态语义**:省略/null = 用服务端默认(小红书官方运营号"
+                         "「人文薯 / 心理薯 / 薯队长」,蹭官方流量,所有笔记默认带);"
+                         "显式列表 = 以你为准,默认一个都不掺;显式 `[]` = 这篇不 @ 任何人。"
+                         "@ 谁在建任务这一刻定死落库,事后查 job 就知道当时 @ 了谁。"
+                         "**@ 是尽力而为,绝不阻断发布**:昵称在下拉里找不到精确同名项就"
+                         "跳过这一个(其余照 @、笔记照发),逐个成败见 applied.mentions_*。"
+                         "@ 文本计入正文长度,正文+话题+@ 拼装后要超平台 1000 字硬上限时"
+                         "自动跳过 @ 并记 mention_body_limit_exceeded(发布成功优先于蹭流量)",
             "schedule_time": "body,str|None(ISO8601,务必带时区偏移,如 "
                               "2026-01-01T09:00:00+08:00;不传则立即入队;不带偏移按 UTC 解释)",
             "collection_id": "body,str|None(加入合集,取自 GET /api/accounts/{id}/collections)",
@@ -341,6 +350,7 @@ MANIFEST_ENTRIES = [
         "returns": "{job_id, account_id, title, status, note_id, note_url, error, "
                     "retries, schedule_time, next_retry_at, created_at, "
                     "applied?:{topics_requested, topics_applied, topics_failed, "
+                    "mentions_requested, mentions_applied, mentions_failed, "
                     "components:{collection?/quote?/activity?/original_declaration: "
                     "{status, ...}}}}",
         "errors": "403=无该账号 access;404=job 不存在",
@@ -359,6 +369,15 @@ MANIFEST_ENTRIES = [
                  "`layer_class`=浮层容器 class、`editor_tail`=正文框末尾回读。"
                  "reason=`no_exact_match` 时看这几项即可定性:候选是一排不相干的默认推荐话题 "
                  "→ 搜索没被触发;候选确是相关词但差一点 → 这个话题平台真没有,换词即可。"
+                 "mentions_* 是 @ 账号的同款回显(requested/applied/failed 三件套),"
+                 "failed 每条带 mention/reason + 同一组取证字段。码一律 `mention_` 前缀,"
+                 "与话题那族分开(处置不同)。`mention_no_exact_match` = 下拉里没有**昵称"
+                 "完全相同**的号 —— @ 只认精确同名,山寨号(「人文薯官方」之于「人文薯」)"
+                 "一律不认,宁可不 @,请核对昵称;`mention_dropdown_not_shown` = 联想浮层没"
+                 "弹出来(时序问题,重试可能就好了,别急着换名字);`mention_dropdown_not_found`"
+                 " = 有浮层但没认出真下拉(**我们的定位判据失灵**,请带 job_id 上报);"
+                 "`mention_body_limit_exceeded` = 正文+话题已顶到 1000 字硬上限,装不下这个 @ "
+                 "故跳过(要 @ 就把正文写短点)。**@ 失败一律不阻断发布**,笔记照发。"
                  "components 是逐项组件结果,键只含**请求过的**组件,外加一个恒有的 "
                  "**original_declaration ——「原创声明」每次发布无条件打开,不需要传参**。"
                  "它和其余组件同为三态:done=点开成功;skipped=**本来就是开的,零点击**"
@@ -454,6 +473,13 @@ class PublishNoteRequest(BaseModel):
     # 落库复用 collection_id 列(列级多态,见 app/models/publish_job.py 注释)。
     podcast_collection: str | None = None
     topics: list[str] = []
+    # 正文末尾 @ 哪几个账号(昵称,不带 @;带了也收,服务端剥)。**三态语义**:
+    #   省略 / null → 用 settings.default_mentions(默认三薯,老板直令:所有笔记都蹭);
+    #   显式列表   → 以调用方为准,默认一个都不掺;
+    #   显式 []    → 这篇不 @ 任何人。
+    # 所以类型必须是 ``| None`` 而不是 ``= []``:``[]`` 当默认值就把"省略"和"显式关闭"
+    # 糊成同一件事,调用方再也关不掉默认三薯。
+    mentions: list[str] | None = None
     schedule_time: str | None = None
     # 笔记三组件(全可选,字段名与 POST /api/accounts/{id}/note-components 一致):
     # 在发布链路的 step6 之后、step7 之前设置,失败只告警不阻断发布。
@@ -650,6 +676,13 @@ async def _create_publish_job(
         audio_path=audio_path,
         cover_path=(payload.cover or "").strip() or None,
         topics_json=json.dumps(payload.topics or [], ensure_ascii=False),
+        # @ 谁在**建 job 这一刻**定死(与上面的 quoted_note_id 同纪律):落库的就是最终值,
+        # 事后翻 job 行即知当时 @ 了谁,不必去猜发布那一刻的配置长什么样。
+        # ``is None`` 而非 ``or``:显式 ``[]`` 必须留成 ``[]``(这篇不 @),不能掉回默认三薯。
+        mentions_json=json.dumps(
+            settings.default_mentions if payload.mentions is None else payload.mentions,
+            ensure_ascii=False,
+        ),
         schedule_time=job_scheduled_at,
         status="pending",
         created_by=operator.id,
