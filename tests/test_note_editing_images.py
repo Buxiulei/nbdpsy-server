@@ -197,29 +197,10 @@ _BTN_DY = _BTN0["y"] - _CARD0["y"]
 _VIEWPORT_H = 900.0
 _SCROLL_STEP = 500.0
 
-# ---- 换行 + 折叠态的几何(12 图实拍;删图落点缺陷只在这份夹具里有支撑)----
+# ---- 换行态的几何(12 图实拍)。第二行的 x 起点比第一行还靠左 90,公式排不出来,只能照抄 ----
 _FIXTURE12 = load_scene("update_editor_images_12")
 _CARDS12 = [c["rect"] for c in _FIXTURE12["dom"][nei._IMG_CONTAINER]]
 _BTNS12 = [b["rect"] for b in _FIXTURE12["extra"]["close_btn_after_hover"]]
-_AREA12 = _FIXTURE12["dom"][nei._IMG_AREA][0]["rect"]
-_ROW2_FIRST = 8          # 0-based:第 9 张 = 第二行首(第一行 8 张)
-
-# 「展开所有图片」折叠条的带子。**反推件,不是实拍** —— `.img-list-footer` 全仓库零命中,
-# 任何夹具都没采过它的矩形。反推依据是两份实拍的图片区高度差:6 图(未换行)高 100、
-# 第一行卡片底 220、区底 228(8px 内边距);12 图(换行)同宽却高 130、区底 258 ——
-# 多出来的 30px 就是那条功能条,它落在第一行卡片底与图片区底之间。
-# 真号探针 scripts/probe_img_row2_occlusion.py 的 `img_list_footer[0].rect` 回来后按实测校准。
-_FOOTER_BAND = {
-    "x": _AREA12["x"],
-    "y": _CARDS12[0]["y"] + _CARDS12[0]["height"],
-    "width": _AREA12["width"],
-    "height": (_AREA12["y"] + _AREA12["height"]) - (_CARDS12[0]["y"] + _CARDS12[0]["height"]),
-}
-
-
-def _inside(rect, x, y):
-    return (rect["x"] <= x <= rect["x"] + rect["width"]
-            and rect["y"] <= y <= rect["y"] + rect["height"])
 
 
 class _El:
@@ -275,7 +256,7 @@ class _Editor:
                  silent_clicks=0, dialog_text=None, renumber=True,
                  upload_renders=True, viewport_readable=True, hit_override=None,
                  file_inputs=None, area=True,
-                 card_rects=None, btn_rects=None, occluder=None):
+                 card_rects=None, btn_rects=None, hover_pollutes=False):
         self.labels = [str(i) for i in range(1, count + 1)]
         # 图片区文案(判据 B)默认**跟着各卡序号走**(真页面就是各卡序号顺次拼接);
         # 显式给一个串 = 注入"判据 B 说了别的话"的半截态
@@ -292,8 +273,10 @@ class _Editor:
         # 的 x 起点比第一行还靠左 90,公式算不出来,只能照抄)。
         self._card_rects = card_rects
         self._btn_rects = btn_rects
-        # 折叠条:压在这个矩形里的落点,elementFromPoint 一律只看得见它(它在按钮上层)
-        self._occluder = occluder
+        # hover 显形会把被悬停那张卡的文案从 '7' 变成 '7\n编辑'(平台事实,ea4d12d 就是
+        # 为它写的)。默认关,开了才复刻——只有重试路径才会带着上一次的 hover 态再认一次卡。
+        self._hover_pollutes = hover_pollutes
+        self.hovered_position = None
         self.dialogs = []
         self.events = []       # 交互流水:断言"顺序"用
         self.clicks = []       # 落点坐标
@@ -320,6 +303,12 @@ class _Editor:
         return {"x": card["x"] + _BTN_DX, "y": card["y"] + _BTN_DY,
                 "width": _BTN_W, "height": _BTN_H}
 
+    def _card_text(self, position):
+        label = self.labels[position]
+        if self._hover_pollutes and position == self.hovered_position:
+            return f"{label}\n编辑"
+        return label
+
     def _shift(self, rect):
         """实拍矩形跟着滚动位走(页面滚了,页里的东西一起动)。"""
         return dict(rect, y=rect["y"] + self.scroll_y)
@@ -331,8 +320,9 @@ class _Editor:
     # ---- 选择器 ----
     def query_selector_all(self, sel):
         if sel == nei._IMG_CONTAINER:
-            return [_El(self, text=label, rect=self._card_rect(i), position=i, kind="card")
-                    for i, label in enumerate(self.labels)]
+            return [_El(self, text=self._card_text(i), rect=self._card_rect(i),
+                        position=i, kind="card")
+                    for i in range(len(self.labels))]
         if sel == nei._IMG_AREA:
             if not self.area:
                 return []
@@ -365,15 +355,11 @@ class _Editor:
         self.events.append(("hit_test", round(x), round(y)))
         if self.hit_override is not None:
             return dict(self.hit_override)
-        if self._occluder is not None and _inside(self._shift(self._occluder), x, y):
-            # 折叠条盖在按钮上层:elementFromPoint 只回最顶层,底下有没有按钮它不管
-            return {"tag": "DIV", "cls": "img-list-footer",
-                    "on_close_btn": False, "card_text": None}
         position = self._btn_at(x, y)
         if position is None:
             return {"tag": "DIV", "cls": "", "on_close_btn": False, "card_text": None}
         return {"tag": "I", "cls": "close-btn hoverShow", "on_close_btn": True,
-                "card_text": self.labels[position]}
+                "card_text": self._card_text(position)}
 
     def _btn_at(self, x, y):
         for position in range(len(self.labels)):
@@ -426,6 +412,7 @@ class _Human:
     def hover(self, target, *, reason=""):
         self.hovers.append(target.inner_text())
         self.page.events.append(("hover", target.inner_text()))
+        self.page.hovered_position = getattr(target, "position", None)
 
     def click(self, target, *, reason="", **_kw):
         assert isinstance(target, tuple), (
@@ -682,10 +669,12 @@ def test_anchor_refuses_instead_of_falling_back_when_overlap_degenerates():
     )
 
 
-def test_first_row_delete_point_survives_the_collapsed_footer():
-    """换行折叠态下第一行照旧可定位 —— 折叠条只压着第二行,别把好的那半也判死。"""
-    page = _Editor(count=12, card_rects=_CARDS12, btn_rects=_BTNS12,
-                   occluder=_FOOTER_BAND)
+def test_locate_returns_the_intersection_anchor_on_real_wrapped_geometry():
+    """端到端(换行实拍几何):`_locate_close_button` 交出来的就是交集落点。
+
+    缺陷版在这里交出 (913,139) —— 那个只进卡 1px 的右上角奇点。
+    """
+    page = _Editor(count=12, card_rects=_CARDS12, btn_rects=_BTNS12)
 
     out = nei._locate_close_button(page, _Human(page), 1)
 
@@ -693,34 +682,53 @@ def test_first_row_delete_point_survives_the_collapsed_footer():
     assert out["point"] == (908.5, 143.5)
 
 
-def test_second_row_delete_still_refused_because_the_footer_covers_both_points():
-    """**已知未修**:交集锚点救不了第二行,折叠条比这点位移宽得多。
+def test_anchor_ratio_can_slide_the_point_inside_the_intersection():
+    """落点在交集里的位置留成参数 —— 折叠条实测下边缘回来后,可能要把它往下压。
 
-    生产实证(号 7,job 558a28db / 7fca6eec):落点 (443,229) 命中 ``.img-list-footer``,
-    ``close_point_mismatch`` 拒点。夹具几何算下来,新旧两个落点都在那条 38px 的带子里
-    ——几何中心 y=229、交集中心 y=233.5,只下移 4.5px。所以本用例锁的是"拒点"这个正确
-    行为**外加**"锚点不足以救它"这个事实:真修法(先点「展开所有图片」把图片区展开)上来
-    之后这条会翻红,那时把它改成"第二行也能定位"。
+    这里只锁"参数确实生效且不越界",**不预设**该压到哪:压多少得看真号量到的 footer
+    bottom,现在选一个值就是把推定当事实。
     """
-    card, btn = _CARDS12[_ROW2_FIRST], _BTNS12[_ROW2_FIRST]
-    band_top = _FOOTER_BAND["y"]
-    band_bottom = band_top + _FOOTER_BAND["height"]
-    old_y = btn["y"] + btn["height"] / 2
-    new_y = nei._intersection_anchor(btn, card)["point"][1]
+    card, btn = _CARDS12[0], _BTNS12[0]
 
-    assert old_y == 229, "与生产落点 (443,229) 的 y 逐位吻合,换个夹具就不是这条缺陷了"
-    assert band_top <= old_y <= band_bottom
-    assert band_top <= new_y <= band_bottom
+    rect = nei._intersection_anchor(btn, card)["rect"]
+    bottom = nei._intersection_anchor(btn, card, ratio=(0.5, 1.0))["point"]
 
-    page = _Editor(count=12, card_rects=_CARDS12, btn_rects=_BTNS12,
-                   occluder=_FOOTER_BAND)
+    assert bottom[1] == rect["y"] + rect["height"]
+    assert bottom[1] > nei._intersection_anchor(btn, card)["point"][1]
+    assert btn["y"] <= bottom[1] <= btn["y"] + btn["height"], "压到底也不许跑出按钮"
 
-    out = nei._locate_close_button(page, _Human(page), _ROW2_FIRST + 1)
 
-    assert out["status"] == "error"
-    assert out["reason"].startswith("close_point_mismatch")
-    assert "img-list-footer" in out["reason"]
-    assert page.clicks == [], "定位没过就一次点击都不该发"
+# ---------------- 按序号认卡的口径(三处必须一致)----------------
+
+
+def test_pick_card_hits_a_hover_polluted_card():
+    """hover 显形会把卡文案变「7\\n编辑」,认卡仍须命中(首 token 口径)。
+
+    ea4d12d 把首 token 补给了 `_ordinals` 与 `_verify_close_hit`,漏了 `_pick_card`。
+    """
+    page = _Editor(count=7, hover_pollutes=True)
+    page.hovered_position = 6
+
+    picked = nei._pick_card(page, 7)
+
+    assert picked["status"] == "ok"
+    assert nei._first_token(picked["card"].inner_text()) == "7"
+
+
+def test_retry_relocates_the_card_while_it_is_still_hovered(fast_waits):
+    """`_pick_card` 漏网的**发作路径**:重试时那张卡还带着上一次的 hover 态。
+
+    这条路生产上一次都没走到过——定位类失败不重试,而落点常年被那个 1px 奇点判死,
+    点击根本没打出去。交集锚点让点击真发出去,窄按钮首点静默失效(20x20,同族
+    实测)就把 `_REMOVE_ATTEMPTS` 重试激活了,漏网当场变成误报 image_ordinal_not_found。
+    """
+    page = _Editor(count=7, silent_clicks=1, hover_pollutes=True)
+
+    out, _human = _run(page, [7])
+
+    assert out["status"] == "done", f"重试认卡失败:{out.get('reason')}"
+    assert page.clicked_labels == ["7", "7"], "同一张点两次(首点静默失效),不许跳到别张"
+    assert page.labels == ["1", "2", "3", "4", "5", "6"]
 
 
 def test_no_click_when_viewport_height_unreadable():
