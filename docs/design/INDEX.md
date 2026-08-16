@@ -60,7 +60,7 @@
 
 | 状态 | 篇数 |
 |---|---|
-| `implemented` | 23 |
+| `implemented` | 22 |
 | `pending` | 2 |
 | `superseded` | 1 |
 | `partially-implemented` | 0 |
