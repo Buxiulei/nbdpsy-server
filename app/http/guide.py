@@ -40,11 +40,12 @@ CAPABILITY_GROUPS = [
     {
         "key": "system",
         "title": "服务自描述",
-        "summary": "接入第一站:验 key、拿契约、拿本指南。",
+        "summary": "接入第一站:验 key、拿契约、拿本指南,以及失败后查错误码该怎么处置。",
         "paths": [
             "/api/whoami",
             "/api/manifest",
             "/api/guide",
+            "/api/error-codes",
         ],
     },
     {
