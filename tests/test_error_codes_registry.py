@@ -62,11 +62,6 @@ _UNSCANNABLE: dict[str, str] = {
     "wall_scan_qr": "① 发射形态是 f\"wall_{kind}: …\",花括号断掉字面量。",
     "wall_rate_limit": "① 同上,f\"wall_{kind}: …\" / f\"wall_{wall['wall_type']}: …\"。",
     "wall_unknown": "① 同上,f-string 拼接。",
-    "mention_dropdown_not_shown": "② 预登记:发射点在 feature/publish-mentions。",
-    "mention_dropdown_not_found": "② 预登记:发射点在 feature/publish-mentions。",
-    "mention_no_exact_match": "② 预登记:发射点在 feature/publish-mentions。",
-    "mention_body_limit_exceeded": "② 预登记:发射点在 feature/publish-mentions。",
-    "mention_editor_length_unknown": "② 预登记:发射点在 feature/publish-mentions。",
 }
 
 # 强制入册的前缀:引用/封面/笔记三族是本周两次误导的案发区,不许有漏网的。

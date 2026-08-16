@@ -265,6 +265,54 @@ CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 
 CHANGELOG_ENTRIES = [
     {
+        "date": "2026-08-16",
+        "title": "发布笔记支持 @ 账号:缺省自动 @人文薯/心理薯/薯队长",
+        "kind": "feature",
+        "summary": "POST /api/publish-jobs 新增 mentions 数组字段:不传=默认 @ 三个官方号,"
+                   "空数组=这单不 @,显式列表=只 @ 你给的昵称;存量已排队任务不受影响。"
+                   "发布回执 applied 新增 mentions_requested/applied/failed 三键,failed 里"
+                   "每条带 reason 码(mention_ 前缀五个,另复用话题族 content_box_* 两个,"
+                   "处置语义查 /api/error-codes)。@ 选择只认与昵称**精确同名**的下拉项,"
+                   "选不中宁可不 @ 并逐条报码——mention_no_exact_match 表示平台下拉里"
+                   "没有精确同名号,请先核对昵称写法,重试无用。正文+@ 拼装超 1000 字会"
+                   "跳过该 @ 报 mention_body_limit_exceeded,正文写短些。首发验证期建议"
+                   "发后人工看一眼 @ 是否指向真官方号。",
+        "endpoints": [
+            "/api/publish-jobs",
+            "/api/publish-jobs/{job_id}",
+        ],
+    },
+    {
+        "date": "2026-08-16",
+        "title": "错误码注册表上线:失败码的处置语义从此机读",
+        "kind": "feature",
+        "summary": "GET /api/error-codes 返回全部 199 个浏览器层失败码,每码带 remediation"
+                   "(retry/retry_via_update_page/change_target/manual/investigating/"
+                   "fix_request 六值)、置信度与一句话语义;拿到失败回执先查它再决定"
+                   "重试/换目标/上报,别按文案猜。note_not_found 分场景:reason 现场以"
+                   "「笔记管理页」开头=删除场景可信;以「发布者主页」开头=互刷场景**不可**"
+                   "据此判笔记已删(有假阳性在案)。查不到的码说明绕过了注册表,带原文上报。",
+        "endpoints": [
+            "/api/error-codes",
+        ],
+    },
+    {
+        "date": "2026-08-16",
+        "title": "引用拒绝话术第二套「不可被引用」补配;归因指引按话术分支",
+        "kind": "fix",
+        "summary": "「商业笔记不可被引用」这套平台话术此前漏配,失败被错报成"
+                   "quote_card_select_not_applied(号7 8 次全中)。现两套话术都正确报"
+                   "quote_target_not_quotable,且 reason 给出方向:toast 含「无法引用」"
+                   "(如非公开可见笔记)有人工引用成功的误报先例,先重试别急着换目标;"
+                   "toast 含「不可被引用」(商业笔记)经两次独立探针实锤为平台按篇硬禁,"
+                   "重试无用请换引用目标。0.24.4/0.24.5 文档里「这两类失败先重试」的指引"
+                   "对商业话术不适用,以本条为准。",
+        "endpoints": [
+            "/api/accounts/{account_id}/note-components",
+            "/api/note-components/{job_id}",
+        ],
+    },
+    {
         "date": "2026-08-14",
         "title": "引用挂载真因根治:点击落在弹窗外;两类失败码不再意味着「换目标」",
         "kind": "fix",
