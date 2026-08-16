@@ -173,6 +173,13 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "cover_upload_tab_not_found": _e("封面弹窗里没有上传 tab"),
     "cover_confirm_not_enabled": _e("灌了图但封面弹窗的确定按钮一直没变可用"),
     "cover_modal_not_closed": _e("点了确定但封面弹窗超时未关闭"),
+    "cover_still_uploading": _e(
+        "点了确定后封面区一直停在「封面上传中/智能推荐封面生成中」,没等到平台出结果",
+        "retry", "high",
+        note="与 cover_preview_unchanged 划清界限:这条不代表没换成,图多半已经传上去了。"
+             "job e21f68e3(2026-08-14)正是过渡态被当成「封面区没变」误报,原样重跑即成功——"
+             "本码就是给那次误判用的正确出口,重试有实证支撑。",
+    ),
 
     # --- 笔记级(note_ 前缀) -----------------------------------------------------
     "note_not_found": _e(

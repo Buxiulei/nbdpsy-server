@@ -117,13 +117,39 @@ class _Human:
             target.on_click()
 
 
+class _Clock:
+    """假时钟:只由假页面的 ``wait_for_timeout`` 推进,一秒都不真等。"""
+
+    def __init__(self):
+        self.now = 0.0
+
+
+class _FakeTime:
+    """喂给 ``bnc.time`` 的替身,让被测代码的窗口判定读假时钟。"""
+
+    def __init__(self, clock):
+        self._clock = clock
+
+    def monotonic(self):
+        return self._clock.now
+
+    def sleep(self, seconds):
+        self._clock.now += seconds
+
+
 class CoverPage:
     """假更新页(只管封面):缩略图 → 浮层 → 设置封面弹窗 → 上传 tab → 确定。
 
     每个可配的坏行为都对应一条真实风险,不是凑数:``operator_absent``=浮层没唤出;
     ``upload_tab_absent``=平台改版删了 tab;``file_input_absent``=切了 tab 仍没挂载;
     ``confirm_never_enables``=图片没被平台接受(确定一直禁用);``modal_never_closes``=
-    点了确定弹窗不走(它会盖住发布按钮);``preview_unchanged``=弹窗关了但封面没换。
+    点了确定弹窗不走(它会盖住发布按钮);``preview_unchanged``=弹窗关了但封面没换;
+    ``settle_after_s``/``never_settles``=点确定后平台先停在「封面上传中」「智能推荐封面
+    生成中」的过渡态(指纹此时还没换),多少秒后才收敛 / 永远不收敛。
+
+    过渡态那两个参数配 ``clock``(假时钟,只由 ``wait_for_timeout`` 推进)一起用:被测
+    代码的窗口判定走 ``time.monotonic``,测里把 ``bnc.time`` 换成读这个时钟的替身,就能
+    按真实秒数(10s 回读窗口 / 90s 收敛窗口)断言时序,而一秒都不真等。
     """
 
     def __init__(self, *, no_cover=True, fingerprint="cdn/frame-0",
@@ -131,7 +157,7 @@ class CoverPage:
                  operator_absent=False, modal_never_opens=False,
                  upload_tab_absent=False, file_input_absent=False,
                  confirm_never_enables=False, modal_never_closes=False,
-                 preview_unchanged=False):
+                 preview_unchanged=False, settle_after_s=0.0, never_settles=False):
         self.no_cover = no_cover
         self.fingerprint = fingerprint
         self.section_absent = section_absent
@@ -144,11 +170,30 @@ class CoverPage:
         self.confirm_never_enables = confirm_never_enables
         self.modal_never_closes = modal_never_closes
         self.preview_unchanged = preview_unchanged
+        self.settle_after_s = settle_after_s
+        self.never_settles = never_settles
 
         self.modal_open = False
         self.upload_tab_active = False
         self.chosen_files = []
         self.cancelled = 0
+        self.clock = _Clock()
+        self._settle_at = None
+
+    # ---- 过渡态(封面上传中 / 智能推荐封面生成中)----
+
+    def _in_transition(self):
+        """还停在平台过渡态吗;到点了就当场收敛(指纹换成自定义图)。"""
+        if self._settle_at is None and not self.never_settles:
+            return False
+        if self.never_settles:
+            return True
+        if self.clock.now < self._settle_at:
+            return True
+        self._settle_at = None
+        self.no_cover = False
+        self.fingerprint = "cdn/custom-1"
+        return False
 
     # ---- 点击副作用 ----
 
@@ -169,9 +214,15 @@ class CoverPage:
         if self.modal_never_closes:
             return
         self.modal_open = False
-        if not self.preview_unchanged:
-            self.no_cover = False
-            self.fingerprint = "cdn/custom-1"
+        if self.preview_unchanged:
+            return
+        if self.never_settles:
+            return                                  # 过渡态永不收敛,指纹一直是旧的
+        if self.settle_after_s:
+            self._settle_at = self.clock.now + self.settle_after_s
+            return                                  # 先进过渡态,到点才换指纹
+        self.no_cover = False
+        self.fingerprint = "cdn/custom-1"
 
     def _cancel(self):
         self.cancelled += 1
@@ -182,13 +233,14 @@ class CoverPage:
 
     # ---- page 接口 ----
 
-    def wait_for_timeout(self, _ms):
-        pass
+    def wait_for_timeout(self, ms):
+        self.clock.now += (ms or 0) / 1000.0
 
     def evaluate(self, js, _arg=None):
         if "noCover" in js:
             if self.section_absent or self.state_unreadable:
                 return None
+            self._in_transition()
             return {"no_cover": self.no_cover, "fingerprint": self.fingerprint}
         return None
 
@@ -218,7 +270,13 @@ class CoverPage:
 
     def query_selector_all(self, sel):
         if sel == bnc._COVER_SECTION:
-            return [] if self.section_absent else [_El("设置封面 智能推荐封面")]
+            if self.section_absent:
+                return []
+            # 真号取证的区文案:静态的「智能推荐封面」一直在,过渡态才多出后面两句
+            text = "设置封面 PK封面 默认截取第一帧作为封面 智能推荐封面"
+            if self._in_transition():
+                text += " 封面上传中 智能推荐封面生成中，请稍等"
+            return [_El(text)]
         if sel in bnc._COVER_THUMB_CANDIDATES:
             if self.section_absent or self.thumb_absent:
                 return []
@@ -245,6 +303,7 @@ def _fast_cover_windows(monkeypatch):
         "_COVER_OPERATOR_TIMEOUT_S", "_COVER_MODAL_OPEN_TIMEOUT_S",
         "_COVER_INPUT_TIMEOUT_S", "_COVER_CONFIRM_TIMEOUT_S",
         "_COVER_MODAL_CLOSE_TIMEOUT_S", "_COVER_PREVIEW_TIMEOUT_S",
+        "_COVER_SETTLE_TIMEOUT_S",
     ):
         monkeypatch.setattr(bnc, name, 0.4)
 
@@ -374,6 +433,68 @@ def test_preview_unchanged_after_confirm_is_error_not_silent_success():
 
     assert outcome["status"] == "error"
     assert "cover_preview_unchanged" in outcome["reason"]
+
+
+# ---------------- 过渡态收敛:「封面上传中」没走完之前不许判"没变" ----------------
+
+
+@pytest.fixture
+def _real_cover_windows(monkeypatch):
+    """把回读/收敛两段窗口还原成真实秒数(假时钟推进,不真等)。
+
+    过渡态用例要断言的正是"10s 回读窗口不够、90s 收敛窗口够",窗口被压成 0.4s 就什么
+    都验不出来了。
+    """
+    monkeypatch.setattr(bnc, "_COVER_PREVIEW_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(bnc, "_COVER_SETTLE_TIMEOUT_S", 90.0)
+
+
+def test_transient_upload_state_is_waited_out_not_read_as_unchanged(
+    monkeypatch, _real_cover_windows
+):
+    """确定之后平台停在「封面上传中」「智能推荐封面生成中」25s → 等它收敛,判 ``done``。
+
+    job e21f68e3(2026-08-14)就死在这:取证里两句过渡文案都在,指纹当然还没换,10s 回读
+    窗口一到就报 ``cover_preview_unchanged``——**图其实已经传上去了**,原样重跑即成功。
+    """
+    page = CoverPage(settle_after_s=25.0)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, human = _apply(page)
+
+    assert outcome["status"] == "done", outcome
+    assert outcome["fingerprint_after"] == "cdn/custom-1"
+    assert page.clock.now >= 25.0, "没真等到过渡态收敛就下了结论"
+    _assert_no_forbidden_click(human)
+
+
+def test_transient_state_never_settling_reports_still_uploading(
+    monkeypatch, _real_cover_windows
+):
+    """过渡态一直不收敛 → 报 ``cover_still_uploading`` 并交出当场文案,**不是**"没变"。
+
+    这两个码的处置天差地别:"还在上传中"是等不及了(图多半已经上去,可原样重试),
+    "封面区没变"是真没换成。把前者说成后者,等于让调用方按错误的现实做决策。
+    """
+    page = CoverPage(never_settles=True)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, _human = _apply(page)
+
+    assert outcome["status"] == "error"
+    assert "cover_still_uploading" in outcome["reason"]
+    assert "cover_preview_unchanged" not in outcome["reason"]
+    assert "封面上传中" in (outcome.get("observed") or {}).get("cover_section_text", "")
+    assert page.clock.now >= 90.0, "没把整个收敛窗口用满就放弃了"
+
+
+def test_static_recommend_cover_label_is_not_treated_as_transient():
+    """静态的「智能推荐封面」区标题**不算**过渡态:否则每一单都要白等满收敛窗口。
+
+    过渡文案是「智能推荐封面生成中」——它把区标题当前缀,子串判据必须认全的那一句。
+    """
+    assert bnc._cover_transient_marks(CoverPage()) == []
+    assert set(bnc._cover_transient_marks(CoverPage(never_settles=True))) == {
+        "封面上传中", "智能推荐封面生成中",
+    }
 
 
 def test_entry_missing_after_hover_is_error_with_html():
