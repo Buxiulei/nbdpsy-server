@@ -118,19 +118,39 @@ def test_exempt_entries_have_reasons():
         assert why.strip(), f"豁免 {code} 没写理由"
 
 
-def test_entry_shape_and_enums():
-    """每条的字段与枚举合法:remediation 只能取五值之一,confidence 两值之一。"""
+_ENTRY_KEYS = {"meaning", "remediation", "confidence", "note", "scenes"}
+_SCENE_KEYS = {"match", "meaning", "remediation", "confidence", "note"}
+
+
+def _all_verdicts() -> list[tuple[str, dict]]:
+    """表层裁决 + 所有场景分支裁决——语义闸对两层一视同仁。"""
+    out: list[tuple[str, dict]] = []
     for code, entry in ERROR_CODES.items():
-        assert set(entry) <= {"meaning", "remediation", "confidence", "note"}, (
-            f"{code} 有多余字段: {sorted(set(entry) - {'meaning', 'remediation', 'confidence', 'note'})}"
+        out.append((code, entry))
+        for scene in entry.get("scenes", []):
+            out.append((f"{code}[场景:{scene['match']}]", scene))
+    return out
+
+
+def test_entry_shape_and_enums():
+    """每条的字段与枚举合法:remediation 只能取六值之一,confidence 两值之一。"""
+    for code, entry in ERROR_CODES.items():
+        assert set(entry) <= _ENTRY_KEYS, (
+            f"{code} 有多余字段: {sorted(set(entry) - _ENTRY_KEYS)}"
         )
-        assert entry["meaning"].strip(), f"{code} 没写语义"
-        assert entry["remediation"] in REMEDIATIONS, (
-            f"{code} 的 remediation={entry['remediation']!r} 非法,"
+        for scene in entry.get("scenes", []):
+            assert set(scene) <= _SCENE_KEYS, (
+                f"{code} 的场景有多余字段: {sorted(set(scene) - _SCENE_KEYS)}"
+            )
+            assert scene["match"].strip(), f"{code} 有场景没写判别子串"
+    for label, verdict in _all_verdicts():
+        assert verdict["meaning"].strip(), f"{label} 没写语义"
+        assert verdict["remediation"] in REMEDIATIONS, (
+            f"{label} 的 remediation={verdict['remediation']!r} 非法,"
             f"合法值 {sorted(REMEDIATIONS)}"
         )
-        assert entry["confidence"] in CONFIDENCES, (
-            f"{code} 的 confidence={entry['confidence']!r} 非法,"
+        assert verdict["confidence"] in CONFIDENCES, (
+            f"{label} 的 confidence={verdict['confidence']!r} 非法,"
             f"合法值 {sorted(CONFIDENCES)}"
         )
 
@@ -138,8 +158,8 @@ def test_entry_shape_and_enums():
 def test_investigating_is_never_high_confidence():
     """investigating 的意思就是"还不知道",不存在"高置信的不知道"。"""
     bad = [
-        c for c, e in ERROR_CODES.items()
-        if e["remediation"] == "investigating" and e["confidence"] == "high"
+        label for label, v in _all_verdicts()
+        if v["remediation"] == "investigating" and v["confidence"] == "high"
     ]
     assert not bad, f"这些码标了 investigating 又标 high,自相矛盾: {bad}"
 
@@ -150,11 +170,55 @@ def test_change_target_requires_high_confidence():
     quote_target_not_quotable 就是这么错的:曾按 change_target 处置,被人工操作证伪。
     """
     bad = [
-        c for c, e in ERROR_CODES.items()
-        if e["remediation"] == "change_target" and e["confidence"] != "high"
+        label for label, v in _all_verdicts()
+        if v["remediation"] == "change_target" and v["confidence"] != "high"
     ]
     assert not bad, (
         f"change_target 只允许高置信(误判会把还能救的目标判死): {bad}"
+    )
+
+
+def test_fix_request_requires_high_confidence():
+    """fix_request = "请求本身写错了",这类语义是确定的,不该有 provisional。
+
+    拿不准是不是入参问题,就该留在 investigating,而不是标一个低置信的 fix_request。
+    """
+    bad = [
+        label for label, v in _all_verdicts()
+        if v["remediation"] == "fix_request" and v["confidence"] != "high"
+    ]
+    assert not bad, f"fix_request 只允许高置信(拿不准请留 investigating): {bad}"
+
+
+# fix_request 名册:入参校验类失败——必填项没给 / 值越界 / id 不存在 / 名字冲突。
+# 显式钉死是防**指标注水**:investigating 占比是本表要对外报告的诚实数字,
+# 把"其实不知道怎么办"的码随手塞进 fix_request 能让那个数好看,但会直接误导调用方。
+# 新增一条必须动这里,让它成为一次自觉的决定而不是顺手。
+_FIX_REQUEST_ROSTER = {
+    "activity_not_found",
+    "add_images_empty",
+    "collection_name_already_exists",
+    "collection_name_empty",
+    "collection_not_found",
+    "comment_text_empty",
+    "content_too_long_for_note",
+    "expected_image_count_missing",
+    "no_component_requested",
+    "note_id_missing",
+    "note_not_eligible",
+    "topic_truncated_over_cap",
+    "unsupported_privacy",
+}
+
+
+def test_fix_request_roster_is_explicit():
+    """fix_request 的成员必须与名册完全一致(防把未知码塞进来粉饰 investigating 占比)。"""
+    actual = {
+        c for c, e in ERROR_CODES.items() if e["remediation"] == "fix_request"
+    }
+    assert actual == _FIX_REQUEST_ROSTER, (
+        f"多出的: {sorted(actual - _FIX_REQUEST_ROSTER)}; "
+        f"少掉的: {sorted(_FIX_REQUEST_ROSTER - actual)}"
     )
 
 
@@ -167,7 +231,6 @@ def test_verdict_codes_carry_the_decisions():
         "quote_candidates_unavailable": ("retry", "provisional"),
         "quoted_note_not_in_candidates_after_scroll": ("change_target", "high"),
         "cover_exception": ("retry_via_update_page", "high"),
-        "note_not_found": ("manual", "high"),
         "ambiguous_title": ("manual", "high"),
         "profile_not_loaded": ("manual", "high"),
     }
@@ -177,6 +240,39 @@ def test_verdict_codes_carry_the_decisions():
             f"{code} 的裁决被改动了: {entry['remediation']}/{entry['confidence']} "
             f"≠ {remediation}/{confidence}"
         )
+
+
+def test_note_not_found_scene_verdicts():
+    """note_not_found 一码两义:两支裁决相反,且表层必须是保守回落而非任一支。"""
+    entry = ERROR_CODES["note_not_found"]
+    # 表层拿裸码查不到可用裁决——这是刻意的,不许被"优化"成某一支。
+    assert (entry["remediation"], entry["confidence"]) == (
+        "investigating", "provisional"
+    ), "note_not_found 表层必须是保守回落,填任一场景的裁决就是在复刻一码两义的坑"
+    scenes = {s["match"]: s for s in entry["scenes"]}
+    assert scenes["笔记管理页"]["remediation"] == "manual"
+    assert scenes["笔记管理页"]["confidence"] == "high"
+    assert scenes["发布者主页"]["remediation"] == "investigating"
+    assert scenes["发布者主页"]["confidence"] == "provisional"
+
+
+def test_same_code_different_reason_yields_different_verdict():
+    """同一个码、不同 reason 原文 → 不同处置。scenes 机制的核心断言。"""
+    delete = lookup("note_not_found: 笔记管理页未找到标题「为什么心理咨询不给建议」的卡片")
+    interact = lookup("note_not_found: 发布者主页未找到 note_id='68abc' / 标题「x」的笔记卡")
+
+    assert delete["remediation"] == "manual", "删除场景应判转人工(免删直发)"
+    assert interact["remediation"] == "investigating", (
+        "互刷场景有假阳性在案,不许判成确定性结论"
+    )
+    assert delete["remediation"] != interact["remediation"], "两支裁决必须真的不同"
+    assert delete["scene"] == "笔记管理页" and interact["scene"] == "发布者主页"
+    # 认不出场景 → 回落表层保守裁决,且不带 scene 字段
+    fallback = lookup("note_not_found: 某个还没登记过的新场景")
+    assert fallback["remediation"] == "investigating"
+    assert "scene" not in fallback
+    # 裸码同样只拿到保守回落(所以文档反复强调要传整条 reason)
+    assert lookup("note_not_found")["remediation"] == "investigating"
 
 
 def test_lookup_accepts_full_reason_string():

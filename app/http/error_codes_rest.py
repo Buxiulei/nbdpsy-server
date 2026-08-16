@@ -19,30 +19,37 @@ MANIFEST_ENTRIES = [
         "summary": "浏览器层失败码注册表:码 → 语义 → 处置建议(retry/换目标/转人工/别自动处置)",
         "admin_only": False,
         "params": {},
-        "returns": "{stats:{total, retry, retry_via_update_page, change_target, manual, "
-                   "investigating, confidence_high, confidence_provisional}, "
+        "returns": "{stats:{total, retry, retry_via_update_page, fix_request, change_target, "
+                   "manual, investigating, confidence_high, confidence_provisional}, "
                    "remediations:{枚举值: 该怎么办}, confidences:{枚举值: 可信到什么程度}, "
-                   "codes:{码: {meaning, remediation, confidence, note?}}, note}",
+                   "codes:{码: {meaning, remediation, confidence, note?, "
+                   "scenes?:[{match, meaning, remediation, confidence, note?}]}}, note}",
         "errors": "401=缺 apikey",
         "notes": "**用途**:任务失败后拿 reason 开头那截码来查,直接得到机读的处置分支,"
                  "不必再去 grep 源码猜语义。reason 形如 `code: 中文现场`,取冒号前那截查表;"
                  "查不到的码说明它绕过了注册表(CI 有闸,正常不该发生),按 investigating 处理。"
                  "**纯内存读**,零成本。"
-                 "⚠️ 四条读数纪律:"
+                 "⚠️ 五条读数纪律:"
                  "① **remediation 是唯一该看的字段**:retry=瞬态可原样重试;"
                  "retry_via_update_page=发布路径坏了但更新页通(先发布,再去更新页做同一件事);"
+                 "**fix_request=请求本身写错了**(必填项没给/值越界/id 不存在/名字冲突),"
+                 "照回执改入参重发,原样重试永远同样结果、也不必转人工;"
                  "change_target=对这个目标永远不会成功,换目标或放弃这一格;"
                  "manual=需要人介入(重登 / 人工分辨);"
                  "**investigating=成因未明,既不要自动重试也不要判定目标不可用**——"
                  "自动重试可能在给平台喂重复动作;"
-                 "② **confidence=provisional 的条目不要写死自动化分支**:证据不足或曾被推翻。"
-                 "change_target 只会出现在 high 上(误判会把还能救的目标判死),这一条有测试钉死;"
-                 "③ **首版 96% 是 investigating,这是事实不是缺陷**:只有拿到生产实证或人工"
-                 "操作验证的码才给裁决,猜一个 remediation 比留空更危险——本周两次误导错的"
-                 "不是「没写」,是「写了个想当然的」;"
-                 "④ **note 字段是血的教训**,有 note 的条目动手前先读:它记的是这个码曾经被"
-                 "怎么误判、被什么证据推翻。特别是 `note_not_found` —— 该码在删除与互刷两处"
-                 "复用且语义不同,表里的裁决只对删除场景有实证。",
+                 "② **有 scenes 的码必须拿整条 reason 去匹配**,不能只看表层:"
+                 "那是**一码多义**的码,表层裁决只是认不出场景时的保守回落。"
+                 "拿 scenes[].match 的子串在 reason 原文里找,命中哪支用哪支的裁决。"
+                 "`note_not_found` 就是这样——含「笔记管理页」判 manual(删除场景,免删直发),"
+                 "含「发布者主页」判 investigating(互刷场景**有假阳性在案**,别拿它熔断篇目);"
+                 "③ **confidence=provisional 的条目不要写死自动化分支**:证据不足或曾被推翻。"
+                 "change_target 与 fix_request 只会出现在 high 上,这两条有测试钉死;"
+                 "④ **investigating 占比高是事实不是缺陷**:只有拿到生产实证或人工操作验证的"
+                 "码才给裁决,猜一个 remediation 比留空更危险——本周两次误导错的不是「没写」,"
+                 "是「写了个想当然的」。这个数字只反映真正的未知,入参校验类不占它(走 fix_request);"
+                 "⑤ **note 字段是血的教训**,有 note 的条目动手前先读:它记的是这个码曾经被"
+                 "怎么误判、被什么证据推翻。",
     },
 ]
 

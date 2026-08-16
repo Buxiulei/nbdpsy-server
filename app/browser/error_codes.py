@@ -9,13 +9,23 @@
 细节(哪张卡、滚了几次、量到什么矩形)——那些留在原地,本表不改任何现有 reason 字符串。
 
 **收录口径**:``app/browser/`` 与 ``app/services/`` 里出现在失败 reason/error 字符串
-开头的 snake_case 码。生图层(``app/imagegen/``)与 HTTP 层的错误契约不在此表——前者是
-另一条链路,后者是 ``app/http/manifest.py`` 的 ``_ERROR_CONTRACT``。
+开头的 snake_case 码。
 
-**首版的诚实**:9 个码有裁决依据(生产实证或人工操作证伪),其余一律 ``investigating``。
-这不是偷懒,是本表的纪律——**写不出 remediation 就标 investigating,绝不猜**。一个猜出来
-的 remediation 比没有更危险:上面那两次翻车,错的不是"没写",是"写了个想当然的"。
-investigating 占比高恰恰是这张表要报告的事实:我们对大多数失败的处置方式还没想清楚。
+**未收录清单**(有意不收,不是漏了):
+
+* 生图层 ``app/imagegen/`` 的 5 个码——``anchor_read_failed`` / ``decode_failed`` /
+  ``moderation_blocked`` / ``openai_image_call_failed`` / ``openai_image_edit_failed``。
+  那是另一条链路(不起浏览器、不碰小红书会话),处置逻辑与本表这套不同族。
+* HTTP 层的错误契约(400/401/403/…)——在 ``app/http/manifest.py`` 的 ``_ERROR_CONTRACT``。
+
+**这张表的诚实**:只有拿到生产实证或人工验证的码才给出处置建议,剩下的一律
+``investigating``。这不是偷懒,是本表的纪律——**写不出 remediation 就标 investigating,
+绝不猜**。一个猜出来的 remediation 比没有更危险:上面那两次翻车,错的不是"没写",是
+"写了个想当然的"。investigating 占比就该只反映**真正的未知**——所以入参校验类失败
+(必填项没给、值越界、id 不存在)不占这个数,它们的处置是确定的,走 ``fix_request``。
+
+**一码多义**:同一个码在不同场景语义相反时,用 ``scenes`` 分支承载(见
+``note_not_found``),靠 reason 原文判别。表层裁决只能是保守回落,不能填某一支的裁决。
 
 **新增错误码必须入册**(C 级流程止血):``tests/test_error_codes_registry.py`` 是闸,
 新码不入册即红。
@@ -28,6 +38,9 @@ investigating 占比高恰恰是这张表要报告的事实:我们对大多数�
 REMEDIATIONS: dict[str, str] = {
     "retry": "可直接重试:失败是瞬态的(时序/渲染/滚动没到位),同样的入参再来一次有希望成功。",
     "retry_via_update_page": "换更新页路径重试:发布路径上这一步坏了,笔记发出去之后在更新页做同一件事是通的。",
+    "fix_request": "改请求重发:失败出在请求本身(必填项没给 / 值越界 / id 不存在 / 名字冲突),"
+                   "照回执把入参改掉再发一次即可。**原样重试永远是同样的结果**,"
+                   "也不必转人工——回执里通常已经把可用的取值列出来了。",
     "change_target": "换目标:对这个目标重试永远不会成功(平台侧的硬边界),要么换一个目标,要么放弃这一格。",
     "manual": "转人工:自动化到此为止,需要人介入(重新登录、人工分辨、平台侧已改变现状)。",
     "investigating": "成因未明,**不要自动处置**:既不要自动重试(可能在给平台喂重复动作),"
@@ -41,12 +54,34 @@ CONFIDENCES: dict[str, str] = {
 
 
 def _e(meaning: str, remediation: str = "investigating",
-       confidence: str = "provisional", note: str = "") -> dict[str, str]:
-    """一条注册项。默认值就是纪律:没裁决 = investigating/provisional。"""
-    entry = {"meaning": meaning, "remediation": remediation, "confidence": confidence}
+       confidence: str = "provisional", note: str = "",
+       scenes: list[dict] | None = None) -> dict:
+    """一条注册项。默认值就是纪律:没裁决 = investigating/provisional。
+
+    ``scenes`` 给**一码多义**的码用:同一个码在不同场景下语义与处置都不同,而两个场景
+    的 reason 原文不一样,``lookup()`` 就能靠原文把它们分开。表层裁决是认不出场景时的
+    保守回落,绝不能填某一个场景的裁决——那正是"一码两义"坑人的方式。
+    """
+    entry: dict = {
+        "meaning": meaning, "remediation": remediation, "confidence": confidence
+    }
     if note:
         entry["note"] = note
+    if scenes:
+        entry["scenes"] = scenes
     return entry
+
+
+def _scene(match: str, meaning: str, remediation: str, confidence: str,
+           note: str = "") -> dict:
+    """一个场景分支。``match`` 是在整条 reason 里找的判别子串。"""
+    scene = {
+        "match": match, "meaning": meaning,
+        "remediation": remediation, "confidence": confidence,
+    }
+    if note:
+        scene["note"] = note
+    return scene
 
 
 # ---------------------------------------------------------------------------
@@ -130,13 +165,29 @@ ERROR_CODES: dict[str, dict[str, str]] = {
 
     # --- 笔记级(note_ 前缀) -----------------------------------------------------
     "note_not_found": _e(
-        "在列表页(笔记管理页 / 发布者主页)按 note_id 或标题找不到这篇笔记的卡片",
-        "manual", "high",
-        note="删除场景的裁决:A 型「平台收走」——笔记在平台侧已经不在了,免删直发即可,"
-             "重试只会重复确认它不在。⚠️ **本码在两处复用、语义不同**:"
-             "app/browser/note_delete.py(管理页找不到要删的标题)与 "
-             "app/browser/matrix_interact.py(互刷时发布者主页找不到要互动的笔记)。"
-             "本条 remediation 只对删除场景有实证;互刷场景请勿直接套用,待裁决拆码或分场景登记。",
+        "在列表页按 note_id 或标题找不到这篇笔记的卡片",
+        "investigating", "provisional",
+        note="⚠️ **本码一码两义,处置必须看 reason 原文**(见 scenes):删除场景与互刷场景"
+             "复用了同一个码,而两者的裁决相反。表层这条是**认不出场景时的保守回落**,"
+             "不是任一场景的裁决——拿裸码查表得不到可用的处置,请把整条 reason 传给 "
+             "lookup()。拆码要改 reason 字符串,已排进 A1 几何统一层批次(那时这些文件"
+             "本来就要动),不在此版撞在飞分支。",
+        scenes=[
+            _scene(
+                "笔记管理页",
+                "删除场景:笔记管理页里找不到要删的那个标题",
+                "manual", "high",
+                note="A 型「平台收走」——笔记在平台侧已经不在了,免删直发即可,"
+                     "重试只会重复确认它不在。",
+            ),
+            _scene(
+                "发布者主页",
+                "互刷场景:发布者主页里找不到要互动的那篇笔记卡",
+                "investigating", "provisional",
+                note="**有假阳性在案**:2026-08-14《为什么心理咨询不给建议》被三票误判"
+                     "熔断,笔记实际还在。不要据此判定笔记已消失、更不要拿它去熔断篇目。",
+            ),
+        ],
     ),
     "note_card_no_box": _e("命中了笔记卡但取不到坐标,拒绝盲点"),
     "note_open_failed": _e("点开笔记后互动栏没有出现"),
@@ -146,8 +197,11 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "note_edit_aborted_before_submit": _e(
         "破坏性编辑步失败,已放弃提交:一次发布都没点,笔记原样未动"),
     "note_collection_exception": _e("笔记合集创建任务抛异常中断"),
-    "note_id_missing": _e("请求 payload 里没有 note_id"),
-    "note_not_eligible": _e("该笔记不在本号台账里,拒绝执行"),
+    "note_id_missing": _e("请求 payload 里没有 note_id", "fix_request", "high"),
+    "note_not_eligible": _e(
+        "该笔记不在本号台账里,或不是公开笔记(只处理 permission_code=0)",
+        "fix_request", "high",
+        note="换一篇本号的公开笔记重发;确信笔记是本号的就先跑一次台账同步。"),
 
     # --- 合集(collection / 播客合集) ---------------------------------------------
     "collection_already_absent": _e("该笔记本就不在任何合集里,零点击"),
@@ -162,11 +216,16 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "collection_chosen_unverifiable": _e("该笔记已在某合集里但读不出是哪个,拒绝覆盖"),
     "collection_entry_not_found": _e("页面上没有合集入口"),
     "collection_catalog_unavailable": _e("没收到合集列表接口响应,无法把 id 翻成名字"),
-    "collection_not_found": _e("该号的合集列表里没有请求的 collection_id"),
+    "collection_not_found": _e(
+        "该号的合集列表里没有请求的 collection_id", "fix_request", "high",
+        note="回执里带了该号现有的全部 collection_id,照着挑一个重发。"),
     "collection_item_not_found": _e("合集弹层里没有文案精确等于目标名的条目"),
     "collection_not_applied": _e("点选后合集区回读没变,未加上目标合集"),
-    "collection_name_empty": _e("合集名称是必填项,调用方没给"),
-    "collection_name_already_exists": _e("该号已有同名合集"),
+    "collection_name_empty": _e("合集名称是必填项,调用方没给", "fix_request", "high"),
+    "collection_name_already_exists": _e(
+        "该号已有同名合集", "fix_request", "high",
+        note="**没有创建任何东西**。平台不去重同名,重建只会多出一个空合集——"
+             "直接用回执里的 collection_id 去挂笔记,或换个名字重发。"),
     "collection_create_entry_not_found": _e("合集弹层底栏没有「创建合集」入口"),
     "collection_create_modal_not_shown": _e("点了「创建合集」但创建表单没出来"),
     "create_join_never_enabled": _e("名称已填但「创建并加入」按钮始终禁用"),
@@ -190,7 +249,9 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "activity_section_absent": _e("活动卡、活动区容器、区标题文案三样都读不到,判定活动区不在"),
     "activity_card_not_found": _e("活动区在,但(含「更多」面板在内)没有名为目标的活动卡"),
     "activity_catalog_unavailable": _e("没收到活动列表接口响应,无法把 id 翻成名字"),
-    "activity_not_found": _e("活动列表里没有请求的 activity_id"),
+    "activity_not_found": _e(
+        "活动列表里没有请求的 activity_id", "fix_request", "high",
+        note="活动频繁上下线,重新拉一次活动列表再挑 id 重发。"),
     "activity_name_unreadable": _e("活动 id 在列表响应里读不出活动名"),
     "activity_action_unexpected": _e("活动卡按钮文案与预期不符,疑似认错了元素"),
     "activity_action_detached": _e("重试时目标活动的按钮从页面上消失了"),
@@ -210,14 +271,19 @@ ERROR_CODES: dict[str, dict[str, str]] = {
 
     # --- 话题(topics) -----------------------------------------------------------
     "topic_not_confirmed_on_readback": _e("编辑器内点选了话题,但回读平台实况没有确认生效"),
-    "topic_truncated_over_cap": _e("现有话题已够多,补上会超过平台话题数上限,已截断"),
+    "topic_truncated_over_cap": _e(
+        "现有话题已够多,补上会超过平台话题数上限,本个未补(追加语义:先来的先补)",
+        "fix_request", "high",
+        note="少给几个话题,或先删掉已有的再补。原样重发只会再被截一次。"),
     "topics_exception": _e("话题步抛异常中断"),
 
     # --- 图片增删(images) -------------------------------------------------------
     "image_count_mismatch": _e("页面实际图数与调用方声明的 expected_image_count 不符"),
     "image_count_unconfirmable": _e(
         "图数双判据没取到一致值,图数不可确认,拒绝发出任何增删点击"),
-    "expected_image_count_missing": _e("请求了图片增删却没声明 expected_image_count"),
+    "expected_image_count_missing": _e(
+        "请求了图片增删却没声明 expected_image_count", "fix_request", "high",
+        note="这是防误删的必填互锁:先读当前图数,带上它再发。"),
     "unexpected_dialog_after_close_click": _e("点删除按钮后冒出未预期的弹窗"),
     "image_remove_not_applied": _e("点了指定序号图的删除按钮但图数没减少"),
     "close_btn_not_found": _e("目标序号图的容器里没有删除按钮"),
@@ -229,7 +295,8 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "image_card_not_in_viewport": _e("滚了封顶轮数,目标序号图仍没进视口"),
     "image_ordinal_not_found": _e("页面上没有该序号的图容器"),
     "image_ordinal_ambiguous": _e("该序号的图容器命中多个,无法确定唯一目标"),
-    "add_images_empty": _e("没有要追加的图片路径(调用方不该走到这里)"),
+    "add_images_empty": _e(
+        "没有要追加的图片路径(调用方不该走到这里)", "fix_request", "high"),
     "set_input_files_failed": _e("往图片通道灌文件失败"),
     "image_add_not_rendered": _e("灌入图片后页面没渲染出新增的图"),
     "image_input_unreadable": _e("枚举页面 file input 失败"),
@@ -241,14 +308,17 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "title_type_failed": _e("往标题框敲字时抛异常"),
     "title_readback_unavailable": _e("输入后读不回标题值,无法确认是否生效"),
     "title_readback_mismatch": _e("标题回读值与目标不符"),
-    "content_too_long_for_note": _e("新正文长度超过该笔记允许的上限"),
+    "content_too_long_for_note": _e(
+        "新正文长度超过该笔记允许的上限 max(900, 原文长度)", "fix_request", "high",
+        note="编辑期只许不变长(0.23.2 起):把正文压到回执给的上限内再发。"),
     "body_editor_not_found": _e("正文编辑器未命中或滚不进视口"),
     "content_type_failed": _e("往正文编辑器敲字时抛异常"),
     "content_readback_mismatch": _e("正文回读值与目标不符"),
     "content_read_exception": _e("读取笔记正文时抛异常"),
 
     # --- 可见性与权限(visibility / permission) ----------------------------------
-    "unsupported_privacy": _e("请求的可见性档位本期不支持(只做 0=公开 / 1=仅自己可见)"),
+    "unsupported_privacy": _e(
+        "请求的可见性档位本期不支持(只做 0=公开 / 1=仅自己可见)", "fix_request", "high"),
     "need_manual_login": _e(
         "笔记管理页始终没渲染出笔记卡,creator 域可能需要重新扫码登录"),
     "card_no_box": _e("命中卡片坐标不可得,拒绝操作"),
@@ -310,7 +380,7 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "media_fetch_failed": _e("抓取笔记媒体资源失败"),
 
     # --- 评论(comment) ----------------------------------------------------------
-    "comment_text_empty": _e("调用方没提供评论文案"),
+    "comment_text_empty": _e("调用方没提供评论文案", "fix_request", "high"),
     "comment_input_not_ready": _e("评论输入框未就绪"),
     "comment_submit_disabled": _e("评论发送键仍是禁用态"),
     "comment_unverified": _e("发送后评论没有出现在列表里"),
@@ -320,13 +390,31 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "interact_exception": _e("互动任务在 service 层抛异常中断"),
     "scan_exception": _e("合集批量扫描抛异常中断"),
     "remove_exception": _e("合集批量移出抛异常中断"),
-    "no_component_requested": _e("请求里一个可编辑组件都没带,没有可执行的动作"),
+    "no_component_requested": _e(
+        "请求里一个可编辑组件都没带,没有可执行的动作", "fix_request", "high"),
 }
 
 
-def lookup(code: str) -> dict[str, str] | None:
-    """按码查处置建议。码可以带后缀细节(``"code: 现场文案"``),取冒号前那截。"""
-    return ERROR_CODES.get(code.split(":", 1)[0].strip())
+def lookup(reason: str) -> dict | None:
+    """按码查处置建议。**传整条 reason,不要只传码。**
+
+    ``reason`` 形如 ``"code: 中文现场"``,取冒号前那截当码。对带 ``scenes`` 的一码多义
+    码,再拿整条原文去匹配场景——传裸码就只能拿到保守的表层回落,拿不到真正可用的裁决。
+    命中场景时回执多一个 ``scene`` 字段标明是哪一支。
+    """
+    entry = ERROR_CODES.get(reason.split(":", 1)[0].strip())
+    if entry is None:
+        return None
+    scenes = entry.get("scenes")
+    if not scenes:
+        return entry
+    for scene in scenes:
+        if scene["match"] in reason:
+            resolved = {k: v for k, v in entry.items() if k != "scenes"}
+            resolved.update({k: v for k, v in scene.items() if k != "match"})
+            resolved["scene"] = scene["match"]
+            return resolved
+    return entry  # 认不出场景 → 回落表层的保守裁决
 
 
 def registry_stats() -> dict[str, int]:
