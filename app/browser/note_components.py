@@ -115,9 +115,14 @@ _QUOTE_LIST_WRAP = ".d-modal.select-note-modal .select-note-modal__list-wrap"
 # 干净的单条文案在 ``_QUOTE_TOAST_TEXT`` 那个叶子上,故优先读叶子。
 _QUOTE_TOAST = ".d-new-toast"
 _QUOTE_TOAST_TEXT = ".d-new-toast .d-toast-description"
-# 拒绝语义的判据只认这四个字。夹具实测原文是「非公开可见笔记,无法引用」,但把整句写死
-# 会被平台换一个字就绕过;而「无法引用」四个字就是这条 toast 的语义本身。
-_QUOTE_TOAST_REJECT_MARK = "无法引用"
+# 拒绝语义的判据只认短语义子串,不写整句 —— 整句写死会被平台换一个字就绕过。
+# 平台拒绝引用的 toast 话术**至少有两套**(2026-08-16 号7 探针实锤):
+#   「非公开可见笔记，无法引用」   —— 含「无法引用」
+#   「商业笔记不可被引用」         —— 含「不可被引用」,老话术子串匹配不上!
+# 只匹配一套的后果已付过学费:号7 在商业笔记上失败 8 次全被错报成
+# quote_card_select_not_applied(toast 读取落空掉进 not_applied 分支),
+# 0.24.5 整个修复方向被这条错误码带偏。新增话术时**加进元组**,别改成单串。
+_QUOTE_TOAST_REJECT_MARKS = ("无法引用", "不可被引用")
 _QUOTE_CONFIRM_TEXT = "确认引用"
 # 「确认引用」的**禁用态判据**(quote_modal 夹具实测:未选中任何卡时按钮就是禁用的)。
 # 夹具里那颗按钮的属性原文::
@@ -1935,7 +1940,7 @@ def _read_quote_reject_toast(page) -> str:
             continue
         for node in nodes:
             text = _norm_safe_text(node)
-            if _QUOTE_TOAST_REJECT_MARK in text:
+            if any(mark in text for mark in _QUOTE_TOAST_REJECT_MARKS):
                 return text
     return ""
 
@@ -1956,11 +1961,11 @@ def _select_quote_card(page, human: SyncHumanActions, card, label: str) -> Dict[
 
     - ``quote_card_offscreen`` —— 目标卡滚不进候选列表可视区,**一次都没点**
       (点区外坐标只会命中别的元素)。detail 带卡片矩形与可视区矩形两组数。
-    - ``quote_target_not_quotable`` —— 点卡之后页面上出现了含「无法引用」的平台提示。
-      **只是"点完出现了这条提示"这个事实**,不是"这篇不可引用"的结论:2026-08-14
-      人工在同一目标(002c0c)上手动引用成功,可见平台并未禁止;而 toast 根容器会把历史
-      通知累加进同一个节点,提示本身也可能是**上一次**操作留下的。detail 照抄原文,
-      归因交给看日志的人。
+    - ``quote_target_not_quotable`` —— 点卡之后页面上出现了拒绝引用的平台提示
+      (话术至少两套,见 ``_QUOTE_TOAST_REJECT_MARKS``)。detail 照抄原文,归因指引
+      按话术分支:「无法引用」有 2026-08-14 人工引用成功的误报先例,先重试;
+      「不可被引用」是 2026-08-16 号7 双探针实锤的按篇硬禁,换目标。详见
+      ``_not_quotable`` docstring。
     - ``quote_card_select_not_applied`` —— 点了、没提示、确认钮也没解禁,属于点击没生效。
       这一种才重试:按本仓堆叠浮层纪律**小目标关随机偏移**(卡片中心是选中命中率最稳的
       落点,0.3~0.7 的随机偏移可能落在封面角标/遮罩这类吃掉事件的子元素上)。
@@ -2038,20 +2043,31 @@ def _card_offscreen(label: str, state: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _not_quotable(label: str, toast: str) -> Dict[str, Any]:
-    """点完卡出现了含「无法引用」的平台提示:**原文照抄**,不做任何转译、也不下结论。
+    """点完卡出现了平台拒绝提示:**原文照抄**,不做转译;归因指引按话术分支。
 
-    转译等于把平台的原话换成我们的猜测,而这条提示的**归因并不确定**:
-    2026-08-14 人工在同一目标上手动引用成功,证明平台并未禁止引用它;提示既可能来自
-    点击落在候选卡之外命中的其它元素,也可能是 toast 根容器累加下来的历史通知。
-    所以这里只报"出现了这条提示"这个事实,由看日志的人结合矩形数据判因。
+    两套话术的既有证据方向**相反**,不能共用一句归因指引(共用过一次,0.24.5 的学费):
+
+    - 「无法引用」(如「非公开可见笔记，无法引用」):2026-08-14 人工在同一目标(002c0c)
+      手动引用**成功**,存在误报先例 —— 提示可能来自点击落在候选卡之外命中的其它元素,
+      或 toast 根容器累加的历史通知,先重试别急着换目标。
+    - 「不可被引用」(「商业笔记不可被引用」):2026-08-16 号7 两次独立探针、同一目标
+      (01b9e9)同一 toast,平台按篇硬禁实锤 —— 重试无用,应换引用目标。
+
+    两支都只报事实+证据方向,不下"必然"结论:toast 累加的机械不确定性对两套话术
+    同样存在,最终归因交给看日志的人结合矩形数据判。
     """
     logger.warning(f"[note_components] 点候选卡「{label}」后出现平台提示: {toast}")
+    if "不可被引用" in toast:
+        guidance = ("既有证据指向平台按篇硬禁(2026-08-16 号7 两次独立探针同一目标同 toast),"
+                    "重试无用,应换引用目标")
+    else:
+        guidance = ("**注意**:该提示可能来自点击落在候选卡之外命中的其它元素,"
+                    "且 toast 容器会累加历史通知 —— 不能据此断定该笔记不可被引用"
+                    "(2026-08-14 实测同一目标人工可成功引用)")
     return {
         "status": "error",
         "reason": f"quote_target_not_quotable: 点了候选卡「{label}」,页面出现平台提示"
-                  f"「{toast}」。**注意**:该提示可能来自点击落在候选卡之外命中的其它元素,"
-                  f"且 toast 容器会累加历史通知 —— 不能据此断定该笔记不可被引用"
-                  f"(2026-08-14 实测同一目标人工可成功引用)",
+                  f"「{toast}」。{guidance}",
         "platform_toast": toast,
     }
 
