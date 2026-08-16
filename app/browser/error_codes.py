@@ -1,0 +1,343 @@
+"""浏览器层错误码注册表:码 → 语义 → remediation,供调用方**机读**。
+
+**为什么有这个文件**(2026-08-14,债务台账 #1):浏览器层 170+ 个失败码散在 reason
+字符串里,"这个失败该重试 / 该换目标 / 该转人工"的知识只活在文案里。本周因此翻车两次——
+``quote_target_not_quotable`` 的"重试无用"被人工操作证伪、``quote_card_select_not_applied``
+差点被标成可重试。调用方(运营 agent / 调度器)拿到一个码,没有任何机读的处置依据。
+
+**这张表只回答一个问题**:拿到这个码,下一步该干什么。它**不**替代 reason 文案里的现场
+细节(哪张卡、滚了几次、量到什么矩形)——那些留在原地,本表不改任何现有 reason 字符串。
+
+**收录口径**:``app/browser/`` 与 ``app/services/`` 里出现在失败 reason/error 字符串
+开头的 snake_case 码。生图层(``app/imagegen/``)与 HTTP 层的错误契约不在此表——前者是
+另一条链路,后者是 ``app/http/manifest.py`` 的 ``_ERROR_CONTRACT``。
+
+**首版的诚实**:9 个码有裁决依据(生产实证或人工操作证伪),其余一律 ``investigating``。
+这不是偷懒,是本表的纪律——**写不出 remediation 就标 investigating,绝不猜**。一个猜出来
+的 remediation 比没有更危险:上面那两次翻车,错的不是"没写",是"写了个想当然的"。
+investigating 占比高恰恰是这张表要报告的事实:我们对大多数失败的处置方式还没想清楚。
+
+**新增错误码必须入册**(C 级流程止血):``tests/test_error_codes_registry.py`` 是闸,
+新码不入册即红。
+"""
+
+# ---------------------------------------------------------------------------
+# remediation 枚举:调用方拿到码之后该做什么。五个值互斥,不给"看情况"。
+# ---------------------------------------------------------------------------
+
+REMEDIATIONS: dict[str, str] = {
+    "retry": "可直接重试:失败是瞬态的(时序/渲染/滚动没到位),同样的入参再来一次有希望成功。",
+    "retry_via_update_page": "换更新页路径重试:发布路径上这一步坏了,笔记发出去之后在更新页做同一件事是通的。",
+    "change_target": "换目标:对这个目标重试永远不会成功(平台侧的硬边界),要么换一个目标,要么放弃这一格。",
+    "manual": "转人工:自动化到此为止,需要人介入(重新登录、人工分辨、平台侧已改变现状)。",
+    "investigating": "成因未明,**不要自动处置**:既不要自动重试(可能在给平台喂重复动作),"
+                     "也不要据此判定目标不可用。攒取证,等裁决。",
+}
+
+CONFIDENCES: dict[str, str] = {
+    "high": "有生产实证或人工操作验证支撑,可据此写自动化分支。",
+    "provisional": "暂定,证据不足或曾被推翻。写自动化分支前先确认本条有没有更新。",
+}
+
+
+def _e(meaning: str, remediation: str = "investigating",
+       confidence: str = "provisional", note: str = "") -> dict[str, str]:
+    """一条注册项。默认值就是纪律:没裁决 = investigating/provisional。"""
+    entry = {"meaning": meaning, "remediation": remediation, "confidence": confidence}
+    if note:
+        entry["note"] = note
+    return entry
+
+
+# ---------------------------------------------------------------------------
+# 注册表本体。分族排列,族内按代码出现顺序。
+# ---------------------------------------------------------------------------
+
+ERROR_CODES: dict[str, dict[str, str]] = {
+
+    # --- 引用笔记(quote):本周两次误导的案发现场,首批裁决最密的一族 -------------
+    "quote_entry_not_found": _e("更新页上没有「引用笔记」入口"),
+    "quoted_note_not_in_candidates_after_scroll": _e(
+        "自家笔记路径:候选列表滚完仍没有台账里那篇目标笔记",
+        "change_target", "high",
+        note="候选窗口约 50 篇上限、按时间倒序,更老的笔记翻页也救不出来(债务台账 #3)。"
+             "对这个目标重试等于白起一次会话。",
+    ),
+    "quoted_note_candidates_truncated": _e(
+        "候选列表滚到封顶轮数仍在出新页,列表没被穷尽,「没找到」这个结论本身不可信"),
+    "quote_other_tab_not_found": _e("引用弹窗里没有「他人笔记」tab"),
+    "quote_other_input_not_found": _e("他人笔记 tab 里没有笔记链接输入框"),
+    "quote_other_id_mismatch": _e("他人笔记检索返回空,或返回的 note_id 与请求的目标不符"),
+    "quote_other_not_unique": _e("按 note_id 检索命中多张候选卡,无法确定唯一目标"),
+    "quote_not_applied": _e("点了确认,但引用区回读仍是未设置态"),
+    "quote_untitled_position_unverifiable": _e(
+        "无标题笔记按位置定位时,接口条数与页面卡片数对不上,位置不可信"),
+    "quote_untitled_index_out_of_range": _e("算出的无标题笔记卡片位置越出候选卡范围"),
+    "quote_card_select_not_applied": _e(
+        "点了候选卡、没出平台提示、确认钮也没解禁——没能确认选中",
+        "investigating", "provisional",
+        note="2026-08-14 差点被标成可重试。当前主要怀疑是**点击没命中候选卡**"
+             "(0.24.4/0.24.5 已修一层几何,见 quote_card_offscreen),但这只是怀疑不是定论;"
+             "在拿到成因之前不要自动重试——同族的 quote_target_not_quotable 已经证明过"
+             "想当然的判据会错。",
+    ),
+    "quote_card_offscreen": _e(
+        "候选卡滚了封顶次数仍未完整进入弹窗可视区,拒绝盲点",
+        "retry", "high",
+        note="修复后已自动重滚(卡片区外那族 bug),重试有意义。",
+    ),
+    "quote_target_not_quotable": _e(
+        "点了候选卡,页面弹出平台侧「不可引用」提示",
+        "investigating", "provisional",
+        note="曾被标 change_target(判为平台硬边界),2026-08-14 被**人工手动操作成功**证伪——"
+             "同一篇笔记(002c0c)人去点是能引用的。提示可能来自点击落在候选卡之外命中了别的"
+             "元素,且 toast 容器会累加历史通知(读到的未必是这次点出来的)。"
+             "**不能据此断定该笔记不可被引用。**",
+    ),
+    "quote_confirm_not_found": _e("引用弹窗里没有确认按钮"),
+    "quote_confirm_disabled": _e("引用弹窗的确认按钮是禁用态,拒绝点击"),
+    "quote_candidates_unavailable": _e(
+        "打开引用弹窗后始终没收到候选笔记列表响应",
+        "retry", "provisional",
+        note="弹窗未开族(债务台账 #2):15 例中 14 例没有伴随的「滚不进」告警,成因未明。"
+             "暂按瞬态处理可重试,但重试成功率没有实证支撑。",
+    ),
+    "quoted_note_not_in_candidates": _e("已加载的候选列表里没有目标笔记(未做滚动穷尽)"),
+    "quote_card_not_unique_by_title": _e("弹窗里同标题候选卡多张,按标题无法确定唯一目标"),
+
+    # --- 封面(cover) -----------------------------------------------------------
+    "cover_exception": _e(
+        "封面设置步抛异常中断",
+        "retry_via_update_page", "high",
+        note="发布路径上 3/3 失败,同一动作在更新页 3/3 成功(债务台账 #4)。"
+             "发布路径的根治没做,绕行是先发布再去更新页设封面。",
+    ),
+    "cover_section_not_found": _e("页面上找不到封面区"),
+    "cover_upload_entry_not_found": _e("封面区里既没有 file input 也没有可点的上传位"),
+    "cover_file_input_not_found": _e("点了上传位(或切到上传 tab)仍没等到 file input"),
+    "cover_set_input_failed": _e("往封面 file input 灌图片文件失败"),
+    "cover_preview_unchanged": _e("灌了封面图但封面区预览没有变化"),
+    "cover_state_unreadable": _e("封面区在,但读不出当前封面是不是平台自动首帧"),
+    "cover_already_custom": _e("当前已是自定义封面(不是平台自动首帧),不覆盖"),
+    "cover_entry_not_found": _e("悬停缩略图后仍找不到封面编辑入口"),
+    "cover_entry_unreadable": _e("读取封面编辑入口时抛异常"),
+    "cover_entry_text_mismatch": _e("封面编辑入口的文案与预期不符,疑似认错了元素"),
+    "cover_entry_rect_unmeasurable": _e("封面编辑入口量不到矩形,拿不到落点,拒绝盲点"),
+    "cover_modal_not_opened": _e("点了封面编辑入口但封面弹窗超时未打开"),
+    "cover_upload_tab_not_found": _e("封面弹窗里没有上传 tab"),
+    "cover_confirm_not_enabled": _e("灌了图但封面弹窗的确定按钮一直没变可用"),
+    "cover_modal_not_closed": _e("点了确定但封面弹窗超时未关闭"),
+
+    # --- 笔记级(note_ 前缀) -----------------------------------------------------
+    "note_not_found": _e(
+        "在列表页(笔记管理页 / 发布者主页)按 note_id 或标题找不到这篇笔记的卡片",
+        "manual", "high",
+        note="删除场景的裁决:A 型「平台收走」——笔记在平台侧已经不在了,免删直发即可,"
+             "重试只会重复确认它不在。⚠️ **本码在两处复用、语义不同**:"
+             "app/browser/note_delete.py(管理页找不到要删的标题)与 "
+             "app/browser/matrix_interact.py(互刷时发布者主页找不到要互动的笔记)。"
+             "本条 remediation 只对删除场景有实证;互刷场景请勿直接套用,待裁决拆码或分场景登记。",
+    ),
+    "note_card_no_box": _e("命中了笔记卡但取不到坐标,拒绝盲点"),
+    "note_open_failed": _e("点开笔记后互动栏没有出现"),
+    "note_not_locatable": _e(
+        "平台列表里没有该 note_id 且标题兜底也定位不到(标题为空 / 同题多张)"),
+    "note_components_all_failed": _e("请求的组件或话题一项都没确认生效"),
+    "note_edit_aborted_before_submit": _e(
+        "破坏性编辑步失败,已放弃提交:一次发布都没点,笔记原样未动"),
+    "note_collection_exception": _e("笔记合集创建任务抛异常中断"),
+    "note_id_missing": _e("请求 payload 里没有 note_id"),
+    "note_not_eligible": _e("该笔记不在本号台账里,拒绝执行"),
+
+    # --- 合集(collection / 播客合集) ---------------------------------------------
+    "collection_already_absent": _e("该笔记本就不在任何合集里,零点击"),
+    "collection_remove_unverifiable": _e(
+        "合集区文案读得出但无法确认它就是目标合集,拒绝盲点移出"),
+    "collection_in_another_not_target": _e("该笔记在别的合集里,不是要移出的那个"),
+    "collection_chip_vanished": _e("滚动后合集展示条不见了,拒绝盲点"),
+    "close_icon_not_found_after_hover": _e("悬停合集展示条后仍查不到移出用的 × 图标"),
+    "collection_remove_unknown_modal": _e("点 × 后冒出未验证过的弹窗,拒绝继续"),
+    "collection_not_removed": _e("点了 × 之后合集区回读没变,未移出"),
+    "collection_already_in_another": _e("该笔记已在别的合集里(一篇只能属一个合集)"),
+    "collection_chosen_unverifiable": _e("该笔记已在某合集里但读不出是哪个,拒绝覆盖"),
+    "collection_entry_not_found": _e("页面上没有合集入口"),
+    "collection_catalog_unavailable": _e("没收到合集列表接口响应,无法把 id 翻成名字"),
+    "collection_not_found": _e("该号的合集列表里没有请求的 collection_id"),
+    "collection_item_not_found": _e("合集弹层里没有文案精确等于目标名的条目"),
+    "collection_not_applied": _e("点选后合集区回读没变,未加上目标合集"),
+    "collection_name_empty": _e("合集名称是必填项,调用方没给"),
+    "collection_name_already_exists": _e("该号已有同名合集"),
+    "collection_create_entry_not_found": _e("合集弹层底栏没有「创建合集」入口"),
+    "collection_create_modal_not_shown": _e("点了「创建合集」但创建表单没出来"),
+    "create_join_never_enabled": _e("名称已填但「创建并加入」按钮始终禁用"),
+    "collection_name_input_not_found": _e("创建表单里认不出合集名称输入框"),
+    "collection_desc_input_not_found": _e("传了简介但表单里认不出简介框"),
+    "collection_desc_input_ambiguous": _e("简介框与名称框认成了同一个元素,拒绝写入"),
+    "create_modal_still_open": _e("点了「创建并加入」但表单一直没收起"),
+    "verify_reload_failed": _e("表单已收起,但重进载体笔记更新页失败,无法回读确认"),
+    "verify_list_unreadable": _e("表单已收起,但干净列表回读失败,无法确认结果"),
+    "collection_absent_from_fresh_list": _e("表单收起了,但重进更新页后的干净列表里没有这个合集"),
+    "collection_remove_not_verified": _e("提交后回读没确认移出生效"),
+    "collection_create_page_not_loaded": _e("点了新建但播客合集创建页没出来"),
+    "collection_cover_input_not_found": _e("播客合集创建页没有封面 file input"),
+    "collection_cover_set_input_failed": _e("往播客合集封面 file input 灌文件失败"),
+    "create_button_never_enabled": _e("播客合集三项都填了但「创建」按钮始终禁用"),
+    "create_button_vanished": _e("播客合集「创建」按钮刚才还在,取用时不见了"),
+    "create_form_still_open": _e("点了「创建」但播客合集创建表单一直没收起"),
+    "create_page_closed_name_missing": _e("创建表单收起了,但合集区里找不到这个新合集"),
+
+    # --- 活动(activity) ---------------------------------------------------------
+    "activity_section_absent": _e("活动卡、活动区容器、区标题文案三样都读不到,判定活动区不在"),
+    "activity_card_not_found": _e("活动区在,但(含「更多」面板在内)没有名为目标的活动卡"),
+    "activity_catalog_unavailable": _e("没收到活动列表接口响应,无法把 id 翻成名字"),
+    "activity_not_found": _e("活动列表里没有请求的 activity_id"),
+    "activity_name_unreadable": _e("活动 id 在列表响应里读不出活动名"),
+    "activity_action_unexpected": _e("活动卡按钮文案与预期不符,疑似认错了元素"),
+    "activity_action_detached": _e("重试时目标活动的按钮从页面上消失了"),
+    "activity_not_linked": _e("点满封顶次数后活动仍未挂上"),
+
+    # --- 原创声明(original) -----------------------------------------------------
+    "original_consent_checkbox_not_found": _e("原创协议弹窗里没找到同意复选框"),
+    "original_consent_not_ticked": _e("点了协议复选框但回读没勾上"),
+    "original_confirm_never_enabled": _e("勾了同意但原创声明确认按钮始终禁用"),
+    "original_confirm_not_found": _e("读到按钮可点,但按文案取不到确认按钮"),
+    "original_modal_not_closed": _e("点了声明原创但协议弹窗仍在"),
+    "original_switch_not_on_after_confirm": _e("弹窗关了但原创开关行回读仍是关"),
+    "original_entry_not_found": _e("页面上没有「原创声明」入口"),
+    "original_switch_not_found": _e("原创声明行里没有开关元素"),
+    "original_not_applied": _e("点满封顶轮数开关仍未进入目标态"),
+    "original_exception": _e("原创声明步抛异常中断"),
+
+    # --- 话题(topics) -----------------------------------------------------------
+    "topic_not_confirmed_on_readback": _e("编辑器内点选了话题,但回读平台实况没有确认生效"),
+    "topic_truncated_over_cap": _e("现有话题已够多,补上会超过平台话题数上限,已截断"),
+    "topics_exception": _e("话题步抛异常中断"),
+
+    # --- 图片增删(images) -------------------------------------------------------
+    "image_count_mismatch": _e("页面实际图数与调用方声明的 expected_image_count 不符"),
+    "image_count_unconfirmable": _e(
+        "图数双判据没取到一致值,图数不可确认,拒绝发出任何增删点击"),
+    "expected_image_count_missing": _e("请求了图片增删却没声明 expected_image_count"),
+    "unexpected_dialog_after_close_click": _e("点删除按钮后冒出未预期的弹窗"),
+    "image_remove_not_applied": _e("点了指定序号图的删除按钮但图数没减少"),
+    "close_btn_not_found": _e("目标序号图的容器里没有删除按钮"),
+    "close_btn_rect_unreadable": _e("目标序号图的删除按钮矩形读不出,拿不到落点"),
+    "close_point_unverifiable": _e("删除按钮落点上是什么元素无法回读,拒绝盲点"),
+    "close_point_mismatch": _e("删除按钮落点上命中的不是删除按钮,拒绝盲点"),
+    "viewport_unreadable": _e("读不出视口高度,无法确认目标图在视口内"),
+    "image_card_rect_unreadable": _e("目标序号图的矩形读不出或为空"),
+    "image_card_not_in_viewport": _e("滚了封顶轮数,目标序号图仍没进视口"),
+    "image_ordinal_not_found": _e("页面上没有该序号的图容器"),
+    "image_ordinal_ambiguous": _e("该序号的图容器命中多个,无法确定唯一目标"),
+    "add_images_empty": _e("没有要追加的图片路径(调用方不该走到这里)"),
+    "set_input_files_failed": _e("往图片通道灌文件失败"),
+    "image_add_not_rendered": _e("灌入图片后页面没渲染出新增的图"),
+    "image_input_unreadable": _e("枚举页面 file input 失败"),
+    "image_input_not_found": _e("所有 file input 里认不出图片批量通道"),
+    "image_input_ambiguous": _e("图片批量通道命中多个 input,无法确定用哪个"),
+
+    # --- 标题与正文(title / content) --------------------------------------------
+    "title_input_not_found": _e("标题输入框未命中或滚不进视口"),
+    "title_type_failed": _e("往标题框敲字时抛异常"),
+    "title_readback_unavailable": _e("输入后读不回标题值,无法确认是否生效"),
+    "title_readback_mismatch": _e("标题回读值与目标不符"),
+    "content_too_long_for_note": _e("新正文长度超过该笔记允许的上限"),
+    "body_editor_not_found": _e("正文编辑器未命中或滚不进视口"),
+    "content_type_failed": _e("往正文编辑器敲字时抛异常"),
+    "content_readback_mismatch": _e("正文回读值与目标不符"),
+    "content_read_exception": _e("读取笔记正文时抛异常"),
+
+    # --- 可见性与权限(visibility / permission) ----------------------------------
+    "unsupported_privacy": _e("请求的可见性档位本期不支持(只做 0=公开 / 1=仅自己可见)"),
+    "need_manual_login": _e(
+        "笔记管理页始终没渲染出笔记卡,creator 域可能需要重新扫码登录"),
+    "card_no_box": _e("命中卡片坐标不可得,拒绝操作"),
+    "action_btns_unexpected": _e("悬停后卡内操作按钮数量与预期不符,疑似 DOM 改版"),
+    "permission_btn_mismatch": _e("首个操作按钮的 class 与「权限设置」不符,疑似认错"),
+    "delete_btn_mismatch": _e("末个操作按钮的 class 与「删除」不符,疑似认错"),
+    "permission_modal_not_found": _e("点权限设置后没出现任何弹窗"),
+    "wrong_modal": _e("弹出的弹窗校验不通过,不是权限弹窗"),
+    "perm_select_not_found": _e("权限弹窗内没有档位下拉"),
+    "option_not_found": _e("下拉选项里没有文案精确等于目标档位的条目"),
+    "verify_note_missing": _e("回读的笔记列表里找不到这篇,无法确认可见性是否生效"),
+    "verify_unchanged": _e("回读的 permission_code 仍不是目标档位"),
+    "permission_unreadable": _e("读不到当前权限档位,拒绝编辑"),
+    "permission_changed_before_submit": _e("提交前权限档位发生了变化,拒绝带着未知态提交"),
+
+    # --- 删除(delete) -----------------------------------------------------------
+    "trash_icon_not_found": _e("悬停笔记卡后未找到删除图标"),
+    "confirm_dialog_not_found": _e("点删除图标后未出现确认弹窗"),
+    "wrong_dialog": _e("弹窗不含「删除」字样,疑似点错图标,已 Escape"),
+    "confirm_button_not_found": _e("确认弹窗内未找到确认按钮"),
+    "delete_not_effective": _e("确认后同题卡数没有减少"),
+    "ambiguous_title": _e(
+        "笔记管理页同标题的卡多张,无法确定删除目标,拒绝执行",
+        "manual", "high",
+        note="同题多篇需要人分辨哪一篇该删(债务台账 #10:同题新旧并存按标题取数必错)。"
+             "确系同题清理(删 N 留 1)可带 allow_ambiguous 重试。",
+    ),
+
+    # --- 发布按钮与提交(publish) -------------------------------------------------
+    "publish_host_not_found": _e("页面上没有发布按钮宿主元素"),
+    "publish_button_not_located": _e("宿主像素带内没找到足够的小红书红像素,定位不出发布按钮"),
+    "publish_point_mismatch": _e("算出的发布按钮落点上命中的不是发布按钮,拒绝盲点"),
+    "editor_not_ready": _e("更新页始终没渲染出编辑器就绪标志"),
+    "skipped_due_to_abort": _e("前序破坏性编辑步失败,本步一次都没执行"),
+    "restore_exception": _e("失败回滚(还原原状)时抛异常"),
+    "components_exception": _e("组件编辑任务在 sync_client 层抛异常中断"),
+
+    # --- 播客(podcast) ----------------------------------------------------------
+    "podcast_tab_not_active": _e("切不到「发播客」tab"),
+    "podcast_collection_field_not_found": _e("播客发布表单里没有合集选择字段"),
+    "podcast_collection_not_in_options": _e("播客合集候选里没有目标合集"),
+    "podcast_collection_unverified": _e("点了目标合集但表单里回读不到它"),
+    "podcast_collection_exception": _e("播客合集任务抛异常中断"),
+    "audio_cover_set_input_failed": _e("往播客音频封面通道灌文件失败"),
+
+    # --- 会话与账号级(session / profile) -----------------------------------------
+    "profile_not_loaded": _e(
+        "发布者主页没渲染出任何笔记卡",
+        "manual", "high",
+        note="账号会话半死(cookie 在但页面拿不到数据),需要人重新扫码登录。"
+             "自动重试只会连续起会话而全部落空。",
+    ),
+    "browser_start_failed": _e("浏览器会话起不来(账号级进程 / camoufox 启动失败)"),
+    "tab_not_found": _e("目标 tab 在页面上找不到"),
+    "draftbox_not_found": _e("未找到草稿箱入口(creator 会话可能不可达)"),
+    "no_posted_response": _e("笔记管理页始终未返回笔记列表接口响应"),
+    "no_data": _e("数据看板暂无笔记数据(新发笔记通常次日才入看板),无文件可导出"),
+    "export_failed": _e("笔记数据导出抛异常中断"),
+    "media_fetch_failed": _e("抓取笔记媒体资源失败"),
+
+    # --- 评论(comment) ----------------------------------------------------------
+    "comment_text_empty": _e("调用方没提供评论文案"),
+    "comment_input_not_ready": _e("评论输入框未就绪"),
+    "comment_submit_disabled": _e("评论发送键仍是禁用态"),
+    "comment_unverified": _e("发送后评论没有出现在列表里"),
+    "comment_exception": _e("评论任务抛异常中断"),
+
+    # --- 服务层包装(services) ----------------------------------------------------
+    "interact_exception": _e("互动任务在 service 层抛异常中断"),
+    "scan_exception": _e("合集批量扫描抛异常中断"),
+    "remove_exception": _e("合集批量移出抛异常中断"),
+    "no_component_requested": _e("请求里一个可编辑组件都没带,没有可执行的动作"),
+}
+
+
+def lookup(code: str) -> dict[str, str] | None:
+    """按码查处置建议。码可以带后缀细节(``"code: 现场文案"``),取冒号前那截。"""
+    return ERROR_CODES.get(code.split(":", 1)[0].strip())
+
+
+def registry_stats() -> dict[str, int]:
+    """码数与各 remediation 分布——报表与端点共用。"""
+    stats = {"total": len(ERROR_CODES)}
+    for name in REMEDIATIONS:
+        stats[name] = sum(
+            1 for e in ERROR_CODES.values() if e["remediation"] == name
+        )
+    for name in CONFIDENCES:
+        stats[f"confidence_{name}"] = sum(
+            1 for e in ERROR_CODES.values() if e["confidence"] == name
+        )
+    return stats
