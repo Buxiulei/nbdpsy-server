@@ -117,7 +117,13 @@ _QUOTE_TOAST = ".d-new-toast"
 _QUOTE_TOAST_TEXT = ".d-new-toast .d-toast-description"
 # 拒绝语义的判据只认这四个字。夹具实测原文是「非公开可见笔记,无法引用」,但把整句写死
 # 会被平台换一个字就绕过;而「无法引用」四个字就是这条 toast 的语义本身。
-_QUOTE_TOAST_REJECT_MARK = "无法引用"
+# 平台拒绝引用的 toast 话术**至少有两套**(2026-08-16 号7 探针实锤):
+#   「非公开可见笔记，无法引用」   —— 含「无法引用」
+#   「商业笔记不可被引用」         —— 含「不可被引用」,老话术子串匹配不上!
+# 只匹配一套的后果已付过学费:号7 在商业笔记上失败 8 次全被错报成
+# quote_card_select_not_applied(toast 读取落空掉进 not_applied 分支),
+# 0.24.5 整个修复方向被这条错误码带偏。新增话术时**加进元组**,别改成单串。
+_QUOTE_TOAST_REJECT_MARKS = ("无法引用", "不可被引用")
 _QUOTE_CONFIRM_TEXT = "确认引用"
 # 「确认引用」的**禁用态判据**(quote_modal 夹具实测:未选中任何卡时按钮就是禁用的)。
 # 夹具里那颗按钮的属性原文::
@@ -1935,7 +1941,7 @@ def _read_quote_reject_toast(page) -> str:
             continue
         for node in nodes:
             text = _norm_safe_text(node)
-            if _QUOTE_TOAST_REJECT_MARK in text:
+            if any(mark in text for mark in _QUOTE_TOAST_REJECT_MARKS):
                 return text
     return ""
 
