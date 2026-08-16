@@ -109,6 +109,9 @@ def make_publish_runner(
                     audio_path = job.audio_path or None
                     cover_path = job.cover_path or None
                     topics = json.loads(job.topics_json or "[]")
+                    # 正文末尾 @ 的账号:默认值建 job 时已落库,这里只照读。
+                    # 老任务(本功能上线前建的)是 NULL → 不 @,与上线前逐字节一致。
+                    mentions = json.loads(job.mentions_json or "[]")
                     # 三组件(全 None = 不设置,跳过组件那一步)。
                     # ⚠️ 播客任务的 collection_id 列存的是**播客合集名称**(列级多态,见
                     # app/models/publish_job.py),不能喂给按 hex id 找笔记合集的组件链路 ——
@@ -152,6 +155,7 @@ def make_publish_runner(
                             cover_path=cover_path,
                             audio_path=audio_path,
                             podcast_collection=podcast_collection,
+                            mentions=mentions,
                         )
                     )
 

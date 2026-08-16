@@ -227,7 +227,7 @@ def test_publish_once_forwards_audio_and_collection(monkeypatch):
 
     def _fake(self, title, content, image_paths, topics=None, components=None,
               job_tag=None, video_path=None, cover_path=None, audio_path=None,
-              podcast_collection=None):
+              podcast_collection=None, mentions=None):
         seen.update(audio_path=audio_path, podcast_collection=podcast_collection,
                     image_paths=image_paths, cover_path=cover_path)
         return {"success": True, "note_url": "u", "note_id": "i"}
@@ -258,7 +258,7 @@ def test_account_worker_audio_job_skips_image_pipeline(monkeypatch):
 
     def _fake(account_id, cookies, title, content, image_paths, topics=None,
               components=None, job_tag=None, video_path=None, cover_path=None,
-              audio_path=None, podcast_collection=None):
+              audio_path=None, podcast_collection=None, mentions=None):
         seen.update(image_paths=image_paths, audio_path=audio_path,
                     components=components, podcast_collection=podcast_collection)
         return aw.sync_client.PublishResult(success=True, note_url="u")
@@ -285,7 +285,7 @@ def test_account_worker_video_job_unaffected_by_podcast(monkeypatch):
 
     def _fake(account_id, cookies, title, content, image_paths, topics=None,
               components=None, job_tag=None, video_path=None, cover_path=None,
-              audio_path=None, podcast_collection=None):
+              audio_path=None, podcast_collection=None, mentions=None):
         seen.update(components=components, podcast_collection=podcast_collection,
                     audio_path=audio_path)
         return aw.sync_client.PublishResult(success=True, note_url="u")
@@ -328,7 +328,7 @@ async def test_scheduler_runner_routes_audio(monkeypatch, tmp_path):
 
         def _fake(account_id, cookies, title, content, image_paths, topics=None,
                   components=None, job_tag=None, video_path=None, cover_path=None,
-                  audio_path=None, podcast_collection=None):
+                  audio_path=None, podcast_collection=None, mentions=None):
             seen.update(image_paths=image_paths, audio_path=audio_path,
                         components=components, podcast_collection=podcast_collection)
             return sc.PublishResult(success=True, note_url="u", note_id="i")

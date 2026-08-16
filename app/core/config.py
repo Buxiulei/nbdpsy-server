@@ -383,10 +383,28 @@ class Settings(BaseSettings):
     # 51 次/时(红线 10 倍)。运营配额闸限的是并发未终态数,限不住速率,故加此帽。
     ACCOUNT_HOURLY_OPERATOR_SESSION_CAP: int = 12
 
+    # 发布笔记默认 @ 哪几个账号(逗号分隔昵称)。三薯是小红书官方运营号,@ 它们蹭官方流量
+    # (老板直令:所有笔记默认带上)。调用方可在 POST /api/publish-jobs 用 mentions 覆盖,
+    # 显式传 [] 则这篇不 @ 任何人。改这里只影响**之后**新建的任务:默认值在建 job 那一刻
+    # 就落进 mentions_json,已排队的任务不受影响(与 quoted_note_id 同纪律)。
+    PUBLISH_DEFAULT_MENTIONS: str = "人文薯,心理薯,薯队长"
+
     @property
     def retry_delays(self) -> list[int]:
         """把逗号分隔的重试计划字符串解析为秒数列表。"""
         return [int(x) for x in self.PUBLISH_RETRY_SCHEDULE.split(",") if x.strip()]
+
+    @property
+    def default_mentions(self) -> list[str]:
+        """把逗号分隔的默认 @ 账号字符串解析为昵称列表(空段丢弃)。
+
+        分隔前把全角「,」归一成半角:这一行填的是**中文昵称**,运营在中文输入法下敲逗号
+        十有八九是全角,不归一的话整串会糊成一个假昵称「人文薯,心理薯,薯队长」——
+        它当然匹配不到任何号,于是三个 @ 一个不落全失败,而且是**静默**的
+        (回执只会说 mention_no_exact_match,看不出根因在配置里)。
+        """
+        raw = (self.PUBLISH_DEFAULT_MENTIONS or "").replace("，", ",")
+        return [x.strip() for x in raw.split(",") if x.strip()]
 
 
 settings = Settings()

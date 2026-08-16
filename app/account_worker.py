@@ -266,6 +266,9 @@ def _execute_publish(db_path: str, account_id: int, job: dict):
     cookies = _load_account_cookies(db_path, account_id)
     raw_images = json.loads(job["images_json"] or "[]")
     topics = json.loads(job["topics_json"] or "[]")
+    # 正文末尾 @ 的账号:默认值早在建 job 时就落库了,这里只照读。老库没跑迁移时
+    # SELECT * 出来没有这一列 → .get 兜底成 None → 不 @,与上线前逐字节一致。
+    mentions = json.loads(job.get("mentions_json") or "[]")
     # 老库没跑迁移时 SELECT * 出来没有这一列 → .get 兜底成 None,与"图文任务"同义。
     video_path = job.get("video_path") or None
     audio_path = job.get("audio_path") or None
@@ -300,6 +303,7 @@ def _execute_publish(db_path: str, account_id: int, job: dict):
             cover_path=cover_path,
             audio_path=audio_path,
             podcast_collection=(job.get("collection_id") if audio_path else None),
+            mentions=mentions,
         )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

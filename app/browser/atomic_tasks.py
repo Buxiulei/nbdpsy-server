@@ -7,9 +7,11 @@
 - 拟人化层:``app.services.smart_browser.sync_human_actions`` → ``app.browser.sync_human_actions``。
 - ``_find_element_with_retry`` 删除 SmartLocator lazy-import 兜底分支 —— 新仓无
   SmartLocator,所有 CSS 选择器失败即直接返回 None(降级为直接失败)。
-- 删 step5b(@ 提及)与 ``_insert_one_mention``:本任务不做 @ 提及。
 - 删 orchestrator 专用的模块级 async 函数(add_mention_in_note / add_topic_tag /
   check_risk_control)与 RISK_* 常量。
+- @ 提及(旧仓 step5b / ``_insert_one_mention``)移植时先删掉了,2026-08-16 按**新形态**
+  建回来:不再走旧仓那套 ``#showMentionEl`` 按钮 + ``#mentionList`` 硬选择器,而是与
+  话题同构 —— JS 只枚举浮层、判据全在 ``mention_dropdown.py`` 里(见 ``step6b_add_mentions``)。
 - step5 标题按 ``text_formatter.get_display_length`` **硬截断** ≤20(旧仓靠 LLM 缩减,
   新仓无 AI);正文剥 `#` 串 + 安全截断 900;话题去重截断 ≤10 抽成纯函数便于单测。
 
@@ -30,6 +32,10 @@ from app.core.config import settings
 from app.browser.text_formatter import get_display_length, truncate_by_display
 from app.browser.selector_registry import get_default_registry
 from app.browser.topic_dropdown import COLLECT_LAYERS_JS, select_topic_option
+from app.browser.mention_dropdown import (
+    COLLECT_MENTION_LAYERS_JS,
+    select_mention_option,
+)
 from app.browser.self_heal import SelfHealLocator
 
 # ── 小红书发布硬约束常量 ──
@@ -147,6 +153,102 @@ def topic_failure_detail(tag_name: str, option_pos: Optional[Dict[str, Any]],
         # 光标矩形:浮层挂在光标上,它是"浮层该出现在哪"的地面真值。None = 页面没取到。
         detail["caret_rect"] = option_pos.get("caret_rect")
     return detail
+
+
+# ── @ 提及(正文末尾 @ 官方运营号蹭流量) ──
+
+
+def mention_text(name: str) -> str:
+    """一个 @ 打进正文的**整段文本**(含前导空格)。
+
+    前导空格不是排版洁癖:上一个 @ 插完后光标紧贴着刚生成的 mention 实体,直接再打
+    ``@`` 会黏在实体尾巴上,联想不一定触发。回删也按这一整段的长度算,故收在一处。
+    """
+    return f" @{(name or '').lstrip('@').strip()}"
+
+
+def plan_mentions(mentions: Optional[List[str]], body_len: int,
+                  limit: int = XHS_ABS_BODY_LIMIT) -> tuple[List[str], List[Dict[str, Any]]]:
+    """把请求的 @ 列表归一 + 过长度闸,返回 ``(该打的, 被闸掉的明细)``。
+
+    归一:剥前导 ``@``、去空白、去重去空(调用方写 ``@人文薯`` 或重复给同一个号都收)。
+
+    长度闸:@ 的文本**计入正文长度**,正文+话题+@ 拼装后不得超平台硬天花板
+    ``XHS_ABS_BODY_LIMIT``。超了就跳过这个 @ 并记 ``mention_body_limit_exceeded`` ——
+    **蹭流量让位于发布成功**:超限会被平台拦下,为一个 @ 废掉一篇图都传完的笔记不划算。
+    逐个而非整批裁决:装得下几个是几个,不为最后一个装不下就把前面的也扔了。
+    """
+    accepted: List[str] = []
+    skipped: List[Dict[str, Any]] = []
+    seen = set()
+    projected = body_len
+    for raw in (mentions or []):
+        name = str(raw or "").lstrip("@").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        cost = len(mention_text(name))
+        if projected + cost > limit:
+            skipped.append({
+                "mention": name,
+                "reason": "mention_body_limit_exceeded",
+                "projected_length": projected + cost,
+                "limit": limit,
+            })
+            continue
+        projected += cost
+        accepted.append(name)
+    return accepted, skipped
+
+
+def mention_failure_detail(name: str, option_pos: Optional[Dict[str, Any]],
+                           editor_tail: str) -> Dict[str, Any]:
+    """把一个 @ 失败的**当场证据**打包成 mentions_failed 的一条(与话题同口径)。
+
+    只丢一句 reason 的回执在话题上已经吃过一次亏(2026-08-07 视频 6/6 全败却判不出
+    是抓错容器还是词不存在),@ 不重蹈:浮层实际枚举到的候选昵称、条数、容器 class、
+    层数、被拒层 class,加上正文框末尾回读,一并交出去。
+    """
+    detail: Dict[str, Any] = {
+        "mention": name,
+        "reason": (option_pos or {}).get("reason", "error") if option_pos else "error",
+        "editor_tail": editor_tail,
+    }
+    if option_pos:
+        detail["candidates"] = list(option_pos.get("candidates") or [])[:10]
+        detail["item_count"] = option_pos.get("item_count", 0)
+        detail["layer_class"] = str(option_pos.get("layer_class") or "")[:80]
+        detail["layers_seen"] = option_pos.get("layers_seen", 0)
+        detail["rejected_classes"] = list(option_pos.get("rejected_classes") or [])[:5]
+    return detail
+
+
+def residual_typed_len(editor_tail: str, typed: str) -> int:
+    """正文尾巴上还挂着多少个刚敲进去的字符 —— 取 ``typed`` 中被正文尾部命中的最长前缀长度。
+
+    异常清场要回删,但**不能按 typed 全长盲删**:``type_text`` 半途抛错时只落了一部分
+    (拟人化是逐字敲的),盲删 5 下会把正文本身啃掉 4 个字,而正文比一个 @ 值钱得多。
+    按前缀量:全落了返回全长,落了一半返回一半,一个没落返回 0(那就一下都不删)。
+    """
+    if not typed or not editor_tail:
+        return 0
+    for n in range(len(typed), 0, -1):
+        if editor_tail.endswith(typed[:n]):
+            return n
+    return 0
+
+
+def read_editor_length(content_el) -> Optional[int]:
+    """回读正文框当前内容的**字符数**;读不到返回 None(与"读到 0"严格区分)。
+
+    长度闸拿它当地面真值而不是拿"入参正文长度"去推算:正文经过截断、话题插成了 chip、
+    平台自己还可能补空行 —— 推算值是代理,框里现在有多少字才是性质本身。读不到时调用方
+    选择**不 @**(见 step6b):宁可少蹭一次流量,也不拿一篇传完图的笔记去赌超限。
+    """
+    try:
+        return len(content_el.inner_text() or "")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ── 视频笔记:上传/转码判据的文本标志 ──
@@ -1982,6 +2084,55 @@ class XHSPublishAtomicTasks:
 
     # ==================== 步骤6: 设置发布选项(话题) ====================
 
+    def _find_content_box(self):
+        """找正文框(四个选择器依次试);找不到返回 None。
+
+        从 step6 原样提炼,供 step6(话题)与 step6b(@ 提及)共用 —— 两步打的是同一个
+        框、同一个光标位置,选择器清单只能有一份,否则平台改版时必然只改到一处。
+        """
+        for sel in (
+            "div[contenteditable='true'][data-placeholder*='正文']",
+            "div[contenteditable='true'][placeholder*='正文']",
+            "textarea[placeholder*='正文']",
+            "div[contenteditable='true']",
+        ):
+            el = self.page.query_selector(sel)
+            if el is not None:
+                return el
+        return None
+
+    def _focus_content_box(self, content_el, reason: str) -> bool:
+        """**先滚进视口再点,点完必须验焦点**;最多两轮,成功返回 True。
+
+        2026-08-03 文字版事故:超长竖图把正文框顶出视口,拿 getBoundingClientRect 的中心
+        直接点,落在页面顶栏(实测 y=72,对照正常轮播 y=788),点击根本没进正文框,光标
+        不在,``#话题`` 打进虚空,6 个话题全报 no_floating_layer —— 而日志看起来只是
+        "没匹配上"。标签是核心分发渠道,静默全丢等于白发。@ 提及同一个框同一个坑,故共用。
+        """
+        focused = False
+        for focus_try in (1, 2):
+            self.human.scroll_to_element(content_el)
+            box = content_el.bounding_box() or {}
+            if not box:
+                break
+            cx = box["x"] + box["width"] * 0.5
+            cy = box["y"] + box["height"] * 0.5
+            self.human.click((cx, cy), reason=reason)
+            # 只读验焦点:activeElement 必须落在 contenteditable 里。
+            # 不验就打字 = 把话题打进虚空还以为是"下拉没匹配"。
+            focused = bool(self.page.evaluate(
+                "() => { const ae = document.activeElement;"
+                " if (!ae) return false;"
+                " if (ae.getAttribute && ae.getAttribute('contenteditable') === 'true') return true;"
+                " return !!(ae.closest && ae.closest(\"[contenteditable='true']\")); }"
+            ))
+            if focused:
+                break
+            logger.warning(
+                f"聚焦正文框后焦点不在编辑区(第 {focus_try} 次),重滚动重点"
+            )
+        return focused
+
     def step6_set_publish_options(
         self,
         tags: Optional[List[str]] = None,
@@ -2016,50 +2167,16 @@ class XHSPublishAtomicTasks:
                 # (单击 1.3s),现在每个话题全流程 ~5-7s,窗口内绰绰有余,故恢复下拉精选流。
                 logger.info(f"6.1 下拉精选流添加话题: {tags}")
                 try:
-                    # **先滚进视口再点,点完必须验焦点**(2026-08-03 文字版事故):
-                    # 文字版是超长竖图,上传后图片预览把页面撑得极高,正文框被顶出视口。
-                    # 旧实现拿 getBoundingClientRect 的中心直接点 —— 视口外元素的 rect
-                    # 中心落在页面顶栏(实测 y=72,对照正常轮播 y=788),点击根本没进正文框,
-                    # 光标不在,#话题 打进虚空,下拉永远不弹,6 个话题全报 no_floating_layer,
-                    # 而日志看起来只是"没匹配上"。标签是核心分发渠道,静默全丢等于白发。
-                    content_el = None
-                    for sel in (
-                        "div[contenteditable='true'][data-placeholder*='正文']",
-                        "div[contenteditable='true'][placeholder*='正文']",
-                        "textarea[placeholder*='正文']",
-                        "div[contenteditable='true']",
-                    ):
-                        content_el = self.page.query_selector(sel)
-                        if content_el is not None:
-                            break
+                    # 找框 + **先滚进视口再点、点完验焦点**(2026-08-03 文字版事故的两层修,
+                    # 详见 _focus_content_box);两个 helper 与 step6b 的 @ 提及共用。
+                    content_el = self._find_content_box()
                     if content_el is None:
                         logger.warning("未找到正文框,跳过话题(不阻断发布)")
                         topics_failed = [
                             {"tag": str(t), "reason": "content_box_not_found"} for t in tags
                         ]
                     else:
-                        focused = False
-                        for focus_try in (1, 2):
-                            self.human.scroll_to_element(content_el)
-                            box = content_el.bounding_box() or {}
-                            if not box:
-                                break
-                            cx = box["x"] + box["width"] * 0.5
-                            cy = box["y"] + box["height"] * 0.5
-                            self.human.click((cx, cy), reason="聚焦正文框(添加话题)")
-                            # 只读验焦点:activeElement 必须落在 contenteditable 里。
-                            # 不验就打字 = 把话题打进虚空还以为是"下拉没匹配"。
-                            focused = bool(self.page.evaluate(
-                                "() => { const ae = document.activeElement;"
-                                " if (!ae) return false;"
-                                " if (ae.getAttribute && ae.getAttribute('contenteditable') === 'true') return true;"
-                                " return !!(ae.closest && ae.closest(\"[contenteditable='true']\")); }"
-                            ))
-                            if focused:
-                                break
-                            logger.warning(
-                                f"聚焦正文框后焦点不在编辑区(第 {focus_try} 次),重滚动重点"
-                            )
+                        focused = self._focus_content_box(content_el, reason="聚焦正文框(添加话题)")
                         if not focused:
                             logger.warning("正文框聚焦失败,跳过话题(不阻断发布,但如实记账)")
                             topics_failed = [
@@ -2153,6 +2270,179 @@ class XHSPublishAtomicTasks:
                 "error": str(e),
                 "screenshot": self._take_screenshot("11_exception"),
             }
+
+    # ==================== 步骤6b: 正文末尾 @ 账号 ====================
+
+    def _cleanup_inflight_mention(self, content_el, typed: str) -> None:
+        """异常清场:关掉联想浮层 + 回删**正文里实际残留**的那截 @ 文本。
+
+        为什么不是"记账就够了":异常若发生在 ``type_text`` 之后、选中/回删之前
+        (``evaluate`` 抛错 / ``click`` 超时 / ``bounding_box`` 打到 detached handle),
+        正文尾巴上就留着一串裸文本「 @名字」,随 step7 一起发出去 —— 正好违背本步自己
+        声明的「绝不留裸文本」,而且浮层还开着,step7 点发布时可能被它盖住。
+
+        回删长度按 ``residual_typed_len`` 从正文回读现算,不按 typed 全长盲删(理由见那)。
+        全程 best-effort:清场本身再抛异常也只记一行日志 —— 它是补救,不该反过来变成新故障。
+        """
+        if not typed:
+            return
+        try:
+            self.page.keyboard.press("Escape")
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"   清场 Escape 异常(忽略): {exc}")
+        n = residual_typed_len(read_editor_tail(content_el), typed) if content_el else 0
+        if not n:
+            logger.info("   清场:正文尾巴没有残留的 @ 文本,不回删")
+            return
+        try:
+            for _ in range(n):
+                self.page.keyboard.press("Backspace")
+            logger.info(f"   清场:回删正文尾部残留的 @ 文本 {n} 字")
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"   清场回删异常(忽略): {exc}")
+
+    def step6b_add_mentions(self, mentions: Optional[List[str]] = None) -> Dict[str, Any]:
+        """步骤6b: 在正文末尾 @ 指定账号(默认三薯,蹭小红书官方运营号流量)。
+
+        排在 step6(话题)之后、三组件与 step7 之前:打的是同一个正文框、同一个光标位置
+        (``Control+End`` 移到末尾),而三组件那几步会把焦点带去别处,必须让在前面。
+
+        与话题**同语义**的三条:
+        - 逐个 @ 独立成败,**单个失败既不阻断其余、也不阻断发布**(整步恒 success=True);
+        - 选不中就 Escape + 回删整段 ``@名字``,绝不在正文里留一串裸文本;
+        - 回删**之前**先取证(回删完正文框就看不出打进去过什么了)。
+
+        长度闸见 ``plan_mentions``:@ 计入正文长度,拼装后超平台硬天花板就跳过并记原因。
+        """
+        self.current_step = 6
+        logger.info("=" * 60)
+        logger.info("步骤6b: 正文末尾 @ 账号")
+        logger.info("=" * 60)
+
+        mentions_applied: List[str] = []
+        mentions_failed: List[Dict[str, Any]] = []
+        # 先归一出干净的名字表:显式空(或全是空串)= 这篇不 @,干净地什么都不做,
+        # 连正文框都不去找 —— 不 @ 的笔记不该为这个功能多担一次点击的风控敞口。
+        names = [
+            n for n in dict.fromkeys(
+                str(m or "").lstrip("@").strip() for m in (mentions or [])
+            ) if n
+        ]
+        if not names:
+            return {"success": True, "mentions_applied": [], "mentions_failed": []}
+
+        def _fail_rest(reason: str, pending: List[str]) -> None:
+            mentions_failed.extend({"mention": n, "reason": reason} for n in pending)
+
+        # 在 try 之外先立住:异常清场要用它们,而异常可能发生在赋值之前
+        content_el = None
+        in_flight = ""   # 刚敲进正文、还没被选中或回删的那一段(异常清场按它回删)
+
+        try:
+            content_el = self._find_content_box()
+            if content_el is None:
+                logger.warning("未找到正文框,跳过 @ 提及(不阻断发布)")
+                _fail_rest("content_box_not_found", names)
+                return {"success": True, "mentions_applied": [],
+                        "mentions_failed": mentions_failed}
+
+            body_len = read_editor_length(content_el)
+            if body_len is None:
+                # 量不到正文有多长就过不了长度闸。宁可不 @:超限会被平台拦下,
+                # 拿一篇图都传完的笔记去赌,换来的最多是一次蹭流量。
+                logger.warning("正文框回读失败,量不到长度,跳过 @ 提及(不阻断发布)")
+                _fail_rest("mention_editor_length_unknown", names)
+                return {"success": True, "mentions_applied": [],
+                        "mentions_failed": mentions_failed}
+
+            accepted, skipped = plan_mentions(names, body_len)
+            mentions_failed.extend(skipped)
+            if skipped:
+                logger.warning(
+                    f"正文已 {body_len} 字,装不下 {[s['mention'] for s in skipped]},"
+                    f"跳过这几个 @(发布成功优先于蹭流量)"
+                )
+            if not accepted:
+                return {"success": True, "mentions_applied": [],
+                        "mentions_failed": mentions_failed}
+
+            if not self._focus_content_box(content_el, reason="聚焦正文框(@ 提及)"):
+                logger.warning("正文框聚焦失败,跳过 @ 提及(不阻断发布,但如实记账)")
+                _fail_rest("content_box_focus_failed", accepted)
+                return {"success": True, "mentions_applied": [],
+                        "mentions_failed": mentions_failed}
+
+            self.human.press_key("Control+End", reason="光标移到正文末尾(@ 提及)")
+            logger.info(f"6b.1 下拉精选流 @ 账号: {accepted}")
+            for idx, name in enumerate(accepted):
+                typed = mention_text(name)
+                # 先登记再敲:type_text 自己半途抛错时,已落地的那半截也得能被清掉
+                in_flight = typed
+                self.human.type_text(None, typed, click_first=False)
+                logger.info(f"   [{idx+1}/{len(accepted)}] 输入 @: {typed.strip()}")
+                self.human.wait(1.5, 2.5, context="等待 @ 下拉")
+
+                # JS 只**枚举**浮层,挑哪一项全在 Python 里判(见 mention_dropdown.py):
+                # 锚定编辑器挡掉右侧预览面板的镜像层,昵称精确相等挡掉山寨号。
+                option_pos = select_mention_option(
+                    self.page.evaluate(COLLECT_MENTION_LAYERS_JS, name),
+                    name,
+                    editor_rect=content_el.bounding_box(),
+                )
+
+                if option_pos and option_pos.get("success"):
+                    matched = option_pos.get("matched", "")
+                    self.human.click(
+                        (option_pos["x"], option_pos["y"]),
+                        reason=f"点击 @ 选项: {matched[:20]}",
+                    )
+                    logger.info(
+                        f"   ✓ @ 下拉点击成功: '{matched}'"
+                        f"{'(带官方认证标记)' if option_pos.get('official') else ''}"
+                    )
+                    mentions_applied.append(name)
+                else:
+                    detail = mention_failure_detail(
+                        name, option_pos, read_editor_tail(content_el)
+                    )
+                    # 「没找到下拉」是我们的判据失灵(要改代码),「没这个号」是名字本身
+                    # 不存在(换名字)——两种处置,日志分级也别糊在一起。
+                    _fail_log = (
+                        logger.warning
+                        if detail["reason"] == "mention_dropdown_not_found"
+                        else logger.info
+                    )
+                    _fail_log(
+                        f"   @ 未选中({detail['reason']}),回删该 @ 不插入"
+                        f" | 浮层候选 {detail.get('candidates')}"
+                        f" | 浮层 {detail.get('layer_class')}"
+                        f" 共 {detail.get('layers_seen')} 层"
+                        f",被拒 {detail.get('rejected_classes')}"
+                        f" | 正文框末尾「{detail['editor_tail']}」"
+                    )
+                    mentions_failed.append(detail)
+                    try:
+                        self.page.keyboard.press("Escape")
+                        for _ in range(len(typed)):
+                            self.page.keyboard.press("Backspace")
+                    except Exception as _be:  # noqa: BLE001
+                        logger.info(f"   回删 @ 异常: {_be}")
+                # 这一个已经有归宿(选中了 / 回删了),不再算在飞
+                in_flight = ""
+                self.human.wait(0.8, 1.5, context="@ 处理")
+            logger.info(f"✓ @ 提及完成: {len(mentions_applied)}/{len(accepted)} 个")
+            return {"success": True, "mentions_applied": mentions_applied,
+                    "mentions_failed": mentions_failed}
+
+        except Exception as e:  # noqa: BLE001 — @ 提及绝不阻断发布
+            logger.warning(f"@ 提及失败({e}),清场后跳过不阻断发布")
+            # 只记账不清场是不够的:在飞的那截裸文本会随 step7 一起发出去,浮层还可能
+            # 盖住发布按钮。清自己的场 —— 话题侧的同病属存量,本分支不动。
+            self._cleanup_inflight_mention(content_el, in_flight)
+            done = set(mentions_applied) | {f["mention"] for f in mentions_failed}
+            _fail_rest(f"exception: {e}"[:80], [n for n in names if n not in done])
+            return {"success": True, "mentions_applied": mentions_applied,
+                    "mentions_failed": mentions_failed}
 
     # ==================== 步骤7: 点击发布并等待 ====================
 
