@@ -83,6 +83,9 @@ _UPLOAD_RENDER_TIMEOUT_S = 90.0
 _POLL_MS = 500
 # 滚进视口的拟人滚动轮次上限(同 click_publish 与 note_editing._SCROLL_TRIES,三处同为 3)
 _SCROLL_ATTEMPTS = 3
+# "按钮 ∩ 卡片"交集的边长下限(px)。实拍交集是 11x11,低于 4 说明按钮几乎没压在卡片上,
+# 此时中心点落在谁身上是掷骰子——宁可不点(见 _intersection_anchor)。
+_MIN_ANCHOR_SIDE = 4.0
 
 
 # ---------------- 图数清点与校验闸 ----------------
@@ -356,8 +359,23 @@ def _locate_close_button(
         return {"status": "error",
                 "reason": f"close_btn_rect_unreadable: 第 {ordinal} 张图的删除按钮矩形"
                           f"为 {box!r}(未显形/尺寸 0),拒绝点击"}
-    x = box["x"] + box["width"] / 2
-    y = box["y"] + box["height"] / 2
+    # 落点取"按钮 ∩ 卡片"的交集中心,**不是按钮自己的几何中心**(理由见 _intersection_anchor)。
+    # 卡片矩形在 hover 之后重新读一遍:hover 会让容器多出「编辑」按钮,布局可能微动,
+    # 拿 _scroll_card_into_view 那一步的旧矩形算等于用过期几何(同"不持旧句柄"一个理由)。
+    try:
+        card_box = card.bounding_box()
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error",
+                "reason": f"image_card_rect_unreadable: 第 {ordinal} 张图的容器矩形在 hover "
+                          f"后读不出({exc}),算不出落点,拒绝点击"}
+    if not card_box or card_box.get("width", 0) <= 0 or card_box.get("height", 0) <= 0:
+        return {"status": "error",
+                "reason": f"image_card_rect_unreadable: 第 {ordinal} 张图的容器矩形为 "
+                          f"{card_box!r},算不出落点,拒绝点击"}
+    anchored = _intersection_anchor(box, card_box)
+    if anchored["status"] != "ok":
+        return anchored
+    x, y = anchored["point"]
 
     # ④ 落点复核:只读 JS 确认这个坐标上最上层的元素**确实是目标那张图容器内的删除控件**。
     # 同款纪律出处 note_components.click_publish(质心复核不过一律不点)。这一带周围就是
@@ -374,6 +392,47 @@ def _locate_close_button(
                           f"所属图容器文案={hit.get('card_text')!r},"
                           f"不是第 {ordinal} 张图的删除按钮,拒绝点击"}
     return {"status": "ok", "point": (x, y)}
+
+
+def _intersection_anchor(
+    inner_rect: Dict[str, Any],
+    container_rect: Dict[str, Any],
+    *,
+    min_side: float = _MIN_ANCHOR_SIDE,
+) -> Dict[str, Any]:
+    """落点 = 内元素矩形 **∩** 容器矩形 的中心,而不是内元素自己的几何中心。
+
+    返回 ``{"status": "ok", "point": (x, y), "rect": {...}}``,或交集空/过薄时
+    ``{"status": "error", "reason": "close_point_mismatch: ..."}``(两个矩形都进 reason,
+    不然拿到报错也没法判是谁的几何变了)。
+
+    **为什么不用几何中心**:更新页的 `.close-btn` 压在图卡**右上角**上,不是在卡内。夹具
+    ``update_editor_images_12.json`` 实测卡片 82x82、按钮 20x20 且 ``btn.x = card.x + 71``
+    / ``btn.y = card.y - 9`` —— 按钮几何中心 (card.x+81, card.y+1) 横竖**各只进卡片 1px**。
+    这 1px 余量意味着任何贴着卡片外沿的兄弟元素都能把 ``elementFromPoint`` 抢走,落点复核
+    随之拒点;交集中心则稳稳落在卡内 5.5px 处。
+
+    **交集退化时绝不回落到几何中心**:交集空/过薄说明"这个按钮属于这张卡"这件事本身已经
+    不可靠(错位、半渲染、读到了别人的矩形),回落等于把奇点又请回来,而删图不可逆。
+
+    这是"A1 几何统一层"的首例落地。同族的落点计算(``note_components.click_publish`` 的
+    质心、``note_editing`` 的可见区带)将来一并收编到这一支,现在只服务删除按钮,不动它们。
+    """
+    left = max(inner_rect["x"], container_rect["x"])
+    top = max(inner_rect["y"], container_rect["y"])
+    right = min(inner_rect["x"] + inner_rect["width"],
+                container_rect["x"] + container_rect["width"])
+    bottom = min(inner_rect["y"] + inner_rect["height"],
+                 container_rect["y"] + container_rect["height"])
+    width, height = right - left, bottom - top
+    if width < min_side or height < min_side:
+        return {"status": "error",
+                "reason": f"close_point_mismatch: 内元素矩形 {inner_rect!r} 与容器矩形 "
+                          f"{container_rect!r} 的交集只有 {width:.1f}x{height:.1f}"
+                          f"(下限 {min_side}),算不出可信落点,拒绝点击"}
+    return {"status": "ok",
+            "point": (left + width / 2, top + height / 2),
+            "rect": {"x": left, "y": top, "width": width, "height": height}}
 
 
 def _scroll_card_into_view(

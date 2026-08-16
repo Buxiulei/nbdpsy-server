@@ -197,6 +197,30 @@ _BTN_DY = _BTN0["y"] - _CARD0["y"]
 _VIEWPORT_H = 900.0
 _SCROLL_STEP = 500.0
 
+# ---- 换行 + 折叠态的几何(12 图实拍;删图落点缺陷只在这份夹具里有支撑)----
+_FIXTURE12 = load_scene("update_editor_images_12")
+_CARDS12 = [c["rect"] for c in _FIXTURE12["dom"][nei._IMG_CONTAINER]]
+_BTNS12 = [b["rect"] for b in _FIXTURE12["extra"]["close_btn_after_hover"]]
+_AREA12 = _FIXTURE12["dom"][nei._IMG_AREA][0]["rect"]
+_ROW2_FIRST = 8          # 0-based:第 9 张 = 第二行首(第一行 8 张)
+
+# 「展开所有图片」折叠条的带子。**反推件,不是实拍** —— `.img-list-footer` 全仓库零命中,
+# 任何夹具都没采过它的矩形。反推依据是两份实拍的图片区高度差:6 图(未换行)高 100、
+# 第一行卡片底 220、区底 228(8px 内边距);12 图(换行)同宽却高 130、区底 258 ——
+# 多出来的 30px 就是那条功能条,它落在第一行卡片底与图片区底之间。
+# 真号探针 scripts/probe_img_row2_occlusion.py 的 `img_list_footer[0].rect` 回来后按实测校准。
+_FOOTER_BAND = {
+    "x": _AREA12["x"],
+    "y": _CARDS12[0]["y"] + _CARDS12[0]["height"],
+    "width": _AREA12["width"],
+    "height": (_AREA12["y"] + _AREA12["height"]) - (_CARDS12[0]["y"] + _CARDS12[0]["height"]),
+}
+
+
+def _inside(rect, x, y):
+    return (rect["x"] <= x <= rect["x"] + rect["width"]
+            and rect["y"] <= y <= rect["y"] + rect["height"])
+
 
 class _El:
     """假元素:只给被测代码真用到的那几个读操作 + 文件灌入。"""
@@ -250,7 +274,8 @@ class _Editor:
     def __init__(self, *, count=6, area_text=None, scroll_y=0.0,
                  silent_clicks=0, dialog_text=None, renumber=True,
                  upload_renders=True, viewport_readable=True, hit_override=None,
-                 file_inputs=None, area=True):
+                 file_inputs=None, area=True,
+                 card_rects=None, btn_rects=None, occluder=None):
         self.labels = [str(i) for i in range(1, count + 1)]
         # 图片区文案(判据 B)默认**跟着各卡序号走**(真页面就是各卡序号顺次拼接);
         # 显式给一个串 = 注入"判据 B 说了别的话"的半截态
@@ -263,6 +288,12 @@ class _Editor:
         self.viewport_readable = viewport_readable
         self.hit_override = hit_override
         self.area = area
+        # 换行态几何:默认单行按公式排;给了矩形表就**逐张照实拍摆**(12 图夹具那份第二行
+        # 的 x 起点比第一行还靠左 90,公式算不出来,只能照抄)。
+        self._card_rects = card_rects
+        self._btn_rects = btn_rects
+        # 折叠条:压在这个矩形里的落点,elementFromPoint 一律只看得见它(它在按钮上层)
+        self._occluder = occluder
         self.dialogs = []
         self.events = []       # 交互流水:断言"顺序"用
         self.clicks = []       # 落点坐标
@@ -277,13 +308,21 @@ class _Editor:
 
     # ---- 几何(抄自实拍)----
     def _card_rect(self, position):
+        if self._card_rects is not None:
+            return self._shift(self._card_rects[position])
         return {"x": _CARD0["x"] + position * _CARD_STEP, "y": _CARD0["y"] + self.scroll_y,
                 "width": _CARD_W, "height": _CARD_H}
 
     def _btn_rect(self, position):
+        if self._btn_rects is not None:
+            return self._shift(self._btn_rects[position])
         card = self._card_rect(position)
         return {"x": card["x"] + _BTN_DX, "y": card["y"] + _BTN_DY,
                 "width": _BTN_W, "height": _BTN_H}
+
+    def _shift(self, rect):
+        """实拍矩形跟着滚动位走(页面滚了,页里的东西一起动)。"""
+        return dict(rect, y=rect["y"] + self.scroll_y)
 
     def _close_btn_el(self, position):
         return _El(self, attrs={"class": "close-btn hoverShow"},
@@ -326,6 +365,10 @@ class _Editor:
         self.events.append(("hit_test", round(x), round(y)))
         if self.hit_override is not None:
             return dict(self.hit_override)
+        if self._occluder is not None and _inside(self._shift(self._occluder), x, y):
+            # 折叠条盖在按钮上层:elementFromPoint 只回最顶层,底下有没有按钮它不管
+            return {"tag": "DIV", "cls": "img-list-footer",
+                    "on_close_btn": False, "card_text": None}
         position = self._btn_at(x, y)
         if position is None:
             return {"tag": "DIV", "cls": "", "on_close_btn": False, "card_text": None}
@@ -592,6 +635,92 @@ def test_no_click_when_hit_test_lands_on_something_that_is_not_a_close_button():
     assert out["status"] == "error"
     assert out["reason"].startswith("close_point_mismatch")
     assert page.clicks == []
+
+
+# ---------------- 落点几何(A1 交集锚点)----------------
+
+
+def test_anchor_lands_well_inside_the_card_instead_of_on_its_corner():
+    """落点从"按钮几何中心"改成"按钮 ∩ 卡片 的交集中心",右上角奇点消失。
+
+    12 图实拍第 1 张:卡片 832..914 / 138..220,删除按钮 903..923 / 129..149。按钮几何
+    中心 (913,139) 横竖**各只进卡片 1px** —— 贴着卡片外沿的任何兄弟元素都能把
+    ``elementFromPoint`` 抢走。交集中心 (908.5,143.5) 进卡 5.5px,同时仍在按钮身上。
+    """
+    card, btn = _CARDS12[0], _BTNS12[0]
+    old_x = btn["x"] + btn["width"] / 2
+    old_y = btn["y"] + btn["height"] / 2
+    assert card["x"] + card["width"] - old_x == 1.0, "奇点前提变了:按钮不再压在卡片右上角"
+    assert old_y - card["y"] == 1.0
+
+    out = nei._intersection_anchor(btn, card)
+
+    assert out["status"] == "ok"
+    x, y = out["point"]
+    assert card["x"] + card["width"] - x >= nei._MIN_ANCHOR_SIDE
+    assert y - card["y"] >= nei._MIN_ANCHOR_SIDE
+    # 进了卡片还不够,还得没跑出按钮 —— 点在卡片上但不在按钮上等于点了张图片
+    assert btn["x"] <= x <= btn["x"] + btn["width"]
+    assert btn["y"] <= y <= btn["y"] + btn["height"]
+
+
+def test_anchor_refuses_instead_of_falling_back_when_overlap_degenerates():
+    """交集空/过薄 → 拒点并交出两个矩形,**不回落到几何中心**。
+
+    回落等于把右上角奇点原样请回来;而交集退化本身就说明"这个按钮属于这张卡"已经不可靠,
+    删图不可逆,不确定就不点。
+    """
+    card = dict(_CARDS12[0])
+    btn = dict(_BTNS12[0], x=card["x"] + card["width"] - 1)   # 只压住卡片最右 1px
+
+    out = nei._intersection_anchor(btn, card)
+
+    assert out["status"] == "error"
+    assert out["reason"].startswith("close_point_mismatch")
+    assert repr(btn) in out["reason"] and repr(card) in out["reason"], (
+        "报错必须带两个矩形原文,否则拿到这条 reason 也判不出是谁的几何变了"
+    )
+
+
+def test_first_row_delete_point_survives_the_collapsed_footer():
+    """换行折叠态下第一行照旧可定位 —— 折叠条只压着第二行,别把好的那半也判死。"""
+    page = _Editor(count=12, card_rects=_CARDS12, btn_rects=_BTNS12,
+                   occluder=_FOOTER_BAND)
+
+    out = nei._locate_close_button(page, _Human(page), 1)
+
+    assert out["status"] == "ok"
+    assert out["point"] == (908.5, 143.5)
+
+
+def test_second_row_delete_still_refused_because_the_footer_covers_both_points():
+    """**已知未修**:交集锚点救不了第二行,折叠条比这点位移宽得多。
+
+    生产实证(号 7,job 558a28db / 7fca6eec):落点 (443,229) 命中 ``.img-list-footer``,
+    ``close_point_mismatch`` 拒点。夹具几何算下来,新旧两个落点都在那条 38px 的带子里
+    ——几何中心 y=229、交集中心 y=233.5,只下移 4.5px。所以本用例锁的是"拒点"这个正确
+    行为**外加**"锚点不足以救它"这个事实:真修法(先点「展开所有图片」把图片区展开)上来
+    之后这条会翻红,那时把它改成"第二行也能定位"。
+    """
+    card, btn = _CARDS12[_ROW2_FIRST], _BTNS12[_ROW2_FIRST]
+    band_top = _FOOTER_BAND["y"]
+    band_bottom = band_top + _FOOTER_BAND["height"]
+    old_y = btn["y"] + btn["height"] / 2
+    new_y = nei._intersection_anchor(btn, card)["point"][1]
+
+    assert old_y == 229, "与生产落点 (443,229) 的 y 逐位吻合,换个夹具就不是这条缺陷了"
+    assert band_top <= old_y <= band_bottom
+    assert band_top <= new_y <= band_bottom
+
+    page = _Editor(count=12, card_rects=_CARDS12, btn_rects=_BTNS12,
+                   occluder=_FOOTER_BAND)
+
+    out = nei._locate_close_button(page, _Human(page), _ROW2_FIRST + 1)
+
+    assert out["status"] == "error"
+    assert out["reason"].startswith("close_point_mismatch")
+    assert "img-list-footer" in out["reason"]
+    assert page.clicks == [], "定位没过就一次点击都不该发"
 
 
 def test_no_click_when_viewport_height_unreadable():
