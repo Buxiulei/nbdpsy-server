@@ -307,7 +307,12 @@ def select_mention_option(payload: Optional[Dict[str, Any]], name: str,
     成功返回 ``{"success": True, "x", "y", "matched", "official"}``;失败返回
     ``success=False`` + 三选一的 reason(见模块 docstring)+ 取证字段。
     """
-    target = (name or "").strip()
+    # 与正文回读**同一把尺子**:行文案(JS 已折过空白)与目标昵称都过 normalize_mention_text。
+    # 这不是顺手优化 —— 它是"判据两边尺度不对等"这个缺陷在本模块的**第二个发生位置**,
+    # 且是**上游**那个:这里判失败,正文回读那一层根本不会被走到。只修下游等于没修。
+    # 症状还特别误导:带空格的昵称会报 ``mention_no_exact_match``(语义"平台没这个号"),
+    # 把人引向"改名字",而号明明就在下拉里。
+    target = normalize_mention_text(name)
     layers = list((payload or {}).get("layers") or [])
     accepted, rejected = [], []
     for layer in layers:
@@ -327,8 +332,8 @@ def select_mention_option(payload: Optional[Dict[str, Any]], name: str,
             item
             for layer in accepted
             for item in (layer.get("items") or [])
-            if 0 < len((item.get("text") or "").strip()) <= MAX_MENTION_TEXT
-            and row_nickname(item.get("text", "")) == target
+            if 0 < len(normalize_mention_text(item.get("text") or "")) <= MAX_MENTION_TEXT
+            and row_nickname(normalize_mention_text(item.get("text", ""))) == target
         ]
         if hits:
             hits.sort(key=lambda it: 0 if it.get("official") else 1)
@@ -440,6 +445,19 @@ def normalize_mention_text(text: str) -> str:
     假失败(请求 932 / 实写 926,差值恰好等于话题数−1)。@ 这边同样的坑就在眼前:
     tiptap 完全可能把昵称里的空格渲染成 ``&nbsp;``、或在 mention 实体两侧插零宽字符,
     而"请求的昵称"是调用方原样传来的字符串,两者**天然不同源**。
+
+    ## 敢把它加进已经跑通的选行判据,靠的是恒等性而不是"测了没坏"
+
+    本变换**只减不增**,且对下面这一类字符串是**恒等变换**(输出逐字等于输入):
+
+        不含零宽字符,且空白只以**单个半角空格**出现在词与词之间(无首尾空白、
+        无连续空白、无 ``&nbsp;`` / 全角空格 / 制表换行)
+
+    证明:``_ZERO_WIDTH_RE.sub`` 在无零宽字符时是恒等;``" ".join(s.split())`` 对该类
+    字符串按定义原样重建。**生产在用的三个昵称「人文薯」「心理薯」「薯队长」不含任何空白,
+    平凡地落在这一类里** —— 所以它们走的选行路径逐字不变,这是可证明的,不是测出来的
+    (测试只是把这条证明钉住:见 tests/test_mention_dropdown_realdom.py 里拿实物夹具
+    对比新旧两把尺子输出严格相等的那条)。
     """
     return " ".join(_ZERO_WIDTH_RE.sub("", text or "").split())
 

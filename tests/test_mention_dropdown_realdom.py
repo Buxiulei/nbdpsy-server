@@ -539,3 +539,84 @@ def test_anchor_survives_nbsp_and_zero_width_inserted_by_the_editor(_browser):
 
     assert out["success"] is True
     assert out["user_id"] == "000000000000000000000003"
+
+
+def test_normalization_leaves_the_space_free_path_byte_identical(real_tippy_page,
+                                                                 monkeypatch):
+    """**动生产选行路径的依据**:对不含空白的昵称,归一是恒等变换,选行结果逐字不变。
+
+    这条不是"测了没坏",是把恒等性钉住:同一份实物 payload,分别用**新尺子**(两边都过
+    normalize_mention_text)和**旧尺子**(只 strip,即改动前的行为)跑一遍,断言两个返回
+    值**严格相等** —— 成功与否、matched、坐标、official 一个不差。三个薯都不含空白,
+    平凡落在恒等类里。
+    """
+    from app.browser import mention_dropdown as md
+
+    payload = real_tippy_page.evaluate(COLLECT_MENTION_LAYERS_JS, "人文薯")
+    rect = _popup_rect(real_tippy_page)
+    editor_rect = {"x": rect["x"] - 200, "y": 0,
+                   "width": rect["width"] + 400, "height": 400}
+
+    new_scale = md.select_mention_option(payload, "人文薯", editor_rect=editor_rect)
+    # 旧尺子:改动前 target 只做 .strip(),行文案不过归一
+    monkeypatch.setattr(md, "normalize_mention_text", lambda s: (s or "").strip())
+    old_scale = md.select_mention_option(payload, "人文薯", editor_rect=editor_rect)
+
+    assert new_scale == old_scale, "无空白昵称的选行路径必须逐字不变"
+    assert new_scale["matched"] == "人文薯"
+
+
+def test_spaced_nickname_matches_across_nbsp_and_full_width_space(_browser):
+    """带空格的昵称:平台把行内空格渲染成 ``&nbsp;`` 时也要选得中真号那一行。
+
+    改动前这里报 ``mention_no_exact_match`` —— 语义是"平台没这个号",而号就在下拉里,
+    把人引向改名字。**误导的码比失败本身更贵**。
+    """
+    page = _browser.new_page(viewport={"width": 1600, "height": 900})
+    page.set_content(
+        "<div id='editor' contenteditable='true'"
+        " style='position:absolute;left:100px;top:300px;width:600px;height:120px'>正文</div>"
+        "<div id='tippy-9' style='position:absolute;left:200px;top:440px;"
+        "width:350px;height:120px'><div class='tippy-box'><div class='items'>"
+        "<div class='item' style='display:flex;height:42px'>"
+        "<span>人文薯&nbsp;の日常</span></div>"
+        "<div class='item' style='display:flex;height:42px'><span>别的号</span></div>"
+        "</div></div></div>"
+    )
+    try:
+        payload = page.evaluate(COLLECT_MENTION_LAYERS_JS, "人文薯 の日常")
+        editor_rect = page.query_selector("#editor").bounding_box()
+        out = select_mention_option(payload, "人文薯 の日常", editor_rect=editor_rect)
+        rows = page.query_selector_all("#tippy-9 .item")
+        target_box = rows[0].bounding_box()
+    finally:
+        page.close()
+
+    assert out["success"] is True, f"实际 {out.get('reason')} / 候选 {out.get('candidates')}"
+    assert target_box["y"] <= out["y"] <= target_box["y"] + target_box["height"]
+
+
+def test_normalization_does_not_loosen_the_lookalike_or_tie_break_guards():
+    """归一**不许把防线弄松**:近似号仍不算命中,同名双号仍靠认证标记断平手。
+
+    归一唯一该做的事是"把两边放到同一把尺子上",不该顺手让匹配变宽 —— 那会把本次修复
+    变成一次开门放山寨号进来的改动。
+    """
+    layer = {
+        "cls": "items",
+        "rect": {"x": 300.0, "y": 900.0, "width": 320.0, "height": 200.0},
+        "items": [
+            {"text": "人文薯 の日常", "x": 400, "y": 920, "official": True},
+            {"text": "人文薯 の日常", "x": 400, "y": 960, "official": False},
+        ],
+    }
+    editor_rect = {"x": 100.0, "y": 700.0, "width": 600.0, "height": 200.0}
+
+    # ① 近似号不得命中短目标(归一没有把"含"当成"等")
+    assert select_mention_option({"layers": [layer]}, "人文薯",
+                                 editor_rect=editor_rect)["reason"] == \
+        "mention_no_exact_match"
+    # ② 同名双号:带认证标记的那条仍然胜出,坐标取它的
+    out = select_mention_option({"layers": [layer]}, "人文薯 の日常",
+                                editor_rect=editor_rect)
+    assert out["success"] is True and out["official"] is True and out["y"] == 920
