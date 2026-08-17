@@ -2216,12 +2216,13 @@ class XHSPublishAtomicTasks:
                                 detail = topic_failure_detail(
                                     tag_name, option_pos, read_editor_tail(content_el)
                                 )
-                                # 「没找到下拉」和「下拉里没这词」是两种处置,日志也别糊在一起:
-                                # 前者是我们的定位判据失灵(要改代码),后者是词本身不存在(换词)
+                                # 「没找到下拉」「下拉没弹」和「下拉里没这词」是两种处置,日志
+                                # 也别糊在一起:前两个是我们的定位/采集失灵(要改代码),只有
+                                # 后者是词本身不存在(换词)。与 @ 侧同一条分级线(2026-08-17)。
                                 _fail_log = (
-                                    logger.warning
-                                    if detail["reason"] == "topic_dropdown_not_found"
-                                    else logger.info
+                                    logger.info
+                                    if detail["reason"] == "no_exact_match"
+                                    else logger.warning
                                 )
                                 _fail_log(
                                     f"   话题未选中({detail['reason']}),回删该话题不插入"
@@ -2405,12 +2406,16 @@ class XHSPublishAtomicTasks:
                     detail = mention_failure_detail(
                         name, option_pos, read_editor_tail(content_el)
                     )
-                    # 「没找到下拉」是我们的判据失灵(要改代码),「没这个号」是名字本身
-                    # 不存在(换名字)——两种处置,日志分级也别糊在一起。
+                    # 「没找到下拉」「下拉没弹」都是**我们这侧**的问题(判据/采集失灵,要改
+                    # 代码),只有「没这个号」才是名字本身不存在(换名字)。分级按这条线走。
+                    #
+                    # 2026-08-17 的教训:``mention_dropdown_not_shown`` 原本记 info,而
+                    # job346 三个 @ 全败正是败在它上面(真因是我们自己的 rowOf 把行折没了),
+                    # 生产日志里连一句 warning 都没有,只能靠翻 result_json 才看得见。
                     _fail_log = (
-                        logger.warning
-                        if detail["reason"] == "mention_dropdown_not_found"
-                        else logger.info
+                        logger.info
+                        if detail["reason"] == "mention_no_exact_match"
+                        else logger.warning
                     )
                     _fail_log(
                         f"   @ 未选中({detail['reason']}),回删该 @ 不插入"

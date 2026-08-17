@@ -20,17 +20,28 @@
 落在**山寨号那一行**上 —— 判据看着最严,点下去正中假号。故采集端先把候选收口成"行"
 (见 ``rowOf``),一行只出一个候选、坐标取整行中心。
 
+真号取证(2026-08-17)的结论是:**行文案就是裸昵称** —— ``<div class="item">头像 人文薯
+认证图标</div>``,既没有「小红书号:」尾段,也没有个性签名。所以下面这条剥尾段的规则在
+当前平台形态上是**空转的安全网**(留着:另一种列表形态若带尾段,它照样对);真正在起作用
+的是"整行归一文案逐字相等"。
+
 比对的**规则是"剥掉『小红书号:…』尾段后剩余整段 == 昵称"**,而不是"首段 == 昵称"。
 首段截断在两个方向上都是错的:正向,目标「人文薯」会命中「人文薯 の日常 小红书号:x」
 (首段恰好相等 = 换个写法的前缀匹配);反向,昵称**本身带空格**(「A B」)时首段永远只有
 「A」,两轮全空,恒报 ``mention_no_exact_match`` 还反过来误导调用方"平台没这个号"。
 剥尾段则两个方向都对:前者剩「人文薯 の日常」≠「人文薯」,后者剩「A B」== 「A B」。
 
-**② 官方认证标记只做平手裁决,绝不做准入门槛。** 老板要的是别 @ 到山寨号,最强的
-保证是①;而"哪个 class / 哪张图表示红V"在真号 DOM 上**尚未取证**(本功能不做真号验证)。
-所以标记只在"两条候选昵称一模一样"时用来断平手 —— 猜对了白赚,猜错了退化回"按出现
-顺序取第一条",不会比没有它更糟。等运营首发验证带回真实 DOM,再把 ``OFFICIAL_HINTS``
-收敛成实测到的那一个线索。**这是临时启发式,不是判据地基。**
+**② 官方认证标记只做平手裁决,绝不做准入门槛 —— 但它在真数据上是承重的。**
+2026-08-17 号 2 取证:搜「人文薯」的联想列表里有**两个昵称逐字相同**的账号,第一行带
+认证标记、第 6 行不带。判据①到这里分不出胜负,**靠标记断平手才选得对**,它不是锦上添花。
+
+标记的真实形态也一并取证到了:每行都挂着**两枚** ``img.verify-icon``,靠
+``style="display:none"`` 决定露哪一枚 —— 所以判"有没有认证"必须看**渲染与否**
+(见 ``officialOf`` 里的 ``rendered``);只扫 class/alt/src 字符串会让每一行都
+``official=true``,信号等于没有,平手裁决退化成"按枚举顺序取第一条"(那次碰巧对,是运气)。
+
+仍然**只做平手裁决**:准入门槛永远是①的逐字相等。标记判错最多让两条同名候选里挑错一条,
+不会把流量送给一个不同名的山寨号。
 
 ## fail-loud
 
@@ -114,27 +125,62 @@ COLLECT_MENTION_LAYERS_JS = r"""
         if (!c) return '';
         return typeof c === 'string' ? c : (c.baseVal || '');
     };
-    // 认证标记通常是昵称的**兄弟节点**而非子节点,所以扫的是整行子树
+    // 认证标记通常是昵称的**兄弟节点**而非子节点,所以扫的是整行子树。
+    //
+    // **只认渲染出来的那一枚**(2026-08-17 号 2 真号取证):平台给**每一行**都挂了两枚
+    // ``img.verify-icon``,靠 ``style="display:none"`` 决定露哪一枚 —— 真号「人文薯」那枚
+    // display:block,山寨号「样例1号人文薯」两枚全 none。原来只扫 class/alt/src 字符串,
+    // 不看渲染与否,于是**每一行都返回 official=true**,这个信号等于没有。
+    // 判的是"看得见的认证标记",不是"DOM 里有没有这个词"。
+    const rendered = (n) => {
+        const cs = window.getComputedStyle(n);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+    };
     const officialOf = (row) => {
-        let hay = clsOf(row);
         for (const n of row.querySelectorAll('*')) {
-            hay += ' ' + clsOf(n)
+            if (!rendered(n)) continue;
+            const hay = (clsOf(n)
                 + ' ' + (n.getAttribute('alt') || '')
                 + ' ' + (n.getAttribute('src') || '')
                 + ' ' + (n.getAttribute('href') || '')
-                + ' ' + (n.getAttribute('xlink:href') || '');
+                + ' ' + (n.getAttribute('xlink:href') || '')).toLowerCase();
+            if (HINTS.some((h) => hay.includes(h))) return true;
         }
-        hay = hay.toLowerCase();
-        return HINTS.some((h) => hay.includes(h));
+        return false;
     };
-    // 候选节点 → 它所属的"行":优先 li(平台下拉多是 ul>li),否则取**这一层的直接子元素**
-    // 里包含它的那个祖先。两条都落空(候选就是层自己)才退回节点本身。
+    // 候选节点 → 它所属的"行":从节点自己往上找,**第一个高度落在行区间的祖先**就是行。
+    //
+    // 上一版取的是"这一层的直接子元素",那是照未取证的 DOM 假设写的(以为平台下拉是
+    // ul>li、行就挂在浮层底下),2026-08-17 号 2 真号取证证伪:@ 联想是 tiptap 的 tippy
+    // 弹层 ``div#tippy-N``,**没有 li**,行外面还裹着 ``.tippy-box`` / ``.tippy-content``。
+    // 于是每个候选都被上溯成同一个 226px 的包裹层、去重后只剩 1 个,再被下面「文案 >60 字」
+    // 和「行高 ≥140」两道过滤各杀一次 —— **items 恒为 0,@ 100% 失败**(job346 三个全败,
+    // 回执 item_count=0 / layer_class="")。
+    //
+    // 改判高度区间后,判据不再依赖"行挂在第几层"这种结构假设,只认"它有没有一行那么高":
+    // - 下界 24 > 一行文字的高度(~18-21),把昵称/小红书号这类**文本片段**挡在外面 ——
+    //   山寨行里的查询词高亮片段正是靠这条被提升到它所在的行上,与同行其它节点折叠成
+    //   一个候选、坐标取整行中心(防山寨的性质原样保住,见本文件 docstring ①);
+    // - 上界 140 与下面的行过滤同源,再高就是包裹容器不是行。
+    // **取最内层**而不是最外层:最外层会一路吃到整个列表容器(2 行 112px 也在区间内),
+    // 那就是换个写法的旧 bug。
+    // 一个都不在区间内(行被平台压到 <24px?)才退回节点本身 —— 那时宁可多出几个片段候选,
+    // 也好过再退回 0 行:精确同名判据仍在,片段最多让"选错行"重新变成可能,而 0 行是必败。
+    //
+    // **光有高度区间不够**:行内的 ``span`` 一旦换行,它的 rect 就有两行那么高(实测山寨行
+    // 里的「小红书号:9001」被头像挤到第二行,量出 41px),照样落进区间、冒充一行 ——
+    // 那正是要防的片段。故再加一条:**行是盒子,不是文本流**,``display:inline`` 的
+    // 一律不算行(span/a/em 这些片段载体全在此列;真实的行是 block/flex 容器)。
+    const ROW_MIN_H = 24, ROW_MAX_H = 140;
     const rowOf = (layer, node) => {
-        const li = node.closest && node.closest('li');
-        if (li && layer.contains(li) && li !== layer) return li;
         let n = node;
-        while (n && n.parentElement && n.parentElement !== layer) n = n.parentElement;
-        return (n && n.parentElement === layer) ? n : node;
+        while (n && n !== layer) {
+            const r = n.getBoundingClientRect();
+            if (r.height >= ROW_MIN_H && r.height < ROW_MAX_H
+                && window.getComputedStyle(n).display !== 'inline') return n;
+            n = n.parentElement;
+        }
+        return node;
     };
     const layers = [];
     for (const el of document.querySelectorAll('*')) {
