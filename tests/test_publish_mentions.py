@@ -304,6 +304,29 @@ def test_anchor_prefers_the_exact_name_over_a_longer_lookalike_in_the_same_body(
     assert out["user_id"] == "000000000000000000000002"
 
 
+def test_anchor_compares_both_sides_on_the_same_scale():
+    """**判据两边必须同一把尺子**:DOM 侧归一了、请求侧没归一,就会报一片假失败。
+
+    2026-08-17 job af544c73 是同族的生产实证(正文回写按未归一的请求值比归一后的回读值,
+    带多话题的笔记全部报假失败,差值恰好等于话题数−1)。@ 这边同样的坑现成摆着:
+    tiptap 完全可能把昵称里的空格渲染成 ``&nbsp;``、在 mention 两侧插零宽字符,而
+    "请求的昵称"是调用方原样传来的字符串 —— **两者天然不同源**。
+    """
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    # ① DOM 侧带 &nbsp;(\xa0)与零宽字符,请求侧是普通半角空格
+    payload = {"nodes": [_anchor_node("@人文薯\u200B の日常", [
+        ("SPAN", "@人文薯\u200B\xa0の日常", {"data-user-id": "5f85"})])]}
+    out = select_mention_anchor(payload, "人文薯 の日常")
+    assert out["success"] is True and out["user_id"] == "5f85"
+
+    # ② 反向:请求侧带全角空格/零宽(调用方从别处粘来的),DOM 侧干净
+    payload = {"nodes": [_anchor_node("@人文薯 の日常", [
+        ("SPAN", "@人文薯 の日常", {"data-user-id": "5f85"})])]}
+    out = select_mention_anchor(payload, "人文薯\u3000の日常\u200B")
+    assert out["success"] is True and out["user_id"] == "5f85"
+
+
 def test_anchor_never_borrows_an_id_from_a_long_text_container():
     """**防假阳性的那道闸**:id 必须来自"只装着这个 @"的元素。
 

@@ -516,3 +516,26 @@ def test_real_tippy_popup_hidden_or_removed_is_seen_as_closed(_browser):
         assert _panel_open(page) is False
     finally:
         page.close()
+
+
+def test_anchor_survives_nbsp_and_zero_width_inserted_by_the_editor(_browser):
+    """采集 JS 与判据**同一把尺子**:编辑器往 @ 里插 ``&nbsp;`` / 零宽字符也照样认得出。
+
+    这条只有真 DOM 测得到:采集 JS 的窗口与"含目标昵称"筛在**进 Python 之前**就跑了,
+    尺度不对等时节点根本不会被交上来,Python 侧再对称也救不回。同族生产实证见
+    2026-08-17 job af544c73(归一了回读值、拿未归一的请求值比,回写全部报假失败)。
+    """
+    page = _browser.new_page()
+    page.set_content(
+        "<body style='margin:0'><div id='editor' contenteditable='true'>"
+        "<p>示例里的蓝色纸船。 "
+        "<span class='mention' data-user-id='000000000000000000000003'>"
+        "@人文薯&#8203;&nbsp;の日常</span></p></div></body>"
+    )
+    try:
+        out = _read_anchor(page, "人文薯 の日常")
+    finally:
+        page.close()
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000003"

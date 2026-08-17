@@ -388,17 +388,24 @@ MAX_ANCHOR_HTML = 400
 # 元素上,也可能挂在外面那层 mention node 上,哪一层没有取证,所以两种都交给 Python 判。
 COLLECT_MENTION_ANCHORS_JS = r"""
 (el, name) => {
-    const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    // 归一**两边都做**:目标昵称也过同一个 norm。只归一 DOM 那侧、拿未归一的目标去比,
+    // 两边就不在同一尺度上 —— 本仓 2026-08-17 刚因此让带多话题的正文回写全部报假失败
+    // (归一了回读值、拿原始请求值比前缀)。这里的对称性由 Python 侧再做一遍兜底。
+    const norm = (s) => (s || '')
+        .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')  // 零宽字符:编辑器爱插,肉眼看不见
+        .replace(/\s+/g, ' ')                         // 含 &nbsp; / 全角空格,JS \s 都吃
+        .trim();
     const attrsOf = (n) => {
         const o = {};
         for (const a of (n.attributes || [])) o[a.name] = String(a.value).slice(0, 200);
         return o;
     };
-    const WINDOW = name.length + 1 + SLACK;   // '@' + 昵称 + 余量
+    const want = norm(name);
+    const WINDOW = want.length + 1 + SLACK;   // '@' + 昵称 + 余量
     const nodes = [];
     for (const n of el.querySelectorAll('*')) {
         const t = norm(n.textContent);
-        if (!t || t.indexOf(name) < 0 || t.length > WINDOW) continue;
+        if (!t || t.indexOf(want) < 0 || t.length > WINDOW) continue;
         const chain = [];
         let p = n;
         while (p && p !== el && chain.length < 4) {
@@ -416,6 +423,25 @@ COLLECT_MENTION_ANCHORS_JS = r"""
     return {nodes: nodes};
 }
 """.replace("SLACK", str(ANCHOR_TEXT_SLACK)).replace("HTML_CAP", str(MAX_ANCHOR_HTML))
+
+
+# 零宽字符:富文本编辑器插得最多的一类"看不见的字",与 JS 侧 norm 里那一条同一份名单
+_ZERO_WIDTH_RE = re.compile("[\u200B-\u200D\u2060\uFEFF]")
+
+
+def normalize_mention_text(text: str) -> str:
+    """把一段文本归一到**可比对的尺度**:去零宽字符、各类空白折成一个半角空格、去首尾。
+
+    ``str.split()`` 按 Unicode 空白切,``\\xa0``(&nbsp;)与 ``\\u3000``(全角空格)都在内,
+    与 JS 侧 ``norm`` 逐条对应。
+
+    **两边都要过它**——这才是这个函数存在的理由。归一了回读值、却拿未归一的请求值去比,
+    两边就不在同一尺度上:2026-08-17 job af544c73 正是这么让带多话题的正文回写全部报了
+    假失败(请求 932 / 实写 926,差值恰好等于话题数−1)。@ 这边同样的坑就在眼前:
+    tiptap 完全可能把昵称里的空格渲染成 ``&nbsp;``、或在 mention 实体两侧插零宽字符,
+    而"请求的昵称"是调用方原样传来的字符串,两者**天然不同源**。
+    """
+    return " ".join(_ZERO_WIDTH_RE.sub("", text or "").split())
 
 
 def _identity_of(attrs: Dict[str, Any]) -> Optional[tuple]:
@@ -439,22 +465,27 @@ def select_mention_anchor(payload: Optional[Dict[str, Any]], name: str) -> Dict[
     "anchor_nodes"}`` —— ``anchor_nodes`` 区分两种失败:0 = 正文里连这段文字都没有
     (@ 整个没落进去),≥1 = 文字在、但一层都没有 id(那就是 job348 里的死 @)。
     """
-    target = (name or "").strip()
+    # **两边同一把尺子**:请求来的昵称与 DOM 回读的文本都过 ``normalize_mention_text``。
+    # 只归一一边是本仓当天刚咬过人的形状(正文回写按未归一的请求值比归一后的回读值,
+    # 带多话题的笔记全部报假失败),而 tiptap 把昵称里的空格渲染成 ``&nbsp;`` 或在
+    # mention 两侧插零宽字符都是现实可能 —— 那时"@ 明明挂上了却报 not_anchored"。
+    target = normalize_mention_text(name)
     nodes = list((payload or {}).get("nodes") or [])
     window = len(target) + 1 + ANCHOR_TEXT_SLACK
     # JS 那侧已按同一条窗口筛过一遍;这里再筛一次是因为**判据归 Python**:
     # 采集脚本换个写法也不能改变"什么算数",测试钉的是这一份。
+    scanned = [(n, normalize_mention_text(str(n.get("text") or ""))) for n in nodes]
     hits = [
-        n for n in nodes
-        if target and target in str(n.get("text") or "")
-        and len(str(n.get("text") or "")) <= window
+        n for n, text in scanned
+        if target and target in text and len(text) <= window
     ]
     # **有逐字相等的就只看它**:同一篇正文里可能同时 @ 了「人文薯」和「人文薯官方」,
     # 后者的文案也含前者、也在窗口内 —— 撞上它就会把**另一个号**的 userid 记成本次 @ 的
     # 身份,回执从"记错名字"退化成"记错人",比不记还糟。放宽到"含"只是为了容忍 chip 可能
     # 自带的装饰字符(话题 chip 实测是 ``#心理科普[话题]#``),那是**没有精确候选时**的
     # 退路,不是与精确候选并列的选项。
-    exact = [n for n in hits if str(n.get("text") or "") in (target, f"@{target}")]
+    # 逐字相等蕴含"含"且长度必在窗口内,所以直接从 scanned 取,不必再过 hits 一遍
+    exact = [n for n, text in scanned if target and text in (target, f"@{target}")]
     hits = exact or hits
 
     # 一个候选都没入选、但确实枚举到了节点:证据取第一个枚举到的,别让回执显得"什么都没看见"
@@ -463,7 +494,10 @@ def select_mention_anchor(payload: Optional[Dict[str, Any]], name: str) -> Dict[
         outermost_html = str(((nodes[0].get("chain") or [{}])[0]).get("html") or "")
     for node in hits:
         for level in node.get("chain") or []:
-            text = str(level.get("text") or "")
+            # 这一层的文本同样过归一 —— 防假阳性那道闸比的是"它是不是只装着这个 @",
+            # 尺度不对等会让带 &nbsp; 的层被误判成"装了别的东西"而跳过,反过来又
+            # 可能让某个长文本层通过。两边同一把尺子,闸才是它自称的那道闸。
+            text = normalize_mention_text(str(level.get("text") or ""))
             if not outermost_html:
                 outermost_html = str(level.get("html") or "")
             # 防假阳性:id 只认来自"基本上只装着这个 @"的元素。段落/正文容器身上的
