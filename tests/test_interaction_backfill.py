@@ -765,7 +765,6 @@ async def test_note_breaker_spares_note_with_healthy_views(wired_db, monkeypatch
     这是判据反转的核心用例:缺陷版会把这篇熔断掉,而它在平台上活得好好的。
     """
     monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
-    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_MIN_VIEWS", 20)
     await _add_account(1)
     for actor in (2, 3, 4):
         await _add_account(actor)
@@ -779,28 +778,80 @@ async def test_note_breaker_spares_note_with_healthy_views(wired_db, monkeypatch
     assert plan["locate_gap_notes"] == ["翻不到但活着的老笔记"]
 
 
-async def test_note_breaker_still_suppresses_silent_failure_views(wired_db, monkeypatch):
-    """真静默失败的指纹(阅 0-8)照旧熔断:曝光判据只放行明显有曝光的篇。"""
+async def test_note_breaker_still_suppresses_zero_view_note(wired_db, monkeypatch):
+    """曝光为 0 的篇照旧熔断:从来没人到达过 + 多个号翻不到,继续派单没有意义。
+
+    ⚠️ 这条只覆盖 views=0。**真静默失败的指纹是阅 0-8,其中非零那几篇现在会被放行** ——
+    那是退回"不需要估算的阈值"必然付的代价(见
+    test_note_breaker_default_threshold_needs_no_estimate),不是这里漏了判据。
+    """
     monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
-    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_MIN_VIEWS", 20)
     await _add_account(1)
     for actor in (2, 3, 4):
         await _add_account(actor)
-    await _add_note(1, "真不可达篇", views=3)
+    await _add_note(1, "从没人到达过的篇", views=0)
     await _add_note(1, "正常篇", views=200)
     for actor in (2, 3, 4):
-        await _vote_not_found(actor, "真不可达篇")
+        await _vote_not_found(actor, "从没人到达过的篇")
 
     plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
     assert [t["note_id"] for t in plan["targets"]] == ["正常篇"]
-    assert plan["suppressed_notes"] == ["真不可达篇"]
+    assert plan["suppressed_notes"] == ["从没人到达过的篇"]
     assert plan["locate_gap_notes"] == []
 
 
-async def test_note_breaker_views_threshold_is_inclusive(wired_db, monkeypatch):
-    """阈值取值处必须钉死:views **等于**阈值算"明显有曝光",低一格才熔断。
+async def test_note_breaker_spares_single_digit_views_at_default(wired_db, monkeypatch):
+    """**刻意钉住退回阈值的代价**:阅 2 那种"疑似真静默失败"的篇现在会被放行。
 
-    公式在边界上取值不同,只测远离边界的点等于没测阈值本身。
+    生产实测真静默失败的指纹是阅 0-8,默认阈值 1 只摘得掉其中 views=0 的那几篇;阅 2 的
+    继续留在池子里、继续每 24h 被重试一次。这是**已知且被接受**的代价 —— 用一个说不清
+    机制的阈值(20)去多摘几篇,是拿估算当判据。把它写成断言,是为了让将来改这个默认值
+    的人**先看见代价是什么**,而不是以为这里漏了一种情况。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "阅2的可疑篇", views=2)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "阅2的可疑篇")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["suppressed_notes"] == []
+    assert plan["locate_gap_notes"] == ["阅2的可疑篇"]
+
+
+async def test_note_breaker_default_threshold_needs_no_estimate(wired_db, monkeypatch):
+    """**默认阈值必须是 1(曝光非零即放行),不是某个估出来的数**。
+
+    `views > 0` 是一次直接观测:至少有一个真人到达过这篇。任何更大的默认值都在断言
+    "低于它说明访客看不到" —— 曝光是连续量,说不出 19 与 20 之间发生了什么,那种阈值
+    就是估算冒充判据(此前定过 20,已退回)。这条钉的是**默认值本身**,所以刻意不 patch。
+    """
+    assert svc.settings.INTERACTION_NOTE_BREAKER_MIN_VIEWS == 1
+
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "有一个人到达过", views=1)
+    await _add_note(1, "从来没人到达过", views=0)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "有一个人到达过")
+        await _vote_not_found(actor, "从来没人到达过")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert [t["note_id"] for t in plan["targets"]] == ["有一个人到达过"]
+    assert plan["suppressed_notes"] == ["从来没人到达过"]
+    assert plan["locate_gap_notes"] == ["有一个人到达过"]
+
+
+async def test_note_breaker_views_threshold_is_inclusive(wired_db, monkeypatch):
+    """配了更大的阈值时,边界取值必须钉死:views **等于**阈值放行,低一格才熔断。
+
+    阈值可配(运营真被这批篇的重试代价咬到时能调),配了就得按配的走;公式在边界上取值
+    不同,只测远离边界的点等于没测阈值本身。⚠️ 调到 >1 是在做估算,要自己拿依据 ——
+    默认值为什么必须是 1 见 test_note_breaker_default_threshold_needs_no_estimate。
     """
     monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
     monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_MIN_VIEWS", 20)
@@ -837,7 +888,6 @@ async def test_note_breaker_views_come_from_ledger_not_note_metrics(
     这一篇** —— 谁把来源换过去,这条立刻红。
     """
     monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
-    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_MIN_VIEWS", 20)
     await _add_account(1)
     for actor in (2, 3, 4):
         await _add_account(actor)
@@ -890,7 +940,6 @@ async def test_note_breaker_reason_names_both_classes(wired_db, monkeypatch):
     混成一句,运营就会照着错的那句去平台上找不存在的问题。
     """
     monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
-    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_MIN_VIEWS", 20)
     await _add_account(1)
     for actor in (2, 3, 4):
         await _add_account(actor)
