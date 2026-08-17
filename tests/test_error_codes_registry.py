@@ -41,6 +41,10 @@ _STRUCTURED_PATS = (
     re.compile(r'''\breason\b["'\]\s,\w]*[:=]\s*["']''' + _CODE + r'''["']'''),
     # _fail_rest("码", pending) —— 把同一个码记给剩下所有目标的批量记账帮手
     re.compile(r'''_fail_rest\(\s*["']''' + _CODE + r'''["']'''),
+    # ``d.get("reason", "码")`` —— 码在**默认值位**上。形态二认不出它(``reason`` 后面
+    # 跟的是 ``", "`` 不是 ``:``/``=``),而兜底码恰恰最该入册:它只在异常路径发射,
+    # 没人见过,却会原样出现在运营的回执里(2026-08-16 topic_dropdown_miss 案)。
+    re.compile(r'''\.get\(\s*["'][^"']*["']\s*,\s*["']''' + _CODE + r'''["']'''),
 )
 
 # 显式豁免:扫描出来但**不是**错误码的字符串(正则误伤)。
@@ -106,6 +110,25 @@ def test_scanner_actually_finds_codes():
     """自检:扫描器没瞎——扫不到东西的话,下面两条一致性测试会静默全绿。"""
     found = _scan_repo_codes()
     assert len(found) > 100, f"扫描器只扫到 {len(found)} 个码,口径疑似坏了"
+
+
+def test_scanner_sees_codes_in_dict_get_default_position():
+    """口径盲区(2026-08-16 发现):码写在 ``dict.get(键, "码")`` 的**默认值位**上。
+
+    案发:``_finalize_topics`` 里 ``step_failed[tag].get("reason", "topic_dropdown_miss")``
+    的兜底码绕过了守卫整整一个版本——形态一要冒号(它没有),形态二要 ``reason`` 后面
+    直接跟 ``:`` 或 ``=``(它跟的是 ``", "``),两道都不认。
+
+    补的是**口径不是那一例**:兜底默认值恰恰是最该入册的那种码——它只在异常路径上发射,
+    没人见过它,却会原样出现在运营的回执里。
+    """
+    line = 'x = step_failed[tag].get("reason", "some_fallback_code")'
+    hits = [
+        m.group(1)
+        for pat in (_CODE_PAT, *_STRUCTURED_PATS)
+        for m in pat.finditer(line)
+    ]
+    assert "some_fallback_code" in hits, "dict.get 默认值位上的码仍是守卫盲区"
 
 
 def test_every_registered_code_exists_in_repo():
@@ -288,6 +311,7 @@ _FIX_REQUEST_ROSTER = {
     "no_component_requested",
     "note_id_missing",
     "note_not_eligible",
+    "topic_body_limit_exceeded",
     "topic_truncated_over_cap",
     "unsupported_privacy",
 }
@@ -340,6 +364,34 @@ def test_note_not_found_scene_verdicts():
     assert scenes["笔记管理页"]["confidence"] == "high"
     assert scenes["发布者主页"]["remediation"] == "investigating"
     assert scenes["发布者主页"]["confidence"] == "provisional"
+
+
+def test_close_point_mismatch_scene_verdicts():
+    """close_point_mismatch 一码两义:「落点上站着别人」与「算不出落点」要查的东西不同。
+
+    两支目前**处置相同**(都是 investigating),分场景的价值在 meaning/note ——
+    前者叫人去查是谁盖在上面,后者叫人拿两个矩形去比对夹具。表层照例是保守回落。
+    """
+    entry = ERROR_CODES["close_point_mismatch"]
+    assert (entry["remediation"], entry["confidence"]) == (
+        "investigating", "provisional"
+    ), "表层必须是保守回落,填任一场景的裁决就是在复刻一码两义的坑"
+
+    occluded = lookup(
+        "close_point_mismatch: 落点 (443,229) 上是 tag='DIV' class='img-list-footer' "
+        "所属图容器文案=None,不是第 7 张图的删除按钮,拒绝点击"
+    )
+    degenerate = lookup(
+        "close_point_mismatch: 内元素矩形 {'x': 913} 与容器矩形 {'x': 832} 的交集只有 "
+        "1.0x11.0(下限 4.0),算不出可信落点,拒绝点击"
+    )
+
+    assert occluded["scene"] == "落点" and degenerate["scene"] == "内元素矩形"
+    assert occluded["meaning"] != degenerate["meaning"], "两支的诊断必须真的不同"
+    assert "img-list-footer" in occluded["note"], "遮挡那支要带上已知的那个占位者"
+    assert "几何" in degenerate["note"], "退化那支要说清这是几何变更信号"
+    # 认不出场景 → 回落表层,且不带 scene 字段
+    assert "scene" not in lookup("close_point_mismatch: 还没登记过的新写法")
 
 
 def test_same_code_different_reason_yields_different_verdict():

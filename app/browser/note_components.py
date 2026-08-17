@@ -2940,13 +2940,15 @@ def _finalize_topics(
     - ``applied.topics`` = 回读到的平台实况**全量**话题列表(``None``=没能回读)——验收
       「补 4 个后结果 5 个、原 1 个保留」看的就是它;
     - ``topics_added`` = ``to_add`` 里回读确认真挂上的;``topics_truncated`` = 因超 10 上限
-      没补的;``topics_failed`` = 逐个失败原因(下拉没中 / 回读没确认 / 超上限截断),
-      **不连坐**其余话题也不连坐其余组件;
-    - status 折算:每个 ``to_add`` 是一个单元(回读确认才 True),``truncated`` 各算一个
-      失败单元;``to_add`` 与 ``truncated`` 都空(请求的全已挂)算一个成功单元(幂等成功)。
+      没补的;``topics_failed`` = 逐个失败原因(下拉没中 / 回读没确认 / 超话题数上限截断 /
+      超正文字数天花板),**不连坐**其余话题也不连坐其余组件;
+    - status 折算:每个 ``to_add`` 是一个单元(回读确认才 True),``truncated`` 与
+      ``over_limit`` 各算一个失败单元(它们是"没补上",不能算幂等成功——那会把字数超限
+      谎报成 done);三者都空(请求的全已挂)才算一个成功单元(幂等成功)。
     """
     to_add = plan["to_add"]
     truncated = plan["truncated"]
+    over_limit = plan.get("over_limit") or []
     step_failed = {f["tag"]: f for f in (step or {}).get("failed", [])}
     if topics_after is None:
         confirmed: Optional[List[str]] = None
@@ -2984,16 +2986,25 @@ def _finalize_topics(
             "reason": f"topic_truncated_over_cap: 现有话题够多,补上会超过 {XHS_MAX_TOPICS} "
                       f"个上限,本个未补(追加语义:先来的先补)",
         })
+    for item in over_limit:
+        failed.append({
+            "component": f"topic:{item['tag']}",
+            "reason": f"topic_body_limit_exceeded: 正文加上这个话题共 "
+                      f"{item['projected_length']} 字,超过平台硬天花板 {item['limit']} 字,"
+                      f"本个未补(超长平台会静默剪尾巴,宁可当场报也不交给它剪)",
+            "projected_length": item["projected_length"],
+            "limit": item["limit"],
+        })
     result["topics_failed"] = failed
     result["failed"].extend(failed)
 
     # 折算整体 status:非话题单元(applied 里除 topics 外的三态 bool)+ 话题单元
     non_topic = [v for k, v in result["applied"].items() if k != "topics"]
     topic_units: List[bool] = []
-    if to_add or truncated:
+    if to_add or truncated or over_limit:
         confirmed_set = set(confirmed or [])
         topic_units.extend(tag in confirmed_set for tag in to_add)
-        topic_units.extend([False] * len(truncated))
+        topic_units.extend([False] * (len(truncated) + len(over_limit)))
     else:
         topic_units.append(True)  # 请求的全已挂 = 一个成功单元(幂等成功,零点击)
     units = non_topic + topic_units
@@ -3110,6 +3121,11 @@ def set_note_components(
             成败、失败回删不留残缺、**不连坐**其余话题也不弃提交。回读判据是**平台实况**:
             提交后重进页面读正文里的话题实体,``applied.topics`` 反映真挂上的全量话题
             (不是"点了就算")。请求的全已挂 → 零点击零提交(幂等)。
+            与 ``content`` 同传时,**话题在正文替换之后重挂**:差集按替换后的正文算(替换会把
+            正文内的话题实体一并冲掉,``topics_dropped`` 如实上报),故那个场景下"追加"即
+            达成"设置"。话题实体的字数计入正文长度,正文+话题超 ``XHS_ABS_BODY_LIMIT``
+            的那几个**不打字、当场报 ``topic_body_limit_exceeded``** —— 平台对超长是静默
+            剪尾巴,挂上去再被剪 = 我们报成功而笔记缺尾巴。
 
     Returns:
         ``{"status": "done"|"partially_applied"|"failed", "applied": {...}, "failed": [...],
@@ -3234,7 +3250,11 @@ def set_note_components(
         topic_plan: Optional[Dict[str, Any]] = None
         topic_step: Optional[Dict[str, Any]] = None
         if topics:
-            topic_plan = plan_topic_appends(extract_topics(body_after), topics)
+            # ``body_len`` 传**编辑之后**的正文长度:整体替换正文的请求(运营批量修热线号码)
+            # 会把正文顶到接近天花板,话题实体的字数计入正文,超 1000 平台静默剪尾巴。
+            topic_plan = plan_topic_appends(
+                extract_topics(body_after), topics, body_len=len(body_after or ""),
+            )
             if topic_plan["to_add"]:
                 try:
                     topic_step = append_topics(page, human, topic_plan["to_add"])
@@ -3247,10 +3267,11 @@ def set_note_components(
                 logger.info(
                     f"[note_components] 补话题: {topic_step.get('status')} "
                     f"added={topic_step.get('in_editor_added')} "
-                    f"truncated={topic_plan['truncated']}"
+                    f"truncated={topic_plan['truncated']} "
+                    f"over_limit={[d['tag'] for d in topic_plan['over_limit']]}"
                 )
             else:
-                # 请求的全已挂 / 全被上限截掉:一个都不打字(零点击)
+                # 请求的全已挂 / 全被话题数上限截掉 / 全被正文字数闸拦下:一个都不打字(零点击)
                 topic_step = {"status": "skipped", "in_editor_added": [], "failed": []}
         topics_added_in_editor = bool(topic_step and topic_step.get("in_editor_added"))
 
@@ -4071,7 +4092,16 @@ _COVER_MODAL_OPEN_TIMEOUT_S = 10.0  # 点入口后等弹窗
 _COVER_INPUT_TIMEOUT_S = 8.0       # 切 tab 后等 file input 懒挂载
 _COVER_CONFIRM_TIMEOUT_S = 30.0    # 等平台收下这张图、「确定」解禁(上传要时间)
 _COVER_MODAL_CLOSE_TIMEOUT_S = 10.0  # 点确定后等弹窗自己走
-_COVER_PREVIEW_TIMEOUT_S = 10.0    # 弹窗关掉后等封面区刷新
+_COVER_PREVIEW_TIMEOUT_S = 10.0    # 过渡态收敛后等封面区刷新
+# 过渡态文案:点完确定,封面区会先停在「封面上传中」(这张自定义图在传)与「智能推荐封面
+# 生成中」(平台那 3 张推荐图在生成)。这期间缩略图指纹还是旧的,回读到的"没变"是**等早
+# 了**而不是没换成 —— job e21f68e3(2026-08-14)就死在这:取证里两句都在,原样重跑即成功。
+# 判据用整句「智能推荐封面生成中」而不是区标题「智能推荐封面」:后者一直在,拿它当判据
+# 就变成每一单都白等满收敛窗口。
+_COVER_TRANSIENT_TEXTS = ("封面上传中", "智能推荐封面生成中")
+# 等过渡态收敛的上限。比其余各段窗口大一个量级是有意的:这一段等的是平台上传/转码一段
+# 视频封面,不是前端渲染;真实上界没取证到,按"最慢那一次"给足余量。
+_COVER_SETTLE_TIMEOUT_S = 90.0
 # 封面区当前态:``no_cover``(还是平台首帧吗)+ ``fingerprint``(缩略图背景图 URL)。
 # 判"换成了没有"用这两条的**任一变化**:noCover 只反映服务端态,提交前平台会不会当场
 # 摘掉它没取证过,所以再加一条纯前端就能看见的背景图指纹兜底。
@@ -4178,6 +4208,20 @@ def _cover_verified(
     if nc_before is True and nc_after is False:
         return True
     return False
+
+
+def _cover_transient_marks(page) -> List[str]:
+    """封面区里当前还在的过渡态文案(见 ``_COVER_TRANSIENT_TEXTS``);收敛了返回 ``[]``。
+
+    读不到封面区文案时同样返回 ``[]`` —— 这一步只在**正面看见**过渡文案时才拦人,读不到
+    就交回原来的回读判据处置,不额外制造一条卡死路径。
+    """
+    try:
+        section = page.query_selector(_COVER_SECTION)
+        text = _norm(section.inner_text()) if section is not None else ""
+    except Exception:  # noqa: BLE001 — 读不到就是没看见过渡态
+        return []
+    return [mark for mark in _COVER_TRANSIENT_TEXTS if mark in text]
 
 
 def _find_cover_modal(page):
@@ -4398,6 +4442,25 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[s
             f"cover_modal_not_closed: 点了确定但弹窗 {_COVER_MODAL_CLOSE_TIMEOUT_S}s 内没关,"
             "已强行点取消关掉(留着它会盖住发布按钮)",
         )
+
+    # ⑦bis 等过渡态收敛:弹窗关了不等于封面换完了,平台还在「封面上传中」「智能推荐封面
+    #      生成中」,这期间指纹一定还是旧的 —— 不等它走完就回读,等于拿过渡态当结论
+    marks = _cover_transient_marks(page)
+    if marks:
+        logger.info(f"[note_components] 封面区还在过渡态 {marks},等它收敛再回读")
+        settled = _poll_cover(
+            page, lambda: True if not _cover_transient_marks(page) else None,
+            _COVER_SETTLE_TIMEOUT_S,
+        )
+        if settled is None:
+            return _cover_error(
+                page, human,
+                f"cover_still_uploading: 封面区 {_COVER_SETTLE_TIMEOUT_S:.0f}s 内一直停在"
+                f"{'/'.join(_COVER_TRANSIENT_TEXTS)}的过渡态;"
+                "**这不是「没换成」** —— 图多半已经传上去了,只是平台还没出结果,原样重试即可",
+                close_modal=False,
+                fingerprint_before=before.get("fingerprint"),
+            )
 
     # ⑧ 回读:封面区真变了才算成功(与"点了就当成功"划清界限)
     def _changed_state():

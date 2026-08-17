@@ -183,6 +183,12 @@ MANIFEST_ENTRIES = [
                       "去重。回读判据是**平台实况**(applied.topics 反映真挂上的全量话题,不是"
                       "点了就算);逐个话题独立成败,失败进 failed[](component=`topic:话题名`)"
                       "带原因、**不连坐**其余话题;请求的全已挂 → 零点击零提交(幂等)。"
+                      "**与 content 同传 = 正文替换之后重挂话题**:整体替换正文会把正文内的话题"
+                      "实体一并冲掉(topics_dropped 如实上报),差集按**替换后**的正文算,故这个"
+                      "场景下追加即达成设置(运营批量改正文的标准用法)。话题实体的字数计入正文,"
+                      f"正文+话题超 {XHS_ABS_BODY_LIMIT} 字硬天花板的那几个**不挂、当场报 "
+                      "topic_body_limit_exceeded**(平台对超长是静默剪尾巴,宁可当场报也不交给它剪;"
+                      "处置=缩短正文或少给话题,原样重发只会再被闸一次)。"
                       "**任何 note_type 都受理**(视频/图文都靠正文编辑器输话题,与封面只对视频"
                       "不同);单独给它就构成一次有效请求)",
         },
@@ -375,8 +381,10 @@ MANIFEST_ENTRIES = [
                  "提交后回读到的**平台实况全量话题名**(null=没能回读,未确认);topics_existing="
                  "补之前笔记已有的话题;topics_added=本次 to_add 里回读确认真挂上的;"
                  "topics_truncated=因超 10 上限没补的;topics_failed=[{component:`topic:话题名`,"
-                 "reason}] 逐个失败原因(下拉没中/回读没确认/超上限截断),**不连坐**其余话题也"
-                 "不连坐其余组件。验收「补 4 个后结果 5 个、原 1 个保留」看的就是 applied.topics 的长度。"
+                 "reason}] 逐个失败原因(下拉没中/回读没确认/超话题数上限截断/超正文字数天花板),"
+                 "**不连坐**其余话题也不连坐其余组件。"
+                 "reason=`topic_body_limit_exceeded` 的条目额外带 projected_length(正文加上"
+                 "这个话题的投影字数)与 limit(平台硬天花板),据此缩正文或少给话题。验收「补 4 个后结果 5 个、原 1 个保留」看的就是 applied.topics 的长度。"
                  "topics_failed 条目在浮层类失败时可含 poll_timeline(逐 tick 轮询取证,每 tick 带"
                  "with_items=本 tick 带话题选项的层数)、rejected_with_items(被判据拒掉却带话题"
                  "选项的层,最多 3 层)与 caret_rect(光标矩形 {x,y},取不到为 null)"
@@ -550,7 +558,12 @@ class NoteComponentsRequest(BaseModel):
                     "(一次手滑清空别人的话题),故只追加。回读判据是**平台实况**:提交后重进"
                     "页面读正文里的话题实体,applied.topics 反映真挂上的全量话题(不是点了就算);"
                     "逐个话题独立成败,失败进 topics_failed 带原因、不连坐其余。请求的全已挂 → "
-                    "零点击零提交(幂等)。带 # 或不带都行,内部规整去重",
+                    "零点击零提交(幂等)。带 # 或不带都行,内部规整去重。"
+                    "**与 content 同传时话题在正文替换之后重挂**:整体替换正文会把正文内的话题"
+                    "实体一并冲掉(topics_dropped 如实上报),差集按**替换后**的正文算,故这个"
+                    "场景下「追加」即达成「设置」。话题实体的字数计入正文长度,正文+话题超"
+                    f"{XHS_ABS_BODY_LIMIT} 字硬天花板的那几个**不挂、当场报 "
+                    "topic_body_limit_exceeded**(平台对超长是静默剪尾巴,不交给它剪)",
     )
 
     @model_validator(mode="after")

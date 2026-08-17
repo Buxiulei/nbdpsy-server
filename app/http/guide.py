@@ -265,6 +265,40 @@ CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 
 CHANGELOG_ENTRIES = [
     {
+        "date": "2026-08-17",
+        "title": "话题挂载新增总长预检;正文+话题超 1000 字不再被平台静默截断",
+        "kind": "feature",
+        "summary": "平台正文上限 1000 字是**静默截断**——超了它直接吃掉尾巴,不报错。现在挂话题前"
+                   "先按当前正文长度算投影,装不下就一个字都不打并报 topic_body_limit_exceeded"
+                   "(带 projected_length 与 limit),正文写短些或少挂两个话题再发。"
+                   "长度按话题实体计(名字字数+7),偏保守,边界上可能比平台实际多算一点。"
+                   "⚠️ 已知限制:同一请求里同时传 content 与 topics 时,话题有约 24% 概率"
+                   "整批挂不上(点正文框的落点被图片区悬停遮罩接管,回执报 "
+                   "content_box_focus_failed)——修好前建议**分两次提交**(先 content 落定,"
+                   "再单独传 topics),代价是提交次数翻倍。",
+        "endpoints": [
+            "/api/accounts/{account_id}/note-components",
+            "/api/note-components/{job_id}",
+        ],
+    },
+    {
+        "date": "2026-08-17",
+        "title": "换封面不再把「上传中」误报成「封面没变」;删图落点避开卡片角点",
+        "kind": "fix",
+        "summary": "①换封面:此前弹窗一关就取指纹比对,而平台还停在「封面上传中」「智能推荐封面"
+                   "生成中」,过渡态被当终态,报 cover_preview_unchanged 假失败(原样重跑就成)。"
+                   "现在等这两句消失后再判,90 秒仍不收敛报 cover_still_uploading(可重试)。"
+                   "②删图:删除按钮的几何中心恰好压在图卡右上角、横竖各只进卡 1px,亚像素舍入"
+                   "就能让点击落到图标路径或卡外。落点改取按钮与卡片的交集中心,两个方向各内缩"
+                   "4.5px。⚠️ **图片换行后第二行的图仍删不掉**(删除按钮被「展开所有图片」"
+                   "折叠条盖住,报 close_point_mismatch),这条本版未修,遇到请先减到不换行的"
+                   "图数或等下版。",
+        "endpoints": [
+            "/api/accounts/{account_id}/note-components",
+            "/api/note-components/{job_id}",
+        ],
+    },
+    {
         "date": "2026-08-16",
         "title": "热修:笔记删除自 0.24.3 起全部崩,已恢复",
         "kind": "fix",
