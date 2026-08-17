@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 import app.core.db as db_module
 from app.models.browser_job import BrowserJob
 from app.models.note_interaction import NoteInteraction
+from app.models.note_metric import NoteMetric
 from app.models.published_note import PublishedNote
 from app.models.risk_event import RiskEvent
 from app.models.xhs_account import XhsAccount
@@ -816,6 +817,50 @@ async def test_note_breaker_views_threshold_is_inclusive(wired_db, monkeypatch):
     assert [t["note_id"] for t in plan["targets"]] == ["刚好到阈值"]
     assert plan["suppressed_notes"] == ["差一格"]
     assert plan["locate_gap_notes"] == ["刚好到阈值"]
+
+
+async def test_note_breaker_views_come_from_ledger_not_note_metrics(
+    wired_db, monkeypatch
+):
+    """曝光判据**必须读台账 published_notes.views,不能读 note_metrics**。
+
+    2026-08-17 第二个独立证据:同一批老笔记在 metrics 导出里也拿不到 —— ``note_export``
+    是从创作中心「数据看板→内容分析」下载 Excel,**只覆盖近期时间窗**。于是互刷翻主页
+    和数据看板导出这两个完全独立的系统,都只覆盖"近期",历史笔记在**两只眼睛里同时消失**。
+
+    这就把 ``note_metrics`` 变成了一个**方向反了的数据源**:老笔记在那里查不到 → 当成
+    曝光 0 → 反而坐实熔断,与修复意图完全相反。而 ``published_notes.views`` 是台账里的
+    历史快照,老笔记也有(实测阅 520/222/203)。
+
+    陷阱之所以能静默生效:两个模型**都有一个叫 views 的列**,换个来源不改任何调用形状。
+    本用例把那批老笔记的形态摆全 —— 台账有曝光、metrics 表里另有近窗笔记的行但**没有
+    这一篇** —— 谁把来源换过去,这条立刻红。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_MIN_VIEWS", 20)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    old_note = "2024年发的老笔记"
+    await _add_note(1, old_note, title="老笔记标题", views=520)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, old_note)
+
+    # 数据看板导出只覆盖近期时间窗:metrics 表里有近窗那篇,**唯独没有这篇老笔记**
+    async with db_module.async_session() as s:
+        s.add(NoteMetric(
+            account_id=1, title="近窗笔记标题", publish_time="2026-08-15", views=88,
+        ))
+        await s.commit()
+        titles = set(
+            (await s.execute(select(NoteMetric.title))).scalars().all()
+        )
+    assert "老笔记标题" not in titles, "夹具前提:这篇老笔记在 metrics 里查不到"
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["suppressed_notes"] == [], "台账曝光 520,读对来源就不该熔断"
+    assert plan["locate_gap_notes"] == [old_note]
+    assert [t["note_id"] for t in plan["targets"]] == [old_note]
 
 
 async def test_note_breaker_min_views_zero_disables_the_exemption(wired_db, monkeypatch):
