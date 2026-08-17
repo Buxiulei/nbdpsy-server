@@ -359,3 +359,264 @@ def test_editor_mirror_of_the_typed_at_text_is_not_collected(dropdown_page):
     assert all(
         "editor" not in (ly.get("cls") or "") for ly in payload["layers"]
     )
+
+
+# =============================================================================
+# 正文回读:@ 到底成没成锚点(COLLECT_MENTION_ANCHORS_JS + select_mention_anchor)
+# =============================================================================
+#
+# 手写 payload 测得死"判据怎么判",测不死"采集 JS 在真 DOM 上到底枚举出了什么" ——
+# 而本次 P0 恰恰死在结构上:``@人文薯`` 是锚点、``@心理薯`` 是纯文本,两者在**正文文字**
+# 上一模一样,只有 DOM 分得开。故这一层灌真号采回来的正文 HTML 跑真 JS。
+
+_DESC_FIXTURE = json.loads(
+    (Path(__file__).resolve().parents[0] / "fixtures" / "pages"
+     / "mention_anchor_detail_desc.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.fixture
+def desc_page(_browser):
+    """真号正文实物(号1,job348 发出的那篇)灌进一个 contenteditable 当正文框。
+
+    ⚠️ 这是**详情页**形态的正文。编辑态(tiptap)的 mention 结构尚未取证,所以它只能
+    钉住"锚点 vs 纯文本必须分得开",不能被当成"编辑器里就长这样"的依据。
+    """
+    page = _browser.new_page()
+    page.set_content(
+        "<body style='margin:0'><div id='editor' contenteditable='true'"
+        " style='width:600px'>" + _DESC_FIXTURE["desc_html"] + "</div></body>"
+    )
+    try:
+        yield page
+    finally:
+        page.close()
+
+
+def _read_anchor(page, name):
+    from app.browser.mention_dropdown import (
+        COLLECT_MENTION_ANCHORS_JS,
+        select_mention_anchor,
+    )
+
+    el = page.query_selector("#editor")
+    return select_mention_anchor(el.evaluate(COLLECT_MENTION_ANCHORS_JS, name), name)
+
+
+def test_real_body_anchored_mention_yields_the_user_id(desc_page):
+    """实物里的 ``@人文薯`` 是 ``<a data-user-id>`` —— 判 applied,并交出 userid。"""
+    out = _read_anchor(desc_page, "人文薯")
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000002"
+    assert out["tag"] == "A"
+
+
+def test_real_body_plain_text_mention_is_caught_as_dead(desc_page):
+    """**本次 P0 的地面真值**:同一篇正文里的 ``@心理薯`` 只是 ``<span>``,必须判死。
+
+    两个 @ 的正文文字逐字一样,回执、人眼都看不出差别 —— 这条测试就是那个看得出的东西。
+    """
+    out = _read_anchor(desc_page, "心理薯")
+
+    assert out["success"] is False
+    assert out["reason"] == "mention_not_anchored"
+    assert out["anchor_nodes"] >= 1, "文字在正文里,只是没成锚点"
+    assert "@心理薯" in out["anchor_html"], "取证要带上当场那段 outerHTML"
+
+
+def test_anchor_id_is_not_borrowed_from_the_paragraph_container(_browser):
+    """防假阳性(真 DOM 版):段落容器自带 ``data-id`` 时,死 @ 仍必须判死。
+
+    编辑器给每个 block 发 id 是常见做法;若允许从段落身上取 id,本次修的病就换个位置复发。
+    """
+    page = _browser.new_page()
+    page.set_content(
+        "<body style='margin:0'><div id='editor' contenteditable='true'>"
+        "<p data-id='block-7'>示例里的蓝色纸船。 <span>@心理薯</span></p>"
+        "</div></body>"
+    )
+    try:
+        out = _read_anchor(page, "心理薯")
+    finally:
+        page.close()
+
+    assert out["success"] is False
+    assert out["reason"] == "mention_not_anchored"
+
+
+def test_anchor_id_may_sit_on_an_outer_node_in_a_tiptap_shaped_editor(_browser):
+    """编辑态**没有取证**,所以判据必须认得"id 挂在外层 mention node 上"这种形态。
+
+    这份 HTML 是**假设形状**(照 tiptap mention 的通行写法),不是地面真值 —— 它守的是
+    "判据别写死成详情页那一种",而不是"编辑器就长这样"。
+    """
+    page = _browser.new_page()
+    page.set_content(
+        "<body style='margin:0'><div id='editor' contenteditable='true'>"
+        "<p>示例里的蓝色纸船。 "
+        "<span class='mention' data-mention-id='000000000000000000000003'"
+        " contenteditable='false'><span class='mention-label'>@心理薯</span></span>"
+        "</p></div></body>"
+    )
+    try:
+        out = _read_anchor(page, "心理薯")
+    finally:
+        page.close()
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000003"
+    assert out["via"] == "data-mention-id"
+
+
+# =============================================================================
+# 联想面板还开着没有(MENTION_PANEL_PROBE_JS + mention_panel_open)
+# =============================================================================
+#
+# 连续 @ 的节拍靠"上一个面板真关了没有"。判据里的选择器与"看得见"的四条形态都是对**真实
+# tippy 弹层**的断言,手写夹具证明不了 —— 故拿实物 HTML(号2 采集,含 tippy 自己写在
+# style 里的 visibility)跑真 JS。
+
+
+def _panel_open(page):
+    from app.browser.mention_dropdown import (
+        MENTION_PANEL_PROBE_JS,
+        mention_panel_open,
+    )
+
+    return mention_panel_open(page.evaluate(MENTION_PANEL_PROBE_JS))
+
+
+def test_real_tippy_popup_is_seen_as_open(_browser):
+    """实物弹层(``div#tippy-1``,visibility:visible)必须被判成"还开着"。"""
+    page = _browser.new_page()
+    page.set_content(f"<body style='margin:0'>{_REAL_TIPPY_HTML}</body>")
+    try:
+        assert _panel_open(page) is True
+    finally:
+        page.close()
+
+
+def test_real_tippy_popup_hidden_or_removed_is_seen_as_closed(_browser):
+    """tippy 关闭的两种真实形态:root 上 visibility:hidden,或整个节点被移除。
+
+    判错方向的代价不对称:把"已关"判成"还开着"会让每个 @ 白等一个超时,把"还开着"判成
+    "已关"则等于本次修复空转 —— 所以两种形态都得钉住。
+    """
+    page = _browser.new_page()
+    page.set_content(f"<body style='margin:0'>{_REAL_TIPPY_HTML}</body>")
+    try:
+        page.evaluate(
+            "() => { document.querySelector('#tippy-1')"
+            ".style.visibility = 'hidden'; }"
+        )
+        assert _panel_open(page) is False, "visibility:hidden 的弹层不该算还开着"
+
+        page.evaluate("() => { document.querySelector('#tippy-1').remove(); }")
+        assert _panel_open(page) is False
+    finally:
+        page.close()
+
+
+def test_anchor_survives_nbsp_and_zero_width_inserted_by_the_editor(_browser):
+    """采集 JS 与判据**同一把尺子**:编辑器往 @ 里插 ``&nbsp;`` / 零宽字符也照样认得出。
+
+    这条只有真 DOM 测得到:采集 JS 的窗口与"含目标昵称"筛在**进 Python 之前**就跑了,
+    尺度不对等时节点根本不会被交上来,Python 侧再对称也救不回。同族生产实证见
+    2026-08-17 job af544c73(归一了回读值、拿未归一的请求值比,回写全部报假失败)。
+    """
+    page = _browser.new_page()
+    page.set_content(
+        "<body style='margin:0'><div id='editor' contenteditable='true'>"
+        "<p>示例里的蓝色纸船。 "
+        "<span class='mention' data-user-id='000000000000000000000003'>"
+        "@人文薯&#8203;&nbsp;の日常</span></p></div></body>"
+    )
+    try:
+        out = _read_anchor(page, "人文薯 の日常")
+    finally:
+        page.close()
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000003"
+
+
+def test_normalization_leaves_the_space_free_path_byte_identical(real_tippy_page,
+                                                                 monkeypatch):
+    """**动生产选行路径的依据**:对不含空白的昵称,归一是恒等变换,选行结果逐字不变。
+
+    这条不是"测了没坏",是把恒等性钉住:同一份实物 payload,分别用**新尺子**(两边都过
+    normalize_mention_text)和**旧尺子**(只 strip,即改动前的行为)跑一遍,断言两个返回
+    值**严格相等** —— 成功与否、matched、坐标、official 一个不差。三个薯都不含空白,
+    平凡落在恒等类里。
+    """
+    from app.browser import mention_dropdown as md
+
+    payload = real_tippy_page.evaluate(COLLECT_MENTION_LAYERS_JS, "人文薯")
+    rect = _popup_rect(real_tippy_page)
+    editor_rect = {"x": rect["x"] - 200, "y": 0,
+                   "width": rect["width"] + 400, "height": 400}
+
+    new_scale = md.select_mention_option(payload, "人文薯", editor_rect=editor_rect)
+    # 旧尺子:改动前 target 只做 .strip(),行文案不过归一
+    monkeypatch.setattr(md, "normalize_mention_text", lambda s: (s or "").strip())
+    old_scale = md.select_mention_option(payload, "人文薯", editor_rect=editor_rect)
+
+    assert new_scale == old_scale, "无空白昵称的选行路径必须逐字不变"
+    assert new_scale["matched"] == "人文薯"
+
+
+def test_spaced_nickname_matches_across_nbsp_and_full_width_space(_browser):
+    """带空格的昵称:平台把行内空格渲染成 ``&nbsp;`` 时也要选得中真号那一行。
+
+    改动前这里报 ``mention_no_exact_match`` —— 语义是"平台没这个号",而号就在下拉里,
+    把人引向改名字。**误导的码比失败本身更贵**。
+    """
+    page = _browser.new_page(viewport={"width": 1600, "height": 900})
+    page.set_content(
+        "<div id='editor' contenteditable='true'"
+        " style='position:absolute;left:100px;top:300px;width:600px;height:120px'>正文</div>"
+        "<div id='tippy-9' style='position:absolute;left:200px;top:440px;"
+        "width:350px;height:120px'><div class='tippy-box'><div class='items'>"
+        "<div class='item' style='display:flex;height:42px'>"
+        "<span>人文薯&nbsp;の日常</span></div>"
+        "<div class='item' style='display:flex;height:42px'><span>别的号</span></div>"
+        "</div></div></div>"
+    )
+    try:
+        payload = page.evaluate(COLLECT_MENTION_LAYERS_JS, "人文薯 の日常")
+        editor_rect = page.query_selector("#editor").bounding_box()
+        out = select_mention_option(payload, "人文薯 の日常", editor_rect=editor_rect)
+        rows = page.query_selector_all("#tippy-9 .item")
+        target_box = rows[0].bounding_box()
+    finally:
+        page.close()
+
+    assert out["success"] is True, f"实际 {out.get('reason')} / 候选 {out.get('candidates')}"
+    assert target_box["y"] <= out["y"] <= target_box["y"] + target_box["height"]
+
+
+def test_normalization_does_not_loosen_the_lookalike_or_tie_break_guards():
+    """归一**不许把防线弄松**:近似号仍不算命中,同名双号仍靠认证标记断平手。
+
+    归一唯一该做的事是"把两边放到同一把尺子上",不该顺手让匹配变宽 —— 那会把本次修复
+    变成一次开门放山寨号进来的改动。
+    """
+    layer = {
+        "cls": "items",
+        "rect": {"x": 300.0, "y": 900.0, "width": 320.0, "height": 200.0},
+        "items": [
+            {"text": "人文薯 の日常", "x": 400, "y": 920, "official": True},
+            {"text": "人文薯 の日常", "x": 400, "y": 960, "official": False},
+        ],
+    }
+    editor_rect = {"x": 100.0, "y": 700.0, "width": 600.0, "height": 200.0}
+
+    # ① 近似号不得命中短目标(归一没有把"含"当成"等")
+    assert select_mention_option({"layers": [layer]}, "人文薯",
+                                 editor_rect=editor_rect)["reason"] == \
+        "mention_no_exact_match"
+    # ② 同名双号:带认证标记的那条仍然胜出,坐标取它的
+    out = select_mention_option({"layers": [layer]}, "人文薯 の日常",
+                                editor_rect=editor_rect)
+    assert out["success"] is True and out["official"] is True and out["y"] == 920

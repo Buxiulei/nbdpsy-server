@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 import app.core.db as db_module
 from app.models.browser_job import BrowserJob
 from app.models.note_interaction import NoteInteraction
+from app.models.note_metric import NoteMetric
 from app.models.published_note import PublishedNote
 from app.models.risk_event import RiskEvent
 from app.models.xhs_account import XhsAccount
@@ -91,13 +92,18 @@ async def _add_note(
     first_seen_at: datetime | None = None,
     platform_published_at: datetime | None = None,
     deleted_at: datetime | None = None,
+    views: int = 0,
 ) -> int:
-    """造一行台账笔记;返回行 id。"""
+    """造一行台账笔记;返回行 id。
+
+    ``views`` 默认 0 = 未同步/零曝光,笔记熔断的第二判据认这个列。
+    """
     async with db_module.async_session() as s:
         row = PublishedNote(
             account_id=account_id,
             note_id=note_id,
             title=title,
+            views=views,
             deleted_at=deleted_at,
             published_at=platform_published_at or datetime(2026, 7, 1),
             platform_published_at=platform_published_at or datetime(2026, 7, 1),
@@ -742,6 +748,222 @@ async def test_note_breaker_suppression_survives_note_cooldown_expiry(
     plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
     assert [t["note_id"] for t in plan["targets"]] == ["屏蔽篇"]
     assert plan["suppressed_notes"] == []
+
+
+# ---------------- 断路器B 的第二判据:曝光(2026-08-17 结论反转) ----------------
+#
+# 建库时按 K=3 达阈值的 10 篇里,**四篇曝光好得很**(阅 520 赞24 / 316 / 222 / 147),
+# 而真静默失败的指纹是阅 0-8,差两个数量级;熔断篇里还有 2024-03 / 2025-12 / 2026-04 的
+# 老笔记 —— 它们在主页列表深处,互刷翻不到那么深,于是被记成 note_not_found。
+# 所以 note_not_found 想代理"访客看不到",实际代理的是"我们在有限翻页里没找到"。
+# 曝光正常就不熔断:访客看得见,是我方定位有缺口(DEBT #3 同族,不在本单范围内)。
+
+
+async def test_note_breaker_spares_note_with_healthy_views(wired_db, monkeypatch):
+    """K 票齐了但**曝光正常** → 不熔断,继续派单,并进 locate_gap_notes。
+
+    这是判据反转的核心用例:缺陷版会把这篇熔断掉,而它在平台上活得好好的。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "翻不到但活着的老笔记", views=520)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "翻不到但活着的老笔记")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert [t["note_id"] for t in plan["targets"]] == ["翻不到但活着的老笔记"]
+    assert plan["suppressed_notes"] == []
+    assert plan["locate_gap_notes"] == ["翻不到但活着的老笔记"]
+
+
+async def test_note_breaker_still_suppresses_zero_view_note(wired_db, monkeypatch):
+    """曝光为 0 的篇照旧熔断:从来没人到达过 + 多个号翻不到,继续派单没有意义。
+
+    ⚠️ 这条只覆盖 views=0。**真静默失败的指纹是阅 0-8,其中非零那几篇现在会被放行** ——
+    那是退回"不需要估算的阈值"必然付的代价(见
+    test_note_breaker_default_threshold_needs_no_estimate),不是这里漏了判据。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "从没人到达过的篇", views=0)
+    await _add_note(1, "正常篇", views=200)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "从没人到达过的篇")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert [t["note_id"] for t in plan["targets"]] == ["正常篇"]
+    assert plan["suppressed_notes"] == ["从没人到达过的篇"]
+    assert plan["locate_gap_notes"] == []
+
+
+async def test_note_breaker_spares_single_digit_views_at_default(wired_db, monkeypatch):
+    """**刻意钉住退回阈值的代价**:阅 2 那种"疑似真静默失败"的篇现在会被放行。
+
+    生产实测真静默失败的指纹是阅 0-8,默认阈值 1 只摘得掉其中 views=0 的那几篇;阅 2 的
+    继续留在池子里、继续每 24h 被重试一次。这是**已知且被接受**的代价 —— 用一个说不清
+    机制的阈值(20)去多摘几篇,是拿估算当判据。把它写成断言,是为了让将来改这个默认值
+    的人**先看见代价是什么**,而不是以为这里漏了一种情况。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "阅2的可疑篇", views=2)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "阅2的可疑篇")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["suppressed_notes"] == []
+    assert plan["locate_gap_notes"] == ["阅2的可疑篇"]
+
+
+async def test_note_breaker_default_threshold_needs_no_estimate(wired_db, monkeypatch):
+    """**默认阈值必须是 1(曝光非零即放行),不是某个估出来的数**。
+
+    `views > 0` 是一次直接观测:至少有一个真人到达过这篇。任何更大的默认值都在断言
+    "低于它说明访客看不到" —— 曝光是连续量,说不出 19 与 20 之间发生了什么,那种阈值
+    就是估算冒充判据(此前定过 20,已退回)。这条钉的是**默认值本身**,所以刻意不 patch。
+    """
+    assert svc.settings.INTERACTION_NOTE_BREAKER_MIN_VIEWS == 1
+
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "有一个人到达过", views=1)
+    await _add_note(1, "从来没人到达过", views=0)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "有一个人到达过")
+        await _vote_not_found(actor, "从来没人到达过")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert [t["note_id"] for t in plan["targets"]] == ["有一个人到达过"]
+    assert plan["suppressed_notes"] == ["从来没人到达过"]
+    assert plan["locate_gap_notes"] == ["有一个人到达过"]
+
+
+async def test_note_breaker_views_threshold_is_inclusive(wired_db, monkeypatch):
+    """配了更大的阈值时,边界取值必须钉死:views **等于**阈值放行,低一格才熔断。
+
+    阈值可配(运营真被这批篇的重试代价咬到时能调),配了就得按配的走;公式在边界上取值
+    不同,只测远离边界的点等于没测阈值本身。⚠️ 调到 >1 是在做估算,要自己拿依据 ——
+    默认值为什么必须是 1 见 test_note_breaker_default_threshold_needs_no_estimate。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_MIN_VIEWS", 20)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "刚好到阈值", views=20)
+    await _add_note(1, "差一格", views=19)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "刚好到阈值")
+        await _vote_not_found(actor, "差一格")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert [t["note_id"] for t in plan["targets"]] == ["刚好到阈值"]
+    assert plan["suppressed_notes"] == ["差一格"]
+    assert plan["locate_gap_notes"] == ["刚好到阈值"]
+
+
+async def test_note_breaker_views_come_from_ledger_not_note_metrics(
+    wired_db, monkeypatch
+):
+    """曝光判据**必须读台账 published_notes.views,不能读 note_metrics**。
+
+    2026-08-17 第二个独立证据:同一批老笔记在 metrics 导出里也拿不到 —— ``note_export``
+    是从创作中心「数据看板→内容分析」下载 Excel,**只覆盖近期时间窗**。于是互刷翻主页
+    和数据看板导出这两个完全独立的系统,都只覆盖"近期",历史笔记在**两只眼睛里同时消失**。
+
+    这就把 ``note_metrics`` 变成了一个**方向反了的数据源**:老笔记在那里查不到 → 当成
+    曝光 0 → 反而坐实熔断,与修复意图完全相反。而 ``published_notes.views`` 是台账里的
+    历史快照,老笔记也有(实测阅 520/222/203)。
+
+    陷阱之所以能静默生效:两个模型**都有一个叫 views 的列**,换个来源不改任何调用形状。
+    本用例把那批老笔记的形态摆全 —— 台账有曝光、metrics 表里另有近窗笔记的行但**没有
+    这一篇** —— 谁把来源换过去,这条立刻红。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    old_note = "2024年发的老笔记"
+    await _add_note(1, old_note, title="老笔记标题", views=520)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, old_note)
+
+    # 数据看板导出只覆盖近期时间窗:metrics 表里有近窗那篇,**唯独没有这篇老笔记**
+    async with db_module.async_session() as s:
+        s.add(NoteMetric(
+            account_id=1, title="近窗笔记标题", publish_time="2026-08-15", views=88,
+        ))
+        await s.commit()
+        titles = set(
+            (await s.execute(select(NoteMetric.title))).scalars().all()
+        )
+    assert "老笔记标题" not in titles, "夹具前提:这篇老笔记在 metrics 里查不到"
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["suppressed_notes"] == [], "台账曝光 520,读对来源就不该熔断"
+    assert plan["locate_gap_notes"] == [old_note]
+    assert [t["note_id"] for t in plan["targets"]] == [old_note]
+
+
+async def test_note_breaker_min_views_zero_disables_the_exemption(wired_db, monkeypatch):
+    """阈值 <=0 = **关掉曝光豁免**(回到只按票数熔断),不是"任何曝光都豁免"。
+
+    后者是"方向反了的兜底",比没有兜底更危险:一个手滑填的 0 会把断路器整个废掉,
+    而且废得毫无声响。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_MIN_VIEWS", 0)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "曝光很高但票齐了", views=999)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "曝光很高但票齐了")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["suppressed_notes"] == ["曝光很高但票齐了"]
+    assert plan["locate_gap_notes"] == []
+
+
+async def test_note_breaker_reason_names_both_classes(wired_db, monkeypatch):
+    """挑不出篇时的 reason 要分别报两类计数,不许把可能性之一写成主叙述。
+
+    "被平台屏蔽"只是熔断篇的成因之一;曝光正常那批更像我方翻页深度不够。文案把两类
+    混成一句,运营就会照着错的那句去平台上找不存在的问题。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "真不可达篇", views=0)
+    await _add_note(1, "翻不到但活着", views=300)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "真不可达篇")
+        # 曝光正常那篇**刚**投过票:没被熔断,但三个号都在错误冷却期内,本轮挑不出人来
+        await _mark_all_error(actor, "翻不到但活着", _NOT_FOUND, datetime.utcnow())
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+
+    assert plan["targets"] == []
+    assert "1 篇已熔断" in plan["reason"], "熔断那类要报数并说明它曝光也低"
+    assert "1 篇翻不到但**曝光正常**" in plan["reason"], "另一类不能被并进熔断的叙述里"
+    assert "疑我方主页翻页深度不够" in plan["reason"]
+    assert plan["suppressed_notes"] == ["真不可达篇"]
+    assert plan["locate_gap_notes"] == ["翻不到但活着"]
+
+
+async def test_no_plan_shapes_carry_locate_gap_key(wired_db):
+    """挑不出东西的所有出口都带 locate_gap_notes 键(形状一致,下游不必判 KeyError)。"""
+    plan = await _plan("不存在的 scope")
+    assert plan["locate_gap_notes"] == []
 
 
 # ---------------- 执行:不开浏览器 / 抖动 / 撞墙 / 记账 ----------------

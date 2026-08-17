@@ -33,7 +33,11 @@ from app.browser.text_formatter import get_display_length, truncate_by_display
 from app.browser.selector_registry import get_default_registry
 from app.browser.topic_dropdown import COLLECT_LAYERS_JS, select_topic_option
 from app.browser.mention_dropdown import (
+    COLLECT_MENTION_ANCHORS_JS,
     COLLECT_MENTION_LAYERS_JS,
+    MENTION_PANEL_PROBE_JS,
+    mention_panel_open,
+    select_mention_anchor,
     select_mention_option,
 )
 from app.browser.self_heal import SelfHealLocator
@@ -221,6 +225,15 @@ def mention_failure_detail(name: str, option_pos: Optional[Dict[str, Any]],
         detail["layers_seen"] = option_pos.get("layers_seen", 0)
         detail["rejected_classes"] = list(option_pos.get("rejected_classes") or [])[:5]
     return detail
+
+
+# 点完下拉项后,正文里那个 @ 多久之内该长成锚点。给的是**轮询上限**而不是固定等待:
+# 插入是同步的 DOM 改动,常态一次就读到;留 2s 是不让一次渲染抖动把一个真锚点误判成死 @
+# —— not_anchored 现在是会写进回执的判决,假阴性和假阳性一样贵。
+MENTION_ANCHOR_TIMEOUT = 2.0
+# 敲下一个 @ 之前,等上一个联想面板真正消失的上限(DEBT #28)。超时照旧往下走:
+# @ 绝不阻断发布,等不到就等不到,最差退回本次修复之前的行为。
+MENTION_PANEL_CLOSE_TIMEOUT = 3.0
 
 
 def residual_typed_len(editor_tail: str, typed: str) -> int:
@@ -2302,6 +2315,67 @@ class XHSPublishAtomicTasks:
         except Exception as exc:  # noqa: BLE001
             logger.info(f"   清场回删异常(忽略): {exc}")
 
+    def _read_mention_anchor(self, content_el, name: str,
+                             timeout: float = MENTION_ANCHOR_TIMEOUT) -> Dict[str, Any]:
+        """回读正文:这个 @ 成锚点了没有(判据见 ``mention_dropdown.select_mention_anchor``)。
+
+        **注入的 JS 只读**(枚举元素与属性,不设值不点击)。锚在正文框元素上而不是
+        document:右侧手机预览面板镜像着正文,拿它当地面真值等于回读了个影子。
+
+        轮询到读出锚点或超时为止 —— 一次没读到就判死 @ 会把渲染抖动记成判决;
+        读不动(evaluate 抛错)则如实返回失败,取证里带上异常原文。
+        """
+        deadline = time.monotonic() + timeout
+        anchor: Dict[str, Any] = {
+            "success": False, "reason": "mention_not_anchored",
+            "anchor_nodes": 0, "anchor_html": "",
+        }
+        while True:
+            try:
+                anchor = select_mention_anchor(
+                    content_el.evaluate(COLLECT_MENTION_ANCHORS_JS, name), name
+                )
+            except Exception as exc:  # noqa: BLE001 — 回读失败只是判不出,绝不阻断发布
+                anchor = {
+                    "success": False, "reason": "mention_not_anchored",
+                    "anchor_nodes": 0, "anchor_html": f"回读异常: {exc}"[:200],
+                }
+                # 句柄可能在编辑器重渲染时掉了(detached)。**这种失败会成串**:一个掉了
+                # 后面每个都判死 @,回执会报 0 个 applied 而笔记里其实 @ 全在 —— 少报和
+                # 多报一样毁实验。故重新找一次正文框,拿新句柄接着轮询。
+                fresh = self._find_content_box()
+                if fresh is not None:
+                    content_el = fresh
+            if anchor.get("success") or time.monotonic() >= deadline:
+                return anchor
+            self.human.wait(0.3, 0.5, context="等 @ 插入正文")
+
+    def _wait_mention_panel_closed(
+            self, timeout: float = MENTION_PANEL_CLOSE_TIMEOUT) -> bool:
+        """等上一个 @ 的联想面板真正消失;等到了返回 True,超时返回 False(照旧往下走)。
+
+        DEBT #28(job348 实证):前两个 @ 成功、第三个报 ``mention_dropdown_not_shown``,
+        当场采到的层是图序号角标 —— 那一刻面板真的不在。疑前一次面板关闭还没走完就敲了
+        下一个。**回读性质本身**(面板还在不在)而不是加长固定 sleep:sleep 多久都是猜,
+        而且慢的时候照样不够、快的时候纯粹白等。
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                still_open = mention_panel_open(self.page.evaluate(MENTION_PANEL_PROBE_JS))
+            except Exception as exc:  # noqa: BLE001
+                logger.info(f"   联想面板探测异常(忽略,照旧往下走): {exc}")
+                return True
+            if not still_open:
+                return True
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    f"   上一个 @ 的联想面板 {timeout:.0f}s 内没关掉,照旧敲下一个"
+                    f"(下一个若报 dropdown_not_shown,真因多半在这)"
+                )
+                return False
+            self.human.wait(0.25, 0.45, context="等 @ 联想面板关闭")
+
     def step6b_add_mentions(self, mentions: Optional[List[str]] = None) -> Dict[str, Any]:
         """步骤6b: 在正文末尾 @ 指定账号(默认三薯,蹭小红书官方运营号流量)。
 
@@ -2313,6 +2387,16 @@ class XHSPublishAtomicTasks:
         - 选不中就 Escape + 回删整段 ``@名字``,绝不在正文里留一串裸文本;
         - 回删**之前**先取证(回删完正文框就看不出打进去过什么了)。
 
+        **applied 的判据不是"点了下拉项"**,而是:该 @ 在正文 DOM 里成了锚点元素 **且**
+        它的 user_id 被记下,缺一不算(2026-08-17 job348:点选成功的两个 @ 里只有一个是
+        真锚点,另一个是纯文本,回执却两个都报成功)。故每点完一个就回读一次正文
+        (``_read_mention_anchor``),``mentions_applied`` 的每条是
+        ``{"name", "user_id", "official"}`` 而不是一个昵称字符串 —— 有了 user_id 它才是
+        **可核对的事实**:平台存在与官方号逐字同名的山寨号,只记昵称答不了"@ 的是谁"。
+
+        回读判失败(``mention_not_anchored``)时**不回删**:mention 是 atomic node,盲删
+        会连正文一起啃掉,而回读判据在编辑态是"多形态兼容"的猜测,假阴性必须是**便宜的**。
+
         长度闸见 ``plan_mentions``:@ 计入正文长度,拼装后超平台硬天花板就跳过并记原因。
         """
         self.current_step = 6
@@ -2320,7 +2404,7 @@ class XHSPublishAtomicTasks:
         logger.info("步骤6b: 正文末尾 @ 账号")
         logger.info("=" * 60)
 
-        mentions_applied: List[str] = []
+        mentions_applied: List[Dict[str, Any]] = []
         mentions_failed: List[Dict[str, Any]] = []
         # 先归一出干净的名字表:显式空(或全是空串)= 这篇不 @,干净地什么都不做,
         # 连正文框都不去找 —— 不 @ 的笔记不该为这个功能多担一次点击的风控敞口。
@@ -2401,7 +2485,36 @@ class XHSPublishAtomicTasks:
                         f"   ✓ @ 下拉点击成功: '{matched}'"
                         f"{'(带官方认证标记)' if option_pos.get('official') else ''}"
                     )
-                    mentions_applied.append(name)
+                    # **点中了不等于 @ 上了**:回读正文,确认它真成了带 userid 的锚点。
+                    # job348 实证过「点选成功、正文里只是一串纯文本」——死 @ 不通知任何人、
+                    # 零流量,记成 applied 会让 @ 的效果实验无论正负都是错的。
+                    anchor = self._read_mention_anchor(content_el, name)
+                    if anchor.get("success"):
+                        mentions_applied.append({
+                            "name": name,
+                            "user_id": anchor.get("user_id", ""),
+                            "official": bool(option_pos.get("official")),
+                        })
+                        logger.info(
+                            f"   ✓ 正文回读确认成锚点: user_id={anchor.get('user_id')}"
+                            f" (取自 {anchor.get('via')} / <{anchor.get('tag', '').lower()}>)"
+                        )
+                    else:
+                        # **不回删**:检出为假阴性时,mention 是 atomic node,一下 Backspace
+                        # 删掉一整块、剩下的键接着啃正文 —— 正文比一个 @ 值钱得多。
+                        # 死 @ 留在正文里读起来与真 @ 一样,与本次修复前的产出逐字相同。
+                        mentions_failed.append({
+                            "mention": name,
+                            "reason": "mention_not_anchored",
+                            "editor_tail": read_editor_tail(content_el),
+                            "anchor_nodes": anchor.get("anchor_nodes", 0),
+                            "anchor_html": anchor.get("anchor_html", ""),
+                        })
+                        logger.warning(
+                            f"   @ 点中了却没成锚点(mention_not_anchored):正文里只是文字,"
+                            f"不通知任何人 | 命中节点 {anchor.get('anchor_nodes')} 个"
+                            f" | 当场结构「{str(anchor.get('anchor_html'))[:120]}」"
+                        )
                 else:
                     detail = mention_failure_detail(
                         name, option_pos, read_editor_tail(content_el)
@@ -2435,6 +2548,9 @@ class XHSPublishAtomicTasks:
                 # 这一个已经有归宿(选中了 / 回删了),不再算在飞
                 in_flight = ""
                 self.human.wait(0.8, 1.5, context="@ 处理")
+                # 敲下一个 @ 之前先确认上一个面板真关了(DEBT #28)。最后一个也等:
+                # 面板留到 step7 会盖住发布按钮 —— 本仓被浮层挡住发布按钮吃过亏。
+                self._wait_mention_panel_closed()
             logger.info(f"✓ @ 提及完成: {len(mentions_applied)}/{len(accepted)} 个")
             return {"success": True, "mentions_applied": mentions_applied,
                     "mentions_failed": mentions_failed}
@@ -2444,7 +2560,8 @@ class XHSPublishAtomicTasks:
             # 只记账不清场是不够的:在飞的那截裸文本会随 step7 一起发出去,浮层还可能
             # 盖住发布按钮。清自己的场 —— 话题侧的同病属存量,本分支不动。
             self._cleanup_inflight_mention(content_el, in_flight)
-            done = set(mentions_applied) | {f["mention"] for f in mentions_failed}
+            done = ({m["name"] for m in mentions_applied}
+                    | {f["mention"] for f in mentions_failed})
             _fail_rest(f"exception: {e}"[:80], [n for n in names if n not in done])
             return {"success": True, "mentions_applied": mentions_applied,
                     "mentions_failed": mentions_failed}
