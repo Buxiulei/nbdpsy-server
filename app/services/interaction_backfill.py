@@ -93,10 +93,11 @@ ERROR_RETRY_COOLDOWN_HOURS = 24
 # 笔记熔断认的那一种错:在发布者主页里翻不到这篇笔记卡。它与"按钮点不动"不同 ——
 # 后者是页内交互问题(卡片找到了),前者是**这篇根本没出现在主页上**。
 #
-# ⚠️ 翻不到有两种成因,台账区分不了:①这篇被平台屏蔽/限流,主页不展示它(运营核实事项);
-# ②它在主页里排得太靠后,超出了定位的滚动预算(定位侧的债)。**两种情况下继续每轮重试
-# 都同样徒劳**,所以熔断一视同仁地停掉调度,再把篇目列进 ``suppressed_notes`` 交给人判 ——
-# 别在文案里把它一口咬定成"被屏蔽了"。
+# ⚠️ 翻不到有两种成因,只靠这一种错**区分不了**:①这篇被平台屏蔽/限流,主页不展示它
+# (运营核实事项);②它在主页里排得太靠后,超出了定位的滚动预算(我方定位的债,
+# DEBT #3 同族)。所以 ``note_not_found`` 想代理的是"访客看不到",实际代理的却是
+# "**我们**在有限翻页里没找到" —— 两者只在成因①上重合。曝光(views)是能把它们分开的
+# 第二判据,见 ``_note_breaker_verdict``;别在文案里把任一种成因写成主叙述。
 NOTE_MISSING_ERROR_KIND = "note_not_found"
 
 # 自动路径给各 actor 散开的窗口(秒):一次同步能触发好几个号,不散开就是一拥而上。
@@ -179,12 +180,17 @@ def _note_state(
 #   "撞墙即停 → 置 restricted"那套一次都没触发,风控台账零记录;error 冷却一过就再试,
 #   96 次白开的浏览器会话全是实打实的风控暴露。
 # - **笔记侧**:三篇 views=0/0/1 的笔记被全部 9 个 actor 报 ``note_not_found``,各积了
-#   16-18 个 error 还在被冷却重试。actor 的报告是准确的 —— 那几篇大概率被平台屏蔽,
-#   主页根本不展示,再重试一万次也是徒劳。
-#   ⚠️ 但建库时刻按 K=3 实测,达阈值的**共 10 篇**,其中 6 篇 views 在 67~520 之间,
-#   不像被屏蔽的 —— ``note_not_found`` 混了第二种成因(它在主页里排太靠后,超出定位的
-#   滚动预算)。熔断对两者一视同仁(继续重试都同样徒劳),但**别在对外文案里一口咬定
-#   "被屏蔽了"**,成因交给人判。见 ``NOTE_MISSING_ERROR_KIND``。
+#   16-18 个 error 还在被冷却重试。那几篇大概率被平台屏蔽,主页根本不展示,再重试一万次
+#   也是徒劳。
+#   ⚠️ **2026-08-17 结论反转**:建库时按 K=3 达阈值的**共 10 篇**里,四篇曝光好得很
+#   (阅 520 赞24 / 316 / 222 / 147),而真静默失败的指纹是阅 0-8,差两个数量级;那批高
+#   曝光篇还都是 2024-03 / 2025-12 / 2026-04 的老笔记,躺在主页列表深处。所以
+#   ``note_not_found`` 想代理"访客看不到",实际代理的是"**我们**在有限翻页里没找到" ——
+#   判据代理错了对象。第二个独立证据:同批老笔记在数据看板导出里也拿不到(``note_export``
+#   只覆盖近期时间窗),两个独立系统都只覆盖"近期"。现在熔断**要曝光低于
+#   ``INTERACTION_NOTE_BREAKER_MIN_VIEWS``(默认 1,即曝光为 0)**才成立;有曝光那批照常
+#   派单,单独列进 ``locate_gap_notes`` 报数(放行但不静默)。
+#   见 ``_note_breaker_verdict`` 与 ``NOTE_MISSING_ERROR_KIND``。
 #
 # 两者都在**选篇/选 actor 阶段**判掉,浏览器层一个字不动:白开的会话根本不该被派出去。
 
@@ -275,18 +281,48 @@ def _settle_actor_breaker(
     return tripped, probing
 
 
-def _suppressed_note_ids(rows: list[NoteInteraction], voters: set[int]) -> set[str]:
-    """结算笔记熔断:被 ≥K 个**有资格**的不同 actor 在主页里翻不到的篇。
+def _note_breaker_verdict(
+    rows: list[NoteInteraction], voters: set[int], views_by_note: dict[str, int]
+) -> tuple[set[str], set[str]]:
+    """结算笔记熔断 → ``(熔断的篇, 疑我方翻页深度不够的篇)``。
 
-    **只数有资格 actor 的票**(``voters`` = valid 且未被 actor 熔断)。理由是证据偏倚:
-    号12 那种半死 actor 对**每一篇**笔记都报 ``note_not_found``,它的票恒为真、不承载
-    任何信息;裸数票会让 K 变相打折(多一个半死号就少要一个真信号)。它现在是
-    ``restricted``,历史票据此自动失效;将来任何 actor 半死,先被断路器A 熔断,票随之失效。
+    **两道判据,缺一不熔断**:
+
+    1. 被 ≥K 个**有资格**的不同 actor 在主页里翻不到(``voters`` = valid 且未被 actor
+       熔断)。只数有资格 actor 的票是因为证据偏倚:号12 那种半死 actor 对**每一篇**都报
+       ``note_not_found``,票恒为真、不承载任何信息,裸数票会让 K 变相打折(多一个半死号
+       就少要一个真信号)。半死号先被断路器A 熔断,票随之失效;
+    2. **且这篇的曝光低于 ``INTERACTION_NOTE_BREAKER_MIN_VIEWS``(默认 1,即曝光为 0)**
+       (2026-08-17 结论反转)。判据 1 单独用时代理错了对象:它想说"访客看不到",实际
+       只能说"**我们**在有限翻页里没找到"。实证 —— 按 K=3 达阈值的 10 篇里有四篇阅
+       520/316/222/147,而那批高曝光篇都是 2024-03 / 2025-12 / 2026-04 的老笔记,躺在主页
+       列表深处;同一批老笔记在数据看板导出里同样拿不到(``note_export`` 只覆盖近期时间
+       窗)—— **两个独立系统都只覆盖"近期"**,反证是我们够不到,不是笔记不可见。
+
+       **阈值默认取 1 是刻意的:这个取值不需要任何估算**。``views > 0`` 是一次直接观测
+       —— 至少有一个真人到达过这篇。而任何更大的阈值都在断言"低于它说明访客看不到",
+       这句话没有机制支撑(曝光是连续量,说不出 19 与 20 之间发生了什么);曾定过的 20
+       是拿样本空档当 margin,是估算冒充判据,已退回。
+       ⚠️ 同样要说清**反方向**:曝光大**不证明这篇现在还可见**(2024 年攒的 520 次浏览
+       在被屏蔽后照样留在快照里)。承重的是上面那条"两个独立系统都只覆盖近期"的反证,
+       不是数字本身;这道判据只负责把"从来没人到达过"那一类摘出来。
+
+       没被摘出来的篇照常派单,并单独报数(第二个返回值)—— 放行但**不静默**,否则永远
+       不知道有多少篇卡在我方翻页深度上。
+
+    ``views_by_note`` 必须来自**台账 ``published_notes.views``**(历史快照,老笔记也有),
+    **不是 ``note_metrics``**(数据看板导出,只覆盖近期时间窗,老笔记在那里查不到 → 会被
+    当成曝光 0 → 反而坐实熔断)。取不到某篇时按 0 处理 → **倾向熔断**,与加第二判据之前
+    的行为一致:"没数据"不该被当成"数据很好"。
+
+    阈值 ``<= 0`` = **关掉曝光豁免**(回到只按票数熔断),不是"任何曝光都豁免" —— 后者是
+    "方向反了的兜底",比没有兜底更危险(同 ``_daily_cap_of`` 那条)。
 
     **不需要清票逻辑**:``note_interactions`` 是 ``UNIQUE(actor, note, action)`` 覆盖式
     更新 —— 半死 actor 恢复后重试成功会把自己那两行 error 覆盖成 done,票自动翻转。
     """
     quorum = max(1, int(settings.INTERACTION_NOTE_BREAKER_ACTORS))
+    min_views = int(settings.INTERACTION_NOTE_BREAKER_MIN_VIEWS)
     votes: dict[str, set[int]] = {}
     for row in rows:
         if (
@@ -295,16 +331,53 @@ def _suppressed_note_ids(rows: list[NoteInteraction], voters: set[int]) -> set[s
             and _error_kind(row.detail) == NOTE_MISSING_ERROR_KIND
         ):
             votes.setdefault(row.note_id, set()).add(row.actor_account_id)
-    return {note_id for note_id, actors in votes.items() if len(actors) >= quorum}
+    suppressed: set[str] = set()
+    locate_gap: set[str] = set()
+    for note_id, actors in votes.items():
+        if len(actors) < quorum:
+            continue
+        if min_views > 0 and (views_by_note.get(note_id) or 0) >= min_views:
+            locate_gap.add(note_id)
+        else:
+            suppressed.add(note_id)
+    return suppressed, locate_gap
 
 
-def _no_plan(reason: str, suppressed: Optional[list[str]] = None) -> dict:
+def _breaker_detail(suppressed: list[str], locate_gap: list[str]) -> str:
+    """两类"多个号都翻不到"的篇在 reason 尾巴上的说明,**分别报数**。
+
+    合成一句会把可能性之一写成主叙述:熔断那批曝光也异常低,与"访客确实看不到"一致;
+    曝光正常那批访客看得见,更像我方翻页深度不够。两者的运营动作完全不同(前者去平台
+    核实这篇还在不在,后者根本不用运营管),混在一起报就是让人照着错的那句去找问题。
+    """
+    parts = []
+    if suppressed:
+        parts.append(
+            f"{len(suppressed)} 篇已熔断(≥{settings.INTERACTION_NOTE_BREAKER_ACTORS} 个号"
+            f"在发布者主页翻不到、且曝光低于 "
+            f"{settings.INTERACTION_NOTE_BREAKER_MIN_VIEWS},与「访客也看不到」一致,"
+            f"需人工去平台核实)"
+        )
+    if locate_gap:
+        parts.append(
+            f"{len(locate_gap)} 篇翻不到但**曝光正常**(访客看得见,疑我方主页翻页深度"
+            f"不够),照常派单不熔断,列在 locate_gap_notes 里"
+        )
+    return f";另有 {'、'.join(parts)}" if parts else ""
+
+
+def _no_plan(
+    reason: str,
+    suppressed: Optional[list[str]] = None,
+    locate_gap: Optional[list[str]] = None,
+) -> dict:
     """挑不出东西来时的统一返回形状(**不是错误**,补完了就是补完了)。"""
     return {
         "actor_account_id": None,
         "targets": [],
         "reason": reason,
         "suppressed_notes": suppressed or [],
+        "locate_gap_notes": locate_gap or [],
     }
 
 
@@ -319,24 +392,30 @@ async def plan_round(
     """规划一轮补量:挑 actor + 挑篇,**已按四层闸里的前两层 + 两个断路器截断**。
 
     返回 ``{"actor_account_id": int|None, "targets": [...], "reason": str|None,
-    "suppressed_notes": [note_id...]}``;挑不出东西来时 actor/targets 为空并给
-    ``reason``(**不是错误**,补完了就是补完了)。
+    "suppressed_notes": [note_id...], "locate_gap_notes": [note_id...]}``;挑不出东西来时
+    actor/targets 为空并给 ``reason``(**不是错误**,补完了就是补完了)。
 
-    ``suppressed_notes`` = 本轮被**笔记熔断**踢出候选的篇(见下),带出来是给人看的:
-    多个号都在主页里翻不到它,系统这边只会安静地不再调度 —— 不列出来就没人会去查那是
-    平台屏蔽了,还是它在主页里排太靠后翻不到(见 ``NOTE_MISSING_ERROR_KIND`` 注释)。
+    两个"多个号都在主页里翻不到"的篇目清单,**是两类事,不能合着看**:
+
+    - ``suppressed_notes`` = 被**笔记熔断**踢出候选的篇:翻不到**且曝光也异常低**,与
+      "访客确实看不到"一致。系统这边只会安静地不再调度 —— 不列出来就没人会去平台核实;
+    - ``locate_gap_notes`` = 翻不到但**曝光正常**的篇:访客看得见,疑我方主页翻页深度不够
+      (DEBT #3 同族)。**照常派单不熔断**,单独列出来是因为它们会一直失败,不报数就永远
+      不知道有多少篇卡在这;修它是另一笔账,不在本函数职责内。
 
     两个断路器**按顺序结算,顺序不能调**(2026-08-13 事故驱动,判据与理由见上面那段注释):
 
     1. **actor 熔断**:最近 N 条台账行全是 error 的号本轮不派活;冷却过后半开探测放它
        走一轮,那一轮**只做一篇**(探 5 篇等于照旧白开 5 次页);
     2. **笔记熔断**:被 ≥K 个**有资格**(valid 且未被第 1 步熔断)的不同 actor 报过
-       ``note_not_found`` 的篇移出候选、**不再调度**。先跑第 1 步正是为了让半死 actor
-       的票在这一步失效 —— 它对每篇都报找不到,票恒为真、不承载信息。**它只判"多个号
-       都翻不到"这个事实,不判成因**(屏蔽 vs 主页里排太靠后),成因交给人。
+       ``note_not_found``、**且曝光低于 ``INTERACTION_NOTE_BREAKER_MIN_VIEWS``** 的篇移出
+       候选、**不再调度**。先跑第 1 步正是为了让半死 actor 的票在这一步失效 —— 它对每篇
+       都报找不到,票恒为真、不承载信息。曝光那道判据是 2026-08-17 加的:光凭
+       ``note_not_found`` 判出来的是"**我们**翻不到",不是"访客看不到",两者只在"被平台
+       屏蔽"这一种成因上重合(见 ``_note_breaker_verdict``)。
 
-    **笔记熔断不自动恢复**(平台屏蔽不会自己好,定位翻不到也不会自己好)。人工核实、
-    确认这篇又该补了之后的恢复路径:**手工删掉该 note_id 的 error 台账行**
+    **笔记熔断不自动恢复**(平台屏蔽不会自己好)。人工核实、确认这篇又该补了之后的恢复
+    路径:**手工删掉该 note_id 的 error 台账行**
     (``DELETE FROM note_interactions WHERE note_id=? AND status='error'``),票清零,
     下一轮它自然重新入池 —— 不需要任何开关。
 
@@ -448,23 +527,30 @@ async def plan_round(
     ]
 
     # ── 断路器B:笔记熔断(只数有资格 actor 的票,资格已由断路器A 结算过) ──
-    suppressed_all = _suppressed_note_ids(
-        ledger, {aid for aid in valid_ids if aid not in tripped}
+    # 曝光判据的分母只取本轮候选篇 —— 不在候选里的篇本来就不会被下面那两行过滤到。
+    # ⚠️ **曝光只能取台账 published_notes.views,绝不能改读 note_metrics**(2026-08-17):
+    # note_metrics 来自创作中心「数据看板→内容分析」的 Excel 导出,**只覆盖近期时间窗**,
+    # 老笔记在那里查不到 → 会被当成曝光 0 → 反而坐实熔断,与这道判据的意图完全相反。
+    # (互刷翻主页翻不到深位老笔记、数据看板导不出老笔记,是两个独立系统的同一种"只覆盖
+    # 近期",历史笔记在两只眼睛里同时消失。)两个模型**都有一个叫 views 的列**,换来源
+    # 不改任何调用形状 —— 所以这条靠 test_note_breaker_views_come_from_ledger_not_note_metrics
+    # 钉住,别只信这段注释。
+    suppressed_all, locate_gap_all = _note_breaker_verdict(
+        ledger,
+        {aid for aid in valid_ids if aid not in tripped},
+        {n.note_id: n.views for n in notes},
     )
     suppressed = sorted({n.note_id for n in notes if n.note_id in suppressed_all})
+    # 曝光正常那批**留在候选里照常派单**,只是单独报数:它们大概率是我方翻页深度不够
+    # (DEBT #3 同族),不放行等于把自己的债记到笔记头上;不报数则没人知道有多少篇卡在这。
+    locate_gap = sorted({n.note_id for n in notes if n.note_id in locate_gap_all})
     notes = [n for n in notes if n.note_id not in suppressed_all]
     if not notes:
-        detail = (
-            f";另有 {len(suppressed)} 篇被熔断(≥"
-            f"{settings.INTERACTION_NOTE_BREAKER_ACTORS} 个号在发布者主页翻不到它,"
-            f"需人工核实)"
-            if suppressed
-            else ""
-        )
         return _no_plan(
             "没有符合条件的公开笔记(只互动 permission_code=0 且已知 note_id 的笔记)"
-            + detail,
+            + _breaker_detail(suppressed, locate_gap),
             suppressed,
+            locate_gap,
         )
 
     # ── 选篇顺序(2026-08-14 老板指令:「从新到老,永远优先最新的,没有赞和藏的先互动」)──
@@ -522,7 +608,8 @@ async def plan_round(
             if capped
             else "候选账号都没有可补的笔记(都做完了或还在失败冷却期内)"
         )
-        return _no_plan(reason, suppressed)
+        return _no_plan(reason + _breaker_detail(suppressed, locate_gap), suppressed,
+                        locate_gap)
 
     used, actor_id, eligible = best
     take = min(round_cap, _daily_cap_of(actor_id) - used)
@@ -545,6 +632,7 @@ async def plan_round(
         "targets": targets,
         "reason": None,
         "suppressed_notes": suppressed,
+        "locate_gap_notes": locate_gap,
     }
 
 
@@ -566,8 +654,10 @@ async def start_backfill(
     挑不出 actor(都达日上限 / 没有可补的笔记 / 号被熔断)时**不登记任务**,返回
     ``job_id=None`` + ``reason``:开一个注定空转的浏览器任务毫无意义。
 
-    ``suppressed_notes`` 原样带出:被笔记熔断踢掉的篇是**人工核实事项**(多个号都在主页
-    里翻不到它),不在回执里露出来就没人会发现 —— 系统这边只会安静地不再调度它们。
+    两个篇目清单原样带出:``suppressed_notes`` 是被熔断的(翻不到且曝光也异常低),属
+    **人工核实事项**;``locate_gap_notes`` 是翻不到但曝光正常的(疑我方翻页深度不够),
+    照常派单、只报数。不在回执里露出来就没人会发现 —— 前者系统会安静地不再调度它们,
+    后者会安静地一直失败。
     """
     async with get_session() as session:
         plan = await plan_round(
@@ -579,6 +669,7 @@ async def start_backfill(
             "actor_account_id": None,
             "reason": plan["reason"],
             "suppressed_notes": plan["suppressed_notes"],
+            "locate_gap_notes": plan["locate_gap_notes"],
         }
 
     actor = plan["actor_account_id"]
@@ -592,13 +683,15 @@ async def start_backfill(
     browser_jobs_repo.spawn_inline(job_id, lambda: execute(actor, payload))
     logger.info(
         f"[interaction_backfill] 已登记补量任务 {job_id}(scope={scope} actor={actor} "
-        f"本轮候选 {len(plan['targets'])} 篇,熔断 {len(plan['suppressed_notes'])} 篇)"
+        f"本轮候选 {len(plan['targets'])} 篇,熔断 {len(plan['suppressed_notes'])} 篇,"
+        f"翻不到但曝光正常 {len(plan['locate_gap_notes'])} 篇)"
     )
     return {
         "job_id": job_id,
         "actor_account_id": actor,
         "reason": None,
         "suppressed_notes": plan["suppressed_notes"],
+        "locate_gap_notes": plan["locate_gap_notes"],
     }
 
 
