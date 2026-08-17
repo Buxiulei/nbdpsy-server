@@ -457,7 +457,10 @@ def select_mention_anchor(payload: Optional[Dict[str, Any]], name: str) -> Dict[
     exact = [n for n in hits if str(n.get("text") or "") in (target, f"@{target}")]
     hits = exact or hits
 
+    # 一个候选都没入选、但确实枚举到了节点:证据取第一个枚举到的,别让回执显得"什么都没看见"
     outermost_html = ""
+    if not hits and nodes:
+        outermost_html = str(((nodes[0].get("chain") or [{}])[0]).get("html") or "")
     for node in hits:
         for level in node.get("chain") or []:
             text = str(level.get("text") or "")
