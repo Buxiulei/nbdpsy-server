@@ -127,14 +127,39 @@ COLLECT_MENTION_LAYERS_JS = r"""
         hay = hay.toLowerCase();
         return HINTS.some((h) => hay.includes(h));
     };
-    // 候选节点 → 它所属的"行":优先 li(平台下拉多是 ul>li),否则取**这一层的直接子元素**
-    // 里包含它的那个祖先。两条都落空(候选就是层自己)才退回节点本身。
+    // 候选节点 → 它所属的"行":从节点自己往上找,**第一个高度落在行区间的祖先**就是行。
+    //
+    // 上一版取的是"这一层的直接子元素",那是照未取证的 DOM 假设写的(以为平台下拉是
+    // ul>li、行就挂在浮层底下),2026-08-17 号 2 真号取证证伪:@ 联想是 tiptap 的 tippy
+    // 弹层 ``div#tippy-N``,**没有 li**,行外面还裹着 ``.tippy-box`` / ``.tippy-content``。
+    // 于是每个候选都被上溯成同一个 226px 的包裹层、去重后只剩 1 个,再被下面「文案 >60 字」
+    // 和「行高 ≥140」两道过滤各杀一次 —— **items 恒为 0,@ 100% 失败**(job346 三个全败,
+    // 回执 item_count=0 / layer_class="")。
+    //
+    // 改判高度区间后,判据不再依赖"行挂在第几层"这种结构假设,只认"它有没有一行那么高":
+    // - 下界 24 > 一行文字的高度(~18-21),把昵称/小红书号这类**文本片段**挡在外面 ——
+    //   山寨行里的查询词高亮片段正是靠这条被提升到它所在的行上,与同行其它节点折叠成
+    //   一个候选、坐标取整行中心(防山寨的性质原样保住,见本文件 docstring ①);
+    // - 上界 140 与下面的行过滤同源,再高就是包裹容器不是行。
+    // **取最内层**而不是最外层:最外层会一路吃到整个列表容器(2 行 112px 也在区间内),
+    // 那就是换个写法的旧 bug。
+    // 一个都不在区间内(行被平台压到 <24px?)才退回节点本身 —— 那时宁可多出几个片段候选,
+    // 也好过再退回 0 行:精确同名判据仍在,片段最多让"选错行"重新变成可能,而 0 行是必败。
+    //
+    // **光有高度区间不够**:行内的 ``span`` 一旦换行,它的 rect 就有两行那么高(实测山寨行
+    // 里的「小红书号:9001」被头像挤到第二行,量出 41px),照样落进区间、冒充一行 ——
+    // 那正是要防的片段。故再加一条:**行是盒子,不是文本流**,``display:inline`` 的
+    // 一律不算行(span/a/em 这些片段载体全在此列;真实的行是 block/flex 容器)。
+    const ROW_MIN_H = 24, ROW_MAX_H = 140;
     const rowOf = (layer, node) => {
-        const li = node.closest && node.closest('li');
-        if (li && layer.contains(li) && li !== layer) return li;
         let n = node;
-        while (n && n.parentElement && n.parentElement !== layer) n = n.parentElement;
-        return (n && n.parentElement === layer) ? n : node;
+        while (n && n !== layer) {
+            const r = n.getBoundingClientRect();
+            if (r.height >= ROW_MIN_H && r.height < ROW_MAX_H
+                && window.getComputedStyle(n).display !== 'inline') return n;
+            n = n.parentElement;
+        }
+        return node;
     };
     const layers = [];
     for (const el of document.querySelectorAll('*')) {

@@ -53,6 +53,50 @@ _MENTION_DROPDOWN_HTML = """
 """
 
 
+# ── 真号取证回灌的形状(2026-08-17,号 2 探针 mention_dropdown_a2_20260817_102409.json)──
+#
+# 上面那份 ``_MENTION_DROPDOWN_HTML`` 是**照代码假设手写**的:它有 ``li``、行是浮层的
+# 直接子元素 —— 于是 ``rowOf`` 的两条路都走得通,测试全绿,而生产 100% 失败。
+#
+# 真实的 @ 联想是 **tiptap/ProseMirror 的 tippy 弹层**,与那份假设三处都不一样,每一处
+# 都足以单独把采集打成 0 行:
+#   ① 外壳 ``div#tippy-N`` 的 **class 是空字符串**(job346 回执里 ``layer_class=""`` 就是它);
+#   ② **没有 li**(``closest('li')`` 那条路直接落空);
+#   ③ 行不是浮层的直接子元素,中间隔着 ``.tippy-box`` / ``.tippy-content`` 两层包裹 ——
+#      于是"上溯到层的直接子元素"把**所有**候选折叠成同一个 226px 的包裹层,再被
+#      「归一文案 >60 字」和「行高 ≥140」两道过滤各杀一次,items 恒为 0。
+#
+# 所以本夹具照实物写。它同时保留山寨行 + 高亮片段:防山寨的**性质**必须在新形状下
+# 依然成立,不能为了让行数出得来就把那道防线拆了。
+_TIPPY_DROPDOWN_HTML = """
+<div id="editor" contenteditable="true" style="position:relative;left:410px;top:320px;width:724px;height:140px">
+  <p>今天的云很好看，记录一下。 <span class="suggestion">@人文薯</span></p>
+</div>
+<div id="tippy-4" style="position:absolute;left:610px;top:352px;width:350px;height:226px;overflow:auto">
+  <div class="tippy-box"><div class="tippy-content">
+    <div class="mention-list">
+      <div class="item" style="height:56px">
+        <img class="avatar official-verify-icon" alt="官方认证" src="/v/badge.png">
+        <span class="name">人文薯官方旗舰</span>
+        <span class="highlight">人文薯</span>
+        <span class="userid">小红书号:9001</span>
+      </div>
+      <div class="item" style="height:56px">
+        <img class="avatar" alt="" src="/a.png">
+        <span class="name">人文薯</span>
+        <span class="userid">小红书号:1234</span>
+      </div>
+      <div class="item" style="height:56px">
+        <img class="avatar" alt="" src="/b.png">
+        <span class="name">样例2号人文薯</span>
+        <span class="userid">小红书号:5678</span>
+      </div>
+    </div>
+  </div></div>
+</div>
+"""
+
+
 @pytest.fixture(scope="module")
 def _browser():
     from playwright.sync_api import sync_playwright
@@ -123,6 +167,51 @@ def test_official_badge_on_lookalike_does_not_win(dropdown_page):
     out = select_mention_option(payload, "人文薯", editor_rect=_editor_rect(dropdown_page))
 
     assert out["official"] is False, "选中的是不带标记的真号,回执要如实说"
+
+
+@pytest.fixture
+def tippy_page(_browser):
+    """真号形状的 @ 联想浮层(tippy 弹层,无 li,行藏在两层包裹里)。"""
+    page = _browser.new_page()
+    page.set_content(f"<body style='margin:0'>{_TIPPY_DROPDOWN_HTML}</body>")
+    try:
+        yield page
+    finally:
+        page.close()
+
+
+def test_tippy_shaped_dropdown_emits_one_candidate_per_row(tippy_page):
+    """**生产同形状回归**:job346 三个 @ 全败在这里 —— 采集到浮层却数出 0 行。
+
+    2026-08-17 号 2 真号取证 + 离线复现坐实:同一份 DOM,话题采集器(无 rowOf)数出 10 个
+    候选,@ 采集器数出 0 个。判据层拿到 0 行只能报 ``mention_dropdown_not_shown``,
+    与生产回执逐字段一致(``item_count=0`` / ``layer_class=""``)——**浮层一直好好地弹着**。
+    """
+    payload = tippy_page.evaluate(COLLECT_MENTION_LAYERS_JS, "人文薯")
+
+    tippy = [ly for ly in payload["layers"] if ly.get("rect", {}).get("width") == 350]
+    assert len(tippy) == 1, "tippy 浮层应被枚举到"
+    texts = [it["text"] for it in tippy[0]["items"]]
+    # 三行 → 三个候选。折叠到包裹层会得到 0 个(生产现状);退回按后代逐个成候选会得到
+    # 一堆片段(山寨号风险)。只有"折到行"这一个答案能同时满足两边。
+    assert len(texts) == 3, f"一行应只出一个候选,实际拿到 {texts}"
+    assert texts[0].startswith("人文薯官方旗舰")
+    assert texts[1] == "人文薯 小红书号:1234"
+    assert texts[2].startswith("样例2号人文薯")
+
+
+def test_tippy_shaped_dropdown_picks_real_row_not_lookalike(tippy_page):
+    """新形状下防山寨照样成立:高亮片段不得夺权,坐标必须落在真号那一行。"""
+    payload = tippy_page.evaluate(COLLECT_MENTION_LAYERS_JS, "人文薯")
+
+    out = select_mention_option(payload, "人文薯", editor_rect=_editor_rect(tippy_page))
+
+    assert out["success"] is True, f"应选中真号,实际 {out.get('reason')}"
+    assert out["matched"] == "人文薯 小红书号:1234"
+    rows = tippy_page.query_selector_all("#tippy-4 .item")
+    fake_box, real_box = rows[0].bounding_box(), rows[1].bounding_box()
+    assert out["y"] > fake_box["y"] + fake_box["height"], "点到山寨号那一行了"
+    assert real_box["y"] <= out["y"] <= real_box["y"] + real_box["height"]
 
 
 def test_editor_mirror_of_the_typed_at_text_is_not_collected(dropdown_page):
