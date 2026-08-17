@@ -818,6 +818,26 @@ async def test_note_breaker_views_threshold_is_inclusive(wired_db, monkeypatch):
     assert plan["locate_gap_notes"] == ["刚好到阈值"]
 
 
+async def test_note_breaker_min_views_zero_disables_the_exemption(wired_db, monkeypatch):
+    """阈值 <=0 = **关掉曝光豁免**(回到只按票数熔断),不是"任何曝光都豁免"。
+
+    后者是"方向反了的兜底",比没有兜底更危险:一个手滑填的 0 会把断路器整个废掉,
+    而且废得毫无声响。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_MIN_VIEWS", 0)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "曝光很高但票齐了", views=999)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "曝光很高但票齐了")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["suppressed_notes"] == ["曝光很高但票齐了"]
+    assert plan["locate_gap_notes"] == []
+
+
 async def test_note_breaker_reason_names_both_classes(wired_db, monkeypatch):
     """挑不出篇时的 reason 要分别报两类计数,不许把可能性之一写成主叙述。
 

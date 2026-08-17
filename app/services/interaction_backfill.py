@@ -301,11 +301,14 @@ def _note_breaker_verdict(
     ``views_by_note`` 取不到某篇(未同步)时按 0 处理 → **倾向熔断**,与加第二判据之前的
     行为一致:"没数据"不该被当成"数据很好"。
 
+    阈值 ``<= 0`` = **关掉曝光豁免**(回到只按票数熔断),不是"任何曝光都豁免" —— 后者是
+    "方向反了的兜底",比没有兜底更危险(同 ``_daily_cap_of`` 那条)。
+
     **不需要清票逻辑**:``note_interactions`` 是 ``UNIQUE(actor, note, action)`` 覆盖式
     更新 —— 半死 actor 恢复后重试成功会把自己那两行 error 覆盖成 done,票自动翻转。
     """
     quorum = max(1, int(settings.INTERACTION_NOTE_BREAKER_ACTORS))
-    min_views = max(1, int(settings.INTERACTION_NOTE_BREAKER_MIN_VIEWS))
+    min_views = int(settings.INTERACTION_NOTE_BREAKER_MIN_VIEWS)
     votes: dict[str, set[int]] = {}
     for row in rows:
         if (
@@ -319,7 +322,7 @@ def _note_breaker_verdict(
     for note_id, actors in votes.items():
         if len(actors) < quorum:
             continue
-        if (views_by_note.get(note_id) or 0) >= min_views:
+        if min_views > 0 and (views_by_note.get(note_id) or 0) >= min_views:
             locate_gap.add(note_id)
         else:
             suppressed.add(note_id)
