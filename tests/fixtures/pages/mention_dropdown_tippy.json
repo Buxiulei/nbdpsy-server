@@ -1,0 +1,46 @@
+{
+  "scene": "mention_dropdown_tippy",
+  "captured_at": "2000-01-01T00:00:00Z",
+  "account_id": 0,
+  "typed": "@人文薯",
+  "note": "合成昵称与头像。保留原始联想列表的节点、顺序、同名项和认证标记。",
+  "popup": {
+    "id": "tippy-1",
+    "cls": "",
+    "rect": {
+      "x": 855,
+      "y": 491,
+      "w": 350,
+      "h": 226
+    },
+    "html": "<div data-tippy-root=\"\" id=\"tippy-1\" style=\"z-index: 9999; visibility: visible; position: absolute; inset: auto auto 0px 0px; margin: 0px; transform: translate(855px, -165px);\"><div class=\"tippy-box\" data-state=\"visible\" tabindex=\"-1\" data-animation=\"fade\" style=\"max-width: 350px; transition-duration: 300ms;\" role=\"tooltip\" data-placement=\"top-start\"><div class=\"tippy-content\" data-state=\"visible\" style=\"transition-duration: 300ms;\"><div data-v-2767cdaa=\"\" id=\"creator-editor-at-container\" class=\"items\" range=\"[object Object]\" text=\"@人文薯\" items=\"人文薯\" decorationnode=\"[object HTMLSpanElement]\" clientrect=\"function(){var t,o=(null==(t=e.key)?void 0:t.getState(a.state)).decorationId,r=n.dom.querySelector('[data-decoration-id=&quot;'.concat(o,'&quot;]'));return(null==r?void 0:r.getBoundingClientRect())||null}\"><div data-v-2767cdaa=\"\" class=\"item is-selected\"><img data-v-2767cdaa=\"\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\"> 人文薯 <img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\"><img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"></div><div data-v-2767cdaa=\"\" class=\"item\"><img data-v-2767cdaa=\"\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\"> 样例1号人文薯 <img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"><img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"></div><div data-v-2767cdaa=\"\" class=\"item\"><img data-v-2767cdaa=\"\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\"> 样例2号人文薯 <img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"><img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"></div><div data-v-2767cdaa=\"\" class=\"item\"><img data-v-2767cdaa=\"\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\"> 样例3号人文薯 <img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"><img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"></div><div data-v-2767cdaa=\"\" class=\"item\"><img data-v-2767cdaa=\"\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\"> 样例4号人文薯 <img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"><img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"></div><div data-v-2767cdaa=\"\" class=\"item\"><img data-v-2767cdaa=\"\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\"> 人文薯 <img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"><img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"></div><div data-v-2767cdaa=\"\" class=\"item\"><img data-v-2767cdaa=\"\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\"> 样例6号人文薯 <img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"><img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"></div><div data-v-2767cdaa=\"\" class=\"item\"><img data-v-2767cdaa=\"\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\"> 样例7号人文薯 <img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"><img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"></div><div data-v-2767cdaa=\"\" class=\"item\"><img data-v-2767cdaa=\"\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\"> 样例8号人文薯 <img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"><img data-v-2767cdaa=\"\" class=\"verify-icon\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" style=\"display: none;\"></div></div></div><div class=\"tippy-arrow\" style=\"position: absolute; left: 0px; transform: translate(8px);\"></div></div></div>",
+    "html_full_len": 4887,
+    "truncated": false
+  },
+  "rows_observed": [
+    {
+      "text": "人文薯",
+      "cls": "item is-selected",
+      "h": 42,
+      "display": "flex"
+    },
+    {
+      "text": "样例1号人文薯",
+      "cls": "item",
+      "h": 42,
+      "display": "flex"
+    },
+    {
+      "text": "样例2号人文薯",
+      "cls": "item",
+      "h": 42,
+      "display": "flex"
+    },
+    {
+      "text": "样例3号人文薯",
+      "cls": "item",
+      "h": 42,
+      "display": "flex"
+    }
+  ]
+}
