@@ -816,3 +816,128 @@ async def test_execute_passes_owner_flag_to_browser_layer(monkeypatch, svc_sessi
     await svc.execute(7, {"note_id": _NOTE, "quoted_note_id": "6a6848bd0000000001002c0c"})
 
     assert seen["quoted_note_is_own"] is True
+
+
+# ---------------- 正文替换 + 重挂话题(运营 40 篇危机热线批量修复) ----------------
+#
+# 场景:``set_content`` 整体替换正文修热线号码,话题锚是正文内实体,替换后 topics 从 5 个
+# 变 []。同一个 job 里紧接着重挂话题。这里锁死两条:
+#
+# - **差集按替换后的正文算**:``body_after`` 在编辑步之后才读,替换已把话题冲掉 → existing
+#   为空 → 请求的话题全进 to_add(追加语义在这个场景下即达成"设置")。若差集误按替换前的
+#   正文算,会把 5 个话题全判成"已存在"而一个都不补,且**静默** —— 这是本组测试的立命之本;
+# - **一次提交**:正文与话题混在同一次全量覆盖提交里,不因为多了话题就多提交一次。
+
+
+def _stub_append_topics(monkeypatch, seen):
+    """把 append_topics 打桩成"点选全中",记录编排层喂进来的差集。"""
+
+    def fake_append(_page, _human, to_add):
+        seen["to_add"] = list(to_add)
+        return {"status": "done", "in_editor_added": list(to_add), "failed": []}
+
+    monkeypatch.setattr(bnc, "append_topics", fake_append)
+
+
+def test_topics_replanned_after_content_replacement_wiped_them(monkeypatch):
+    """正文替换冲掉话题 → 差集按**替换后**的正文算,请求的话题全部重挂上,只提交一次。"""
+    calls, seen = [], {}
+    _wire(
+        monkeypatch, calls,
+        steps={"content": {"status": "done",
+                           "body_before": "旧正文 #失眠[话题]# #焦虑[话题]#",
+                           "topics_dropped": ["失眠", "焦虑"],
+                           "body_read_back": "新正文(热线已更正)"}},
+        # 留底(含旧话题) / 编辑后(话题已被冲掉) / 提交后回读(话题已重挂)
+        body_texts=("旧正文 #失眠[话题]# #焦虑[话题]#",
+                    "新正文(热线已更正)",
+                    "新正文(热线已更正) #失眠[话题]# #焦虑[话题]#"),
+        body_read="新正文(热线已更正) #失眠[话题]# #焦虑[话题]#",
+    )
+    _stub_append_topics(monkeypatch, seen)
+
+    result = _run(content="新正文(热线已更正)", topics=["失眠", "焦虑"])
+
+    # 差集按替换后的正文算:两个都要补(按替换前算会一个都不补且静默)
+    assert seen["to_add"] == ["失眠", "焦虑"]
+    assert result["topics_existing"] == []
+    assert calls.count("publish") == 1                 # 正文+话题共用一次全量覆盖提交
+    assert result["status"] == "done"
+    assert set(result["applied"]["topics"]) == {"失眠", "焦虑"}
+    assert set(result["topics_added"]) == {"失眠", "焦虑"}
+    assert result["topics_failed"] == []
+    # 替换冲掉了哪些话题仍如实上报(与"补回来了"是两件事,别互相掩盖)
+    assert result["topics_dropped"] == ["失眠", "焦虑"]
+
+
+def test_topics_run_after_content_edit_never_before(monkeypatch):
+    """顺序红线:补话题必须在正文编辑之后 —— 反过来会被 ``Ctrl+A`` 整体替换连根冲掉。"""
+    calls, seen = [], {}
+
+    def fake_append(_page, _human, to_add):
+        calls.append("topics")
+        seen["to_add"] = list(to_add)
+        return {"status": "done", "in_editor_added": list(to_add), "failed": []}
+
+    _wire(monkeypatch, calls,
+          body_texts=("旧正文", "新正文", "新正文 #失眠[话题]#"),
+          body_read="新正文 #失眠[话题]#")
+    monkeypatch.setattr(bnc, "append_topics", fake_append)
+
+    _run(content="新正文", topics=["失眠"])
+
+    assert calls.index("content") < calls.index("topics") < calls.index("publish")
+
+
+def test_topics_that_do_not_fit_body_limit_fail_loud_not_silently_cut(monkeypatch):
+    """正文顶到天花板 → 装不下的话题**当场报码**,不打进去让平台静默剪尾巴。
+
+    平台对超 1000 字是**静默截断**(运营实锤),挂上去再被剪掉 = 我们报成功、笔记实际
+    缺尾巴。故挂话题前按回读到的正文长度算投影,装不下就不打字、进 topics_failed 报码。
+    正文改动本身照常提交(话题是追加语义,失败不阻断、不弃提交)。
+    """
+    calls, seen = [], {}
+    long_body = "字" * 995
+    _wire(
+        monkeypatch, calls,
+        steps={"content": {"status": "done", "body_before": "旧正文",
+                           "topics_dropped": [], "body_read_back": long_body}},
+        body_texts=("旧正文", long_body, long_body),
+        body_read=long_body,
+    )
+    _stub_append_topics(monkeypatch, seen)
+
+    result = _run(content=long_body, topics=["失眠"])
+
+    # " #失眠[话题]#" = 9 字,995+9=1004 > 1000 → 一个字都不打
+    assert "to_add" not in seen
+    assert calls.count("publish") == 1                 # 正文改动照常提交
+    assert result["applied"]["content"] is True
+    failed = result["topics_failed"]
+    assert [f["component"] for f in failed] == ["topic:失眠"]
+    assert failed[0]["reason"].startswith("topic_body_limit_exceeded:")
+    assert failed[0]["projected_length"] == 1004
+    assert failed[0]["limit"] == 1000
+    # 正文成了、话题没挂上 → 部分生效,不谎报 done
+    assert result["status"] == "partially_applied"
+
+
+def test_topics_only_request_over_body_limit_never_submits(monkeypatch):
+    """纯话题请求打在本就接近天花板的长笔记上:零点击零提交,整单 failed 带码。
+
+    这不是假想场景——存量长正文笔记(接近 1000 字)本就存在,给它补话题就会撞上。
+    一个话题都没补上 = 没有任何"要提交的变更",绝不为此付一次全量覆盖提交的风险。
+    """
+    calls, seen = [], {}
+    long_body = "字" * 995
+    _wire(monkeypatch, calls, body_texts=(long_body, long_body), body_read=long_body)
+    _stub_append_topics(monkeypatch, seen)
+
+    result = _run(topics=["失眠"])
+
+    assert "to_add" not in seen                        # 一个字都没打
+    assert calls.count("publish") == 0                 # 零提交
+    assert result["status"] == "failed"
+    assert result["topics_failed"][0]["reason"].startswith("topic_body_limit_exceeded:")
+    assert result["topics_failed"][0]["projected_length"] == 1004
+    assert "note_components_all_failed" in result["error"]

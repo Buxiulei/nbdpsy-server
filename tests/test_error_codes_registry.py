@@ -41,6 +41,10 @@ _STRUCTURED_PATS = (
     re.compile(r'''\breason\b["'\]\s,\w]*[:=]\s*["']''' + _CODE + r'''["']'''),
     # _fail_rest("码", pending) —— 把同一个码记给剩下所有目标的批量记账帮手
     re.compile(r'''_fail_rest\(\s*["']''' + _CODE + r'''["']'''),
+    # ``d.get("reason", "码")`` —— 码在**默认值位**上。形态二认不出它(``reason`` 后面
+    # 跟的是 ``", "`` 不是 ``:``/``=``),而兜底码恰恰最该入册:它只在异常路径发射,
+    # 没人见过,却会原样出现在运营的回执里(2026-08-16 topic_dropdown_miss 案)。
+    re.compile(r'''\.get\(\s*["'][^"']*["']\s*,\s*["']''' + _CODE + r'''["']'''),
 )
 
 # 显式豁免:扫描出来但**不是**错误码的字符串(正则误伤)。
@@ -106,6 +110,25 @@ def test_scanner_actually_finds_codes():
     """自检:扫描器没瞎——扫不到东西的话,下面两条一致性测试会静默全绿。"""
     found = _scan_repo_codes()
     assert len(found) > 100, f"扫描器只扫到 {len(found)} 个码,口径疑似坏了"
+
+
+def test_scanner_sees_codes_in_dict_get_default_position():
+    """口径盲区(2026-08-16 发现):码写在 ``dict.get(键, "码")`` 的**默认值位**上。
+
+    案发:``_finalize_topics`` 里 ``step_failed[tag].get("reason", "topic_dropdown_miss")``
+    的兜底码绕过了守卫整整一个版本——形态一要冒号(它没有),形态二要 ``reason`` 后面
+    直接跟 ``:`` 或 ``=``(它跟的是 ``", "``),两道都不认。
+
+    补的是**口径不是那一例**:兜底默认值恰恰是最该入册的那种码——它只在异常路径上发射,
+    没人见过它,却会原样出现在运营的回执里。
+    """
+    line = 'x = step_failed[tag].get("reason", "some_fallback_code")'
+    hits = [
+        m.group(1)
+        for pat in (_CODE_PAT, *_STRUCTURED_PATS)
+        for m in pat.finditer(line)
+    ]
+    assert "some_fallback_code" in hits, "dict.get 默认值位上的码仍是守卫盲区"
 
 
 def test_every_registered_code_exists_in_repo():
@@ -288,6 +311,7 @@ _FIX_REQUEST_ROSTER = {
     "no_component_requested",
     "note_id_missing",
     "note_not_eligible",
+    "topic_body_limit_exceeded",
     "topic_truncated_over_cap",
     "unsupported_privacy",
 }
