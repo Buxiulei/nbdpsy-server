@@ -506,8 +506,14 @@ MENTION_PANEL_PROBE_JS = r"""
         if (!c) return '';
         return typeof c === 'string' ? c : (c.baseVal || '');
     };
+    // **只枚举弹层的根**(``div[data-tippy-root]#tippy-N``),不枚举里面的
+    // ``.tippy-box`` / ``.tippy-content``:tippy 关闭时改的是根上的 visibility,而
+    // **getComputedStyle 在这个 chromium 上不把祖先的 visibility:hidden 反映到后代**
+    // (真 DOM 测试实测:根 hidden 时 .tippy-box 仍报 visible)。把内层也当候选,
+    // 面板就永远"关不掉",每个 @ 白等一个超时——判"看得见"只能判**真正挂着那条属性的
+    // 那个元素**。
     const panels = [];
-    for (const el of document.querySelectorAll('[id^="tippy-"], [class*="tippy"]')) {
+    for (const el of document.querySelectorAll('[data-tippy-root], [id^="tippy-"]')) {
         const cs = window.getComputedStyle(el);
         const r = el.getBoundingClientRect();
         panels.push({

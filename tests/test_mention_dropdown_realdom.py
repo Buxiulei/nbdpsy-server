@@ -467,3 +467,52 @@ def test_anchor_id_may_sit_on_an_outer_node_in_a_tiptap_shaped_editor(_browser):
     assert out["success"] is True
     assert out["user_id"] == "000000000000000000000003"
     assert out["via"] == "data-mention-id"
+
+
+# =============================================================================
+# 联想面板还开着没有(MENTION_PANEL_PROBE_JS + mention_panel_open)
+# =============================================================================
+#
+# 连续 @ 的节拍靠"上一个面板真关了没有"。判据里的选择器与"看得见"的四条形态都是对**真实
+# tippy 弹层**的断言,手写夹具证明不了 —— 故拿实物 HTML(号2 采集,含 tippy 自己写在
+# style 里的 visibility)跑真 JS。
+
+
+def _panel_open(page):
+    from app.browser.mention_dropdown import (
+        MENTION_PANEL_PROBE_JS,
+        mention_panel_open,
+    )
+
+    return mention_panel_open(page.evaluate(MENTION_PANEL_PROBE_JS))
+
+
+def test_real_tippy_popup_is_seen_as_open(_browser):
+    """实物弹层(``div#tippy-1``,visibility:visible)必须被判成"还开着"。"""
+    page = _browser.new_page()
+    page.set_content(f"<body style='margin:0'>{_REAL_TIPPY_HTML}</body>")
+    try:
+        assert _panel_open(page) is True
+    finally:
+        page.close()
+
+
+def test_real_tippy_popup_hidden_or_removed_is_seen_as_closed(_browser):
+    """tippy 关闭的两种真实形态:root 上 visibility:hidden,或整个节点被移除。
+
+    判错方向的代价不对称:把"已关"判成"还开着"会让每个 @ 白等一个超时,把"还开着"判成
+    "已关"则等于本次修复空转 —— 所以两种形态都得钉住。
+    """
+    page = _browser.new_page()
+    page.set_content(f"<body style='margin:0'>{_REAL_TIPPY_HTML}</body>")
+    try:
+        page.evaluate(
+            "() => { document.querySelector('#tippy-1')"
+            ".style.visibility = 'hidden'; }"
+        )
+        assert _panel_open(page) is False, "visibility:hidden 的弹层不该算还开着"
+
+        page.evaluate("() => { document.querySelector('#tippy-1').remove(); }")
+        assert _panel_open(page) is False
+    finally:
+        page.close()
