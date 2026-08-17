@@ -4071,7 +4071,16 @@ _COVER_MODAL_OPEN_TIMEOUT_S = 10.0  # 点入口后等弹窗
 _COVER_INPUT_TIMEOUT_S = 8.0       # 切 tab 后等 file input 懒挂载
 _COVER_CONFIRM_TIMEOUT_S = 30.0    # 等平台收下这张图、「确定」解禁(上传要时间)
 _COVER_MODAL_CLOSE_TIMEOUT_S = 10.0  # 点确定后等弹窗自己走
-_COVER_PREVIEW_TIMEOUT_S = 10.0    # 弹窗关掉后等封面区刷新
+_COVER_PREVIEW_TIMEOUT_S = 10.0    # 过渡态收敛后等封面区刷新
+# 过渡态文案:点完确定,封面区会先停在「封面上传中」(这张自定义图在传)与「智能推荐封面
+# 生成中」(平台那 3 张推荐图在生成)。这期间缩略图指纹还是旧的,回读到的"没变"是**等早
+# 了**而不是没换成 —— job e21f68e3(2026-08-14)就死在这:取证里两句都在,原样重跑即成功。
+# 判据用整句「智能推荐封面生成中」而不是区标题「智能推荐封面」:后者一直在,拿它当判据
+# 就变成每一单都白等满收敛窗口。
+_COVER_TRANSIENT_TEXTS = ("封面上传中", "智能推荐封面生成中")
+# 等过渡态收敛的上限。比其余各段窗口大一个量级是有意的:这一段等的是平台上传/转码一段
+# 视频封面,不是前端渲染;真实上界没取证到,按"最慢那一次"给足余量。
+_COVER_SETTLE_TIMEOUT_S = 90.0
 # 封面区当前态:``no_cover``(还是平台首帧吗)+ ``fingerprint``(缩略图背景图 URL)。
 # 判"换成了没有"用这两条的**任一变化**:noCover 只反映服务端态,提交前平台会不会当场
 # 摘掉它没取证过,所以再加一条纯前端就能看见的背景图指纹兜底。
@@ -4178,6 +4187,20 @@ def _cover_verified(
     if nc_before is True and nc_after is False:
         return True
     return False
+
+
+def _cover_transient_marks(page) -> List[str]:
+    """封面区里当前还在的过渡态文案(见 ``_COVER_TRANSIENT_TEXTS``);收敛了返回 ``[]``。
+
+    读不到封面区文案时同样返回 ``[]`` —— 这一步只在**正面看见**过渡文案时才拦人,读不到
+    就交回原来的回读判据处置,不额外制造一条卡死路径。
+    """
+    try:
+        section = page.query_selector(_COVER_SECTION)
+        text = _norm(section.inner_text()) if section is not None else ""
+    except Exception:  # noqa: BLE001 — 读不到就是没看见过渡态
+        return []
+    return [mark for mark in _COVER_TRANSIENT_TEXTS if mark in text]
 
 
 def _find_cover_modal(page):
@@ -4398,6 +4421,25 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[s
             f"cover_modal_not_closed: 点了确定但弹窗 {_COVER_MODAL_CLOSE_TIMEOUT_S}s 内没关,"
             "已强行点取消关掉(留着它会盖住发布按钮)",
         )
+
+    # ⑦bis 等过渡态收敛:弹窗关了不等于封面换完了,平台还在「封面上传中」「智能推荐封面
+    #      生成中」,这期间指纹一定还是旧的 —— 不等它走完就回读,等于拿过渡态当结论
+    marks = _cover_transient_marks(page)
+    if marks:
+        logger.info(f"[note_components] 封面区还在过渡态 {marks},等它收敛再回读")
+        settled = _poll_cover(
+            page, lambda: True if not _cover_transient_marks(page) else None,
+            _COVER_SETTLE_TIMEOUT_S,
+        )
+        if settled is None:
+            return _cover_error(
+                page, human,
+                f"cover_still_uploading: 封面区 {_COVER_SETTLE_TIMEOUT_S:.0f}s 内一直停在"
+                f"{'/'.join(_COVER_TRANSIENT_TEXTS)}的过渡态;"
+                "**这不是「没换成」** —— 图多半已经传上去了,只是平台还没出结果,原样重试即可",
+                close_modal=False,
+                fingerprint_before=before.get("fingerprint"),
+            )
 
     # ⑧ 回读:封面区真变了才算成功(与"点了就当成功"划清界限)
     def _changed_state():
