@@ -628,7 +628,9 @@ class SyncClient:
         ``mentions``:正文末尾要 @ 的账号昵称列表(空/None = 不 @)。紧跟 step6 话题之后
         跑(step6b),因为打的是同一个正文框、同一个光标位置,而三组件那几步会把焦点带走。
         **失败只告警不阻断发布**,语义与话题、三组件一致;逐个成败记在返回值的
-        ``mentions_applied`` / ``mentions_failed`` 里。
+        ``mentions_applied`` / ``mentions_failed`` 里。``mentions_applied`` 的每条是
+        ``{"name", "user_id", "official"}`` 而**不是昵称字符串**:判据是"正文 DOM 里真成了
+        锚点且 userid 记下了",没有 userid 就答不了"@ 的到底是谁"(平台有逐字同名的山寨号)。
 
         ``components``:``{"collection_id","quoted_note_id","activity_id"}``,值全空即
         完全跳过组件那一步(行为与本功能上线前逐字节一致)。设置在 step6 之后、step7 之前

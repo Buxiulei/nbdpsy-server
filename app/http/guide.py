@@ -266,6 +266,26 @@ CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 CHANGELOG_ENTRIES = [
     {
         "date": "2026-08-17",
+        "title": "⚠️ 回执结构变更:mentions_applied 改成带 userid 的对象数组,且只认真锚点",
+        "kind": "breaking",
+        "summary": "此前 `mentions_applied` 报的是「我们点过下拉里那一项」,不是「@ 真的挂上了」"
+                   "—— 首验实测同一篇笔记里一个 @ 是真链接、另一个只是纯文本(不通知对方、"
+                   "零流量),回执两个都报成功。现在发布当场回读正文 DOM:**只有真成了锚点、"
+                   "并读到被 @ 者 user_id 的才算 applied**。因此 ①`mentions_applied` 从"
+                   "字符串数组变成 `[{name, user_id, official}]`,渲染代码要跟着改(当字符串"
+                   "用会显示 [object Object]);②新增失败码 `mention_not_anchored`=点中了但"
+                   "正文里没成链接,**可重试,重试前不必换名字**,回执带当场 anchor_html。"
+                   "有了 user_id,「@ 到底 @ 的是谁」第一次可核对 —— 平台存在与官方号逐字"
+                   "同名的山寨号。**做 @ 效果实验请以本版之后的数据为准**,之前的 applied "
+                   "里混着死 @。同版另修:连续 @ 时第三个常常不弹联想(现改为等上一个面板"
+                   "真正关掉再敲下一个)。",
+        "endpoints": [
+            "/api/publish-jobs",
+            "/api/publish-jobs/{job_id}",
+        ],
+    },
+    {
+        "date": "2026-08-17",
         "title": "@ 提及修复:此前上线即失效(每单三个 @ 全落空),现已真能用",
         "kind": "fix",
         "summary": "0.24.6 起 mentions 传了也白传——@ 联想候选被我们自己的采集逻辑过滤光,"

@@ -359,3 +359,111 @@ def test_editor_mirror_of_the_typed_at_text_is_not_collected(dropdown_page):
     assert all(
         "editor" not in (ly.get("cls") or "") for ly in payload["layers"]
     )
+
+
+# =============================================================================
+# 正文回读:@ 到底成没成锚点(COLLECT_MENTION_ANCHORS_JS + select_mention_anchor)
+# =============================================================================
+#
+# 手写 payload 测得死"判据怎么判",测不死"采集 JS 在真 DOM 上到底枚举出了什么" ——
+# 而本次 P0 恰恰死在结构上:``@人文薯`` 是锚点、``@心理薯`` 是纯文本,两者在**正文文字**
+# 上一模一样,只有 DOM 分得开。故这一层灌真号采回来的正文 HTML 跑真 JS。
+
+_DESC_FIXTURE = json.loads(
+    (Path(__file__).resolve().parents[0] / "fixtures" / "pages"
+     / "mention_anchor_detail_desc.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.fixture
+def desc_page(_browser):
+    """真号正文实物(号1,job348 发出的那篇)灌进一个 contenteditable 当正文框。
+
+    ⚠️ 这是**详情页**形态的正文。编辑态(tiptap)的 mention 结构尚未取证,所以它只能
+    钉住"锚点 vs 纯文本必须分得开",不能被当成"编辑器里就长这样"的依据。
+    """
+    page = _browser.new_page()
+    page.set_content(
+        "<body style='margin:0'><div id='editor' contenteditable='true'"
+        " style='width:600px'>" + _DESC_FIXTURE["desc_html"] + "</div></body>"
+    )
+    try:
+        yield page
+    finally:
+        page.close()
+
+
+def _read_anchor(page, name):
+    from app.browser.mention_dropdown import (
+        COLLECT_MENTION_ANCHORS_JS,
+        select_mention_anchor,
+    )
+
+    el = page.query_selector("#editor")
+    return select_mention_anchor(el.evaluate(COLLECT_MENTION_ANCHORS_JS, name), name)
+
+
+def test_real_body_anchored_mention_yields_the_user_id(desc_page):
+    """实物里的 ``@人文薯`` 是 ``<a data-user-id>`` —— 判 applied,并交出 userid。"""
+    out = _read_anchor(desc_page, "人文薯")
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000002"
+    assert out["tag"] == "A"
+
+
+def test_real_body_plain_text_mention_is_caught_as_dead(desc_page):
+    """**本次 P0 的地面真值**:同一篇正文里的 ``@心理薯`` 只是 ``<span>``,必须判死。
+
+    两个 @ 的正文文字逐字一样,回执、人眼都看不出差别 —— 这条测试就是那个看得出的东西。
+    """
+    out = _read_anchor(desc_page, "心理薯")
+
+    assert out["success"] is False
+    assert out["reason"] == "mention_not_anchored"
+    assert out["anchor_nodes"] >= 1, "文字在正文里,只是没成锚点"
+    assert "@心理薯" in out["anchor_html"], "取证要带上当场那段 outerHTML"
+
+
+def test_anchor_id_is_not_borrowed_from_the_paragraph_container(_browser):
+    """防假阳性(真 DOM 版):段落容器自带 ``data-id`` 时,死 @ 仍必须判死。
+
+    编辑器给每个 block 发 id 是常见做法;若允许从段落身上取 id,本次修的病就换个位置复发。
+    """
+    page = _browser.new_page()
+    page.set_content(
+        "<body style='margin:0'><div id='editor' contenteditable='true'>"
+        "<p data-id='block-7'>示例里的蓝色纸船。 <span>@心理薯</span></p>"
+        "</div></body>"
+    )
+    try:
+        out = _read_anchor(page, "心理薯")
+    finally:
+        page.close()
+
+    assert out["success"] is False
+    assert out["reason"] == "mention_not_anchored"
+
+
+def test_anchor_id_may_sit_on_an_outer_node_in_a_tiptap_shaped_editor(_browser):
+    """编辑态**没有取证**,所以判据必须认得"id 挂在外层 mention node 上"这种形态。
+
+    这份 HTML 是**假设形状**(照 tiptap mention 的通行写法),不是地面真值 —— 它守的是
+    "判据别写死成详情页那一种",而不是"编辑器就长这样"。
+    """
+    page = _browser.new_page()
+    page.set_content(
+        "<body style='margin:0'><div id='editor' contenteditable='true'>"
+        "<p>示例里的蓝色纸船。 "
+        "<span class='mention' data-mention-id='000000000000000000000003'"
+        " contenteditable='false'><span class='mention-label'>@心理薯</span></span>"
+        "</p></div></body>"
+    )
+    try:
+        out = _read_anchor(page, "心理薯")
+    finally:
+        page.close()
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000003"
+    assert out["via"] == "data-mention-id"

@@ -53,8 +53,34 @@ reason 三态与话题一一对应,理由也一样 —— "没弹出来"和"没�
   (多半又抓到了右侧预览面板的镜像容器);
 - ``mention_no_exact_match``:浮层弹了、里面有选项、就是没有同名的那个号。只有这一个
   才是"这个号 @ 不到",调用方据此换名字才有意义。
+- ``mention_not_anchored``:点是点中了,正文里那个 @ **却没成为锚点**,只是一串文字。
+  与上面三个的分界线在于:前三个是"没点成",这一个是"点成了但没生效"。处置同样是
+  可重试,且**重试前不必换名字**——名字是对的,坏的是这一次的落地(见下节)。
 
-本模块产出的这三个码带 ``mention_`` 前缀,与话题那族分开:语义近似但**处置不同**
+## 「点中了」不等于「@ 上了」——正文回读判据
+
+2026-08-17 job348 真号实证:同一篇笔记里 ``@人文薯`` 是 ``<a data-user-id=…>`` 真锚点,
+``@心理薯`` 只是 ``<span>  @心理薯</span>`` **纯文本**——不通知任何人、零流量,只是四个字。
+而回执两个都报 applied,因为旧判据是"点选了下拉项就算成功"。**回执、正文文字、人眼三处
+都显示成功,只有 DOM 知道它是死的**。
+
+故判据升级成一条合成的:``applied ⟺ 该 @ 在正文里是锚点元素 且 其 user_id 被记下``,
+缺一不算。只判"是不是链接"仍答不了"@ 的是谁"(同名山寨号也是链接);userid 落库后
+``mentions_applied`` 才第一次是**可核对的事实**,而不是"我们相信它成功了"的记录。
+
+判据的形态**刻意写得不挑结构**:详情页那份取证(``<a data-user-id>``)不能照搬到编辑态
+——编辑器是 tiptap/ProseMirror,mention 多半是个自定义 node,id 挂在哪个属性、哪一层
+**没有取证**。照未取证的结构建模正是本仓刚把 @ 整个改死过一次的原因(见 CHANGELOG 0.24.9)。
+所以 ``select_mention_anchor`` 用**一组候选属性 + 从文字所在元素向上找**的方式认:任一命中
+即算锚点并取出 id;一个都取不到就判 ``mention_not_anchored`` **并把当场 outerHTML 带进
+回执**——下次一看就知道编辑态真实结构长什么样,不必再开真号。
+
+唯一的硬闸是**防假阳性**:id 只认来自"基本上只装着这个 @"的元素(自身文本落在
+``name`` 长度 + ``ANCHOR_TEXT_SLACK`` 的窗口内)。编辑器给每个段落发 ``data-id`` 是常见
+做法,若允许从段落身上借 id,一个纯文本死 @ 会被判成 applied——那就是本次要修的病换个
+位置复发。
+
+本模块产出的这四个码带 ``mention_`` 前缀,与话题那族分开:语义近似但**处置不同**
 (话题失败换个词就行,@ 失败可能压根没有那个号),同名共用会把两种处置糊成一种。
 
 ⚠️ 但**别把"@ 的码一律带前缀"当成契约**:``mentions_failed`` 里还会出现调用方
@@ -89,6 +115,7 @@ MENTION_FAILURE_REASONS = (
     "mention_no_exact_match",
     "mention_dropdown_not_shown",
     "mention_dropdown_not_found",
+    "mention_not_anchored",
     "mention_body_limit_exceeded",
     "mention_editor_length_unknown",
     "content_box_not_found",
@@ -328,3 +355,194 @@ def select_mention_option(payload: Optional[Dict[str, Any]], name: str,
     out: Dict[str, Any] = {"success": False, "reason": reason}
     out.update(_forensics(focus, layers, rejected))
     return out
+
+
+# =============================================================================
+# 正文回读:这个 @ 到底成没成锚点(判据见模块 docstring「点中了不等于 @ 上了」)
+# =============================================================================
+
+# 候选元素自身文本比 ``@昵称`` 长出多少还算"只装着这个 @"。留 4 个字符的余量是给
+# chip 自带的装饰字符(话题 chip 的实测形态是 ``#心理科普[话题]#``,@ 的未取证),
+# 再宽就会把整段正文的容器放进来,防假阳性那道闸就失效了。
+ANCHOR_TEXT_SLACK = 4
+
+# 可能装着 user id 的属性,按可信度排序。**一个都不敢当成契约**:编辑态结构没取证,
+# 这里列的是各家富文本编辑器 mention 实现里常见的那几种写法,任一命中即取。
+# 取不到不是"就当成功",而是判 not_anchored 并留证——宁可漏报也不谎报。
+MENTION_ID_ATTRS = (
+    "data-user-id", "data-userid", "data-user_id",
+    "data-mention-user-id", "data-mention-id",
+    "data-id", "data-uid", "userid",
+)
+# 从链接里兜 id 的最后一路:小红书主页链接形如 /user/profile/<24位id>?xsec_token=…
+MENTION_HREF_ATTRS = ("href", "data-href", "xlink:href")
+_PROFILE_HREF_RE = re.compile(r"/user/profile/([0-9a-zA-Z_-]{6,})")
+
+# 回执里带多长的当场 outerHTML(足够看清标签名与属性,又不至于把整段正文塞进 result_json)
+MAX_ANCHOR_HTML = 400
+
+# 正文回读 JS:**只枚举,不判断**。锚在正文框元素上(而不是 document)——右侧手机预览
+# 面板会镜像正文,它那份里的 @ 是另一套渲染,拿它当地面真值就等于回读了个影子。
+#
+# 枚举的是"文本贴着这个 @ 的元素"及其**祖先链**(到正文框为止):id 可能挂在文字所在的
+# 元素上,也可能挂在外面那层 mention node 上,哪一层没有取证,所以两种都交给 Python 判。
+COLLECT_MENTION_ANCHORS_JS = r"""
+(el, name) => {
+    const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    const attrsOf = (n) => {
+        const o = {};
+        for (const a of (n.attributes || [])) o[a.name] = String(a.value).slice(0, 200);
+        return o;
+    };
+    const WINDOW = name.length + 1 + SLACK;   // '@' + 昵称 + 余量
+    const nodes = [];
+    for (const n of el.querySelectorAll('*')) {
+        const t = norm(n.textContent);
+        if (!t || t.indexOf(name) < 0 || t.length > WINDOW) continue;
+        const chain = [];
+        let p = n;
+        while (p && p !== el && chain.length < 4) {
+            chain.push({
+                tag: p.tagName,
+                text: norm(p.textContent).slice(0, 80),
+                attrs: attrsOf(p),
+                html: (p.outerHTML || '').slice(0, HTML_CAP),
+            });
+            p = p.parentElement;
+        }
+        nodes.push({text: t, chain: chain});
+        if (nodes.length >= 12) break;
+    }
+    return {nodes: nodes};
+}
+""".replace("SLACK", str(ANCHOR_TEXT_SLACK)).replace("HTML_CAP", str(MAX_ANCHOR_HTML))
+
+
+def _identity_of(attrs: Dict[str, Any]) -> Optional[tuple]:
+    """从一个元素的属性表里取 ``(user_id, 取自哪个属性)``;取不到返回 None。"""
+    for key in MENTION_ID_ATTRS:
+        value = str(attrs.get(key) or "").strip()
+        if value:
+            return value, key
+    for key in MENTION_HREF_ATTRS:
+        hit = _PROFILE_HREF_RE.search(str(attrs.get(key) or ""))
+        if hit:
+            return hit.group(1), key
+    return None
+
+
+def select_mention_anchor(payload: Optional[Dict[str, Any]], name: str) -> Dict[str, Any]:
+    """判"正文里这个 @ 成锚点了没有":成了就把 ``user_id`` 交出来,没成就留证。
+
+    成功 ``{"success": True, "user_id", "via", "tag", "anchor_html"}``;
+    失败 ``{"success": False, "reason": "mention_not_anchored", "anchor_html",
+    "anchor_nodes"}`` —— ``anchor_nodes`` 区分两种失败:0 = 正文里连这段文字都没有
+    (@ 整个没落进去),≥1 = 文字在、但一层都没有 id(那就是 job348 里的死 @)。
+    """
+    target = (name or "").strip()
+    nodes = list((payload or {}).get("nodes") or [])
+    window = len(target) + 1 + ANCHOR_TEXT_SLACK
+    # JS 那侧已按同一条窗口筛过一遍;这里再筛一次是因为**判据归 Python**:
+    # 采集脚本换个写法也不能改变"什么算数",测试钉的是这一份。
+    hits = [
+        n for n in nodes
+        if target and target in str(n.get("text") or "")
+        and len(str(n.get("text") or "")) <= window
+    ]
+    # **有逐字相等的就只看它**:同一篇正文里可能同时 @ 了「人文薯」和「人文薯官方」,
+    # 后者的文案也含前者、也在窗口内 —— 撞上它就会把**另一个号**的 userid 记成本次 @ 的
+    # 身份,回执从"记错名字"退化成"记错人",比不记还糟。放宽到"含"只是为了容忍 chip 可能
+    # 自带的装饰字符(话题 chip 实测是 ``#心理科普[话题]#``),那是**没有精确候选时**的
+    # 退路,不是与精确候选并列的选项。
+    exact = [n for n in hits if str(n.get("text") or "") in (target, f"@{target}")]
+    hits = exact or hits
+
+    outermost_html = ""
+    for node in hits:
+        for level in node.get("chain") or []:
+            text = str(level.get("text") or "")
+            if not outermost_html:
+                outermost_html = str(level.get("html") or "")
+            # 防假阳性:id 只认来自"基本上只装着这个 @"的元素。段落/正文容器身上的
+            # data-id 借来一用,死 @ 就会被判成 applied —— 那正是本次要修的病。
+            if target not in text or len(text) > window:
+                continue
+            identity = _identity_of(level.get("attrs") or {})
+            if identity:
+                user_id, via = identity
+                return {
+                    "success": True,
+                    "user_id": user_id,
+                    "via": via,
+                    "tag": str(level.get("tag") or ""),
+                    "anchor_html": str(level.get("html") or "")[:MAX_ANCHOR_HTML],
+                }
+            # 这一层没有 id 就换上一层继续找:mention node 常把 id 挂在外层容器上
+            outermost_html = str(level.get("html") or "") or outermost_html
+
+    return {
+        "success": False,
+        "reason": "mention_not_anchored",
+        "anchor_nodes": len(hits),
+        "anchor_html": outermost_html[:MAX_ANCHOR_HTML],
+    }
+
+
+# =============================================================================
+# 联想面板还开着没有(连续 @ 之间的节拍,DEBT #28)
+# =============================================================================
+
+# 探测 JS:只枚举 tippy 弹层的**渲染状态**,开没开在 Python 里判。
+# 为什么不复用上面那份浮层采集:那份的"有可点行"判据在页面上有其它常驻浮层时会一直为真
+# (job348 就采到过图序号角标 ``img-idx``),拿它当"面板关掉了没有"会**恒等不到**。
+# 这里认的是 tiptap 弹层本身(实物取证:``div#tippy-N``,见 mention_dropdown_tippy 夹具)。
+MENTION_PANEL_PROBE_JS = r"""
+() => {
+    const clsOf = (n) => {
+        const c = n && n.className;
+        if (!c) return '';
+        return typeof c === 'string' ? c : (c.baseVal || '');
+    };
+    const panels = [];
+    for (const el of document.querySelectorAll('[id^="tippy-"], [class*="tippy"]')) {
+        const cs = window.getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        panels.push({
+            id: String(el.id || '').slice(0, 40),
+            cls: String(clsOf(el)).slice(0, 60),
+            display: cs.display,
+            visibility: cs.visibility,
+            opacity: cs.opacity,
+            w: r.width,
+            h: r.height,
+            text_len: (el.innerText || '').trim().length,
+        });
+        if (panels.length >= 20) break;
+    }
+    return {panels: panels};
+}
+"""
+
+
+def mention_panel_open(payload: Optional[Dict[str, Any]]) -> bool:
+    """联想面板还开着吗 —— 只要有**一个**看得见、还装着字的 tippy 层就算开着。
+
+    判"看得见"取四条并列的关闭形态(display / visibility / 透明度 / 缩成 0),
+    tippy 关闭走哪一条没取证,所以四条都认;内容清空(``text_len==0``)也算关掉了 ——
+    面板留个空壳挡不住下一次联想,而空壳恒真会让调用方每次都白等一个超时。
+    """
+    for panel in (payload or {}).get("panels") or []:
+        if panel.get("display") == "none" or panel.get("visibility") == "hidden":
+            continue
+        try:
+            opacity = float(panel.get("opacity", 1) or 0)
+        except (TypeError, ValueError):
+            opacity = 1.0
+        if opacity <= 0.01:
+            continue
+        if float(panel.get("w") or 0) < 10 or float(panel.get("h") or 0) < 10:
+            continue
+        if int(panel.get("text_len") or 0) <= 0:
+            continue
+        return True
+    return False

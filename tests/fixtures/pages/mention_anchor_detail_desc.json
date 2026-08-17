@@ -1,0 +1,22 @@
+{
+  "scene": "mention_anchor_detail_desc",
+  "captured_at": "2000-01-01T00:00:00Z",
+  "account_id": 0,
+  "note_url": "https://example.invalid/explore/000000000000000000000001",
+  "note": "合成账号和文案。保留正文里第一个提及有用户链接、第二个只有普通文本的结构。",
+  "desc_html": "<div id=\"detail-desc\" class=\"desc\" data-v-5fbd86ba=\"\"><span class=\"note-text\" data-v-5fbd86ba=\"\" data-v-6726628e=\"\"><!--[--><!--[--><span data-v-6726628e=\"\">示例里的蓝色纸船。 </span><!--]--><!--[--><!--[--><a class=\"note-content-user\" href=\"/user/profile/000000000000000000000002\" data-user-id=\"000000000000000000000002\" target=\"_blank\" data-v-6726628e=\"\">@人文薯</a><!----><!--]--><!--]--><!--[--><span data-v-6726628e=\"\">  @心理薯</span><!--]--><!--]--></span></div>",
+  "note_body": "示例里的蓝色纸船。 @人文薯 @心理薯",
+  "at_links": [
+    {
+      "text": "@人文薯",
+      "href": "/user/profile/000000000000000000000002",
+      "cls": "note-content-user",
+      "rect": {
+        "x": 1701,
+        "y": 155,
+        "w": 63,
+        "h": 22
+      }
+    }
+  ]
+}

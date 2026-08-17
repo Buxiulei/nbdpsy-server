@@ -7,8 +7,12 @@
 - 编排层 ``step6b_add_mentions``:守接线 —— 采集 JS → 判据 → 取证 → 回删/清场,以及
   "单个 @ 失败不阻断其余、也不阻断发布"。替身沿用 tests/test_publish_logic.py 的
   ``_TopicPage`` / ``_TopicHuman`` 手法。
+- 回读层 ``select_mention_anchor``:**点中了不等于 @ 上了** —— 正文里那个 @ 到底成没成
+  锚点、userid 取到没有。判据同样是纯 Python(JS 只枚举元素与祖先链),手写 payload 就能
+  测死;真 DOM 那一层归 ``tests/test_mention_dropdown_realdom.py``,那里灌的是真号采回来的
+  正文实物(同一篇里一个 @ 是锚点、一个是纯文本,正是本判据的地面真值)。
 - 契约层:manifest 必须把 mentions_failed 的**全部** reason 说清楚(漏一个码 = 调用方
-  漏一种处置)。
+  漏一种处置),回执结构变更同样是契约变更。
 - REST 层:默认三薯注入 / 显式覆盖 / 显式空关闭 三种入参各自落库成什么。
 
 **手写 payload 测不到采集 JS 本身**(它对 DOM 结构没有牙),那一层归
@@ -171,6 +175,190 @@ def test_mention_dropdown_not_shown_when_no_layer_or_empty_shell():
 
 
 # =============================================================================
+# 一之二、判据层:select_mention_anchor(正文回读——「@ 到底成没成锚点」)
+# =============================================================================
+#
+# 为什么这一层必须存在:点中了下拉项**不等于**正文里长出了一个锚点。2026-08-17 job348
+# 真号实证,同一篇笔记里 `@人文薯` 是 `<a data-user-id>`、`@心理薯` 只是 `<span>  @心理薯
+# </span>` 纯文本 —— 回执、正文文字、肉眼三处全显示成功,只有 DOM 知道后者是死的。
+#
+# 而**编辑态**的 DOM 结构没有取证(详情页那份不能照搬:tiptap 里多半是 mention node,
+# 不一定是 a 标签)。所以判据写成「多形态兼容 + 取不到就留证」:候选属性任一命中即算锚点
+# 并取出 id,一个都取不到就判 failed 并把当场 outerHTML 带进回执 —— 下次一看就知道真实
+# 结构长什么样,不必再开真号。
+
+
+def _anchor_node(text, chain):
+    """造一条正文回读候选:``chain`` 是「自己 → 祖先」的属性链,每项 ``(tag, text, attrs)``。"""
+    return {
+        "text": text,
+        "chain": [
+            {"tag": tag, "text": t, "attrs": dict(attrs),
+             "html": f"<{tag.lower()} …>{t}</{tag.lower()}>"}
+            for tag, t, attrs in chain
+        ],
+    }
+
+
+def test_anchor_detail_page_form_is_recognized():
+    """详情页那种形态:``<a data-user-id=…>`` —— 是锚点,且 id 落库。"""
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [_anchor_node("@人文薯", [
+        ("A", "@人文薯", {"class": "note-content-user",
+                          "href": "/user/profile/000000000000000000000002?xsec_token=x",
+                          "data-user-id": "000000000000000000000002"}),
+    ])]}
+
+    out = select_mention_anchor(payload, "人文薯")
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000002"
+    assert out["via"] == "data-user-id"
+
+
+def test_anchor_tiptap_node_id_may_sit_on_an_ancestor():
+    """编辑态**没有取证**:id 可能挂在外层 mention node 上,内层只是个裸文本 span。
+
+    所以判据要从"文字所在的那个元素"一路往上认,任一层命中即算 —— 只认自己那一层
+    等于赌一种没见过的结构。
+    """
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [_anchor_node("@人文薯", [
+        ("SPAN", "@人文薯", {}),
+        ("SPAN", "@人文薯", {"class": "mention", "data-id": "5f859da0000000000100"}),
+    ])]}
+
+    out = select_mention_anchor(payload, "人文薯")
+
+    assert out["success"] is True
+    assert out["user_id"] == "5f859da0000000000100"
+    assert out["via"] == "data-id"
+
+
+def test_anchor_href_only_form_yields_the_user_id():
+    """只有 href 没有 data 属性时,从 ``/user/profile/<id>`` 里取 id —— 仍是可核对的事实。"""
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [_anchor_node("@心理薯", [
+        ("A", "@心理薯", {"href": "/user/profile/000000000000000000000003?xsec_source=pc"}),
+    ])]}
+
+    out = select_mention_anchor(payload, "心理薯")
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000003"
+    assert out["via"] == "href"
+
+
+def test_plain_text_mention_is_not_anchored_and_leaves_evidence():
+    """job348 的那半篇:打了字、也点了下拉,正文里却只是一个 ``<span>``。
+
+    判 failed,并把当场 outerHTML 交出去 —— 这既是"死 @"的证据,也是下次认结构的样本。
+    """
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [_anchor_node("@心理薯", [
+        ("SPAN", "@心理薯", {"data-v-6726628e": ""}),
+    ])]}
+
+    out = select_mention_anchor(payload, "心理薯")
+
+    assert out["success"] is False
+    assert out["reason"] == "mention_not_anchored"
+    assert "@心理薯" in out["anchor_html"]
+    assert out["anchor_nodes"] == 1
+
+
+def test_anchor_absent_entirely_is_reported_with_zero_nodes():
+    """正文里连这段文字都找不到(被吃了/根本没落进去):同样不算 applied,但取证要能区分。"""
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    out = select_mention_anchor({"nodes": []}, "心理薯")
+
+    assert out["success"] is False
+    assert out["reason"] == "mention_not_anchored"
+    assert out["anchor_nodes"] == 0
+    assert out["anchor_html"] == ""
+
+
+def test_anchor_prefers_the_exact_name_over_a_longer_lookalike_in_the_same_body():
+    """同一篇正文里既 @ 了「人文薯」又 @ 了「人文薯官方」:两个 @ 的 userid 不能串。
+
+    后者的文案也含「人文薯」、长度也在窗口内,按枚举顺序先撞上它就会把**另一个号**的
+    userid 记成本次 @ 的身份 —— 回执从"记错名字"退化成"记错人",比不记还糟。
+    """
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [
+        _anchor_node("@人文薯官方", [
+            ("SPAN", "@人文薯官方", {"data-user-id": "fake-0001"})]),
+        _anchor_node("@人文薯", [
+            ("SPAN", "@人文薯", {"data-user-id": "000000000000000000000002"})]),
+    ]}
+
+    out = select_mention_anchor(payload, "人文薯")
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000002"
+
+
+def test_anchor_never_borrows_an_id_from_a_long_text_container():
+    """**防假阳性的那道闸**:id 必须来自"只装着这个 @"的元素。
+
+    正文段落本身可能带 ``data-id``(编辑器给每个 block 发 id 是常见做法)。若允许从它
+    身上取 id,一个纯文本的死 @ 会被判成 applied —— 那正是本次要修的病换了个位置复发。
+    """
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [_anchor_node("@心理薯", [
+        ("SPAN", "@心理薯", {}),
+        ("P", "示例里的蓝色纸船。 @人文薯 @心理薯", {"data-id": "block-7"}),
+    ])]}
+
+    out = select_mention_anchor(payload, "心理薯")
+
+    assert out["success"] is False
+    assert out["reason"] == "mention_not_anchored"
+
+
+# =============================================================================
+# 一之三、判据层:mention_panel_open(连续 @ 之间等上一个联想面板真正关掉)
+# =============================================================================
+#
+# DEBT #28:job348 里前两个 @ 成功、第三个报 ``mention_dropdown_not_shown``,采到的层
+# class 是 ``img-idx``(图序号角标)—— 说明那一刻 tippy 面板真的不在。疑前一次面板关闭
+# 未完就敲了下一个。修法是**回读性质本身**(面板还在不在),不是加一个更长的固定 sleep。
+
+
+def _panel(**kw):
+    base = {"id": "tippy-1", "cls": "", "display": "block", "visibility": "visible",
+            "opacity": "1", "w": 350.0, "h": 226.0, "text_len": 18}
+    base.update(kw)
+    return base
+
+
+def test_panel_open_when_a_visible_tippy_carries_candidates():
+    from app.browser.mention_dropdown import mention_panel_open
+
+    assert mention_panel_open({"panels": [_panel()]}) is True
+
+
+def test_panel_closed_for_hidden_empty_or_absent_layers():
+    """tippy 关闭有好几种形态(display:none / 透明 / 缩成 0 / 内容清空),都算关掉了。"""
+    from app.browser.mention_dropdown import mention_panel_open
+
+    assert mention_panel_open({"panels": []}) is False
+    assert mention_panel_open({"panels": [_panel(display="none")]}) is False
+    assert mention_panel_open({"panels": [_panel(visibility="hidden")]}) is False
+    assert mention_panel_open({"panels": [_panel(opacity="0")]}) is False
+    assert mention_panel_open({"panels": [_panel(w=0.0, h=0.0)]}) is False
+    assert mention_panel_open({"panels": [_panel(text_len=0)]}) is False
+    assert mention_panel_open(None) is False
+
+
+# =============================================================================
 # 二、纯函数:plan_mentions(长度闸)
 # =============================================================================
 
@@ -208,6 +396,18 @@ def test_plan_mentions_normalizes_at_sign_and_dedupes():
 # =============================================================================
 
 
+def _anchored(name):
+    """默认回读结果:这个 @ 真成了带 userid 的锚点(替身里的"一切正常")。"""
+    return {"nodes": [_anchor_node(f"@{name}", [
+        ("SPAN", f"@{name}", {"class": "mention", "data-user-id": f"uid-{name}"}),
+    ])]}
+
+
+def _plain_text(name):
+    """job348 的死 @:正文里只是一个纯文本 span。"""
+    return {"nodes": [_anchor_node(f"@{name}", [("SPAN", f"@{name}", {})])]}
+
+
 class _MentionEl:
     """正文框替身:inner_text 回读当前内容,bounding_box 给个正常视口内的框。"""
 
@@ -220,12 +420,22 @@ class _MentionEl:
     def bounding_box(self):
         return dict(_EDITOR_RECT)
 
+    def evaluate(self, js, arg=None):
+        """正文回读只走元素级 evaluate(锚在编辑器上,右侧预览面板的镜像根本进不来)。"""
+        assert "chain" in js, f"意料外的正文框 evaluate: {js[:60]}"
+        self._page.calls.append(("anchor", arg))
+        return self._page.anchors(arg)
+
 
 class _MentionPage:
-    def __init__(self, collect):
+    def __init__(self, collect, anchors=None, panels=None):
         self._collect = collect
+        self.anchors = anchors or _anchored
+        # 面板探测的应答序列:每次探测弹一个,**最后一个粘住**(默认恒「已关闭」)
+        self._panels = list(panels or [])
         self.body = "正文内容"
         self.keys = []
+        self.calls = []          # 按序记录 (类型, 参数),用来钉住时序
         self.content_el = _MentionEl(self)
         self.keyboard = self
 
@@ -235,6 +445,13 @@ class _MentionPage:
     def evaluate(self, js, arg=None):
         if "activeElement" in js:
             return True          # 焦点验证:替身里一律认为聚焦成功
+        # 采集 JS 的注释里也写着 tippy,故按返回结构的键名分派(它只在探测 JS 里出现)
+        if "panels" in js:
+            open_now = (self._panels.pop(0) if len(self._panels) > 1
+                        else (self._panels[0] if self._panels else False))
+            self.calls.append(("panel", open_now))
+            return {"panels": [_panel()] if open_now else []}
+        self.calls.append(("collect", arg))
         return self._collect(arg)
 
     def press(self, key):
@@ -259,16 +476,17 @@ class _MentionHuman:
 
     def type_text(self, _el, text, **_k):
         self.typed.append(text)
+        self.page.calls.append(("type", text))
         self.page.body += text   # 打进去的字要能被正文框回读看到
 
     def wait(self, *_a, **_k):
         return None
 
 
-def _run_step6b(collect, mentions, body="正文内容"):
+def _run_step6b(collect, mentions, body="正文内容", anchors=None, panels=None):
     from app.browser.atomic_tasks import XHSPublishAtomicTasks
 
-    page = _MentionPage(collect)
+    page = _MentionPage(collect, anchors=anchors, panels=panels)
     page.body = body
     tasks = XHSPublishAtomicTasks.__new__(XHSPublishAtomicTasks)
     tasks.page = page
@@ -281,14 +499,22 @@ def _run_step6b(collect, mentions, body="正文内容"):
 
 
 def test_step6b_applies_all_default_mentions():
-    """三薯全命中:逐个拟人点击,全部进 mentions_applied。"""
+    """三薯全命中:逐个拟人点击,全部进 mentions_applied,**每条带 userid**。
+
+    只记昵称的回执答不了"@ 的到底是谁"(平台有逐字同名的山寨号),userid 落库后
+    ``mentions_applied`` 才第一次是可核对的事实。
+    """
     def _collect(name):
         return {"layers": [_mention_layer([(name, True), ("别的号", False)])]}
 
     out, _page, human = _run_step6b(_collect, ["人文薯", "心理薯", "薯队长"])
 
     assert out["success"] is True
-    assert out["mentions_applied"] == ["人文薯", "心理薯", "薯队长"]
+    assert out["mentions_applied"] == [
+        {"name": "人文薯", "user_id": "uid-人文薯", "official": True},
+        {"name": "心理薯", "user_id": "uid-心理薯", "official": True},
+        {"name": "薯队长", "user_id": "uid-薯队长", "official": True},
+    ]
     assert out["mentions_failed"] == []
     assert len([c for c in human.clicks if "@ 选项" in c[1]]) == 3
     assert human.typed[-1] == " @薯队长"
@@ -304,9 +530,69 @@ def test_step6b_single_failure_blocks_neither_publish_nor_the_others():
     out, _page, _human = _run_step6b(_collect, ["人文薯", "心理薯", "薯队长"])
 
     assert out["success"] is True
-    assert out["mentions_applied"] == ["人文薯", "薯队长"]
+    assert [m["name"] for m in out["mentions_applied"]] == ["人文薯", "薯队长"]
     assert [f["mention"] for f in out["mentions_failed"]] == ["心理薯"]
     assert out["mentions_failed"][0]["reason"] == "mention_no_exact_match"
+
+
+def test_step6b_clicked_but_dead_mention_is_not_applied():
+    """**本次 P0**:点中了下拉项,正文里却只长出纯文本 —— 不算 applied,报 not_anchored。
+
+    job348 的实况:回执说 @ 上了「人文薯」「心理薯」,DOM 里只有前者是 ``<a data-user-id>``。
+    死 @ 不通知任何人、零流量,当成成功会让 @ 的效果实验无论正负都是错的。
+    """
+    def _collect(name):
+        return {"layers": [_mention_layer([(name, True)])]}
+
+    out, _page, human = _run_step6b(
+        _collect, ["人文薯", "心理薯", "薯队长"],
+        anchors=lambda n: _plain_text(n) if n == "心理薯" else _anchored(n),
+    )
+
+    assert out["success"] is True
+    assert [m["name"] for m in out["mentions_applied"]] == ["人文薯", "薯队长"]
+    dead = [f for f in out["mentions_failed"] if f["mention"] == "心理薯"]
+    assert dead and dead[0]["reason"] == "mention_not_anchored"
+    # 取证:当场 outerHTML 进回执 —— 编辑态结构没取证过,下次一看就知道它长什么样
+    assert "@心理薯" in dead[0]["anchor_html"]
+    # 死 @ **不回删**:检出为假阴性时盲删会啃掉正文(chip 是 atomic node,一下删一整块)
+    assert _page.keys.count("Backspace") == 0
+    # 后面那个照常 @,整步照常 success
+    assert len([c for c in human.clicks if "@ 选项" in c[1]]) == 3
+
+
+def test_step6b_waits_for_the_panel_to_close_before_typing_the_next_at():
+    """DEBT #28:两次 @ 之间等上一个联想面板**真正消失**再敲,而不是固定 sleep。
+
+    job348 第三个 @ 报 dropdown_not_shown、采到的层是图序号角标 —— 面板那一刻真不在,
+    疑前一次关闭未完就敲了下一个。
+    """
+    def _collect(name):
+        return {"layers": [_mention_layer([(name, True)])]}
+
+    # 第一次探测:面板还开着;第二次:关掉了。第二个 @ 必须等到"关掉了"之后才开敲。
+    out, page, _human = _run_step6b(
+        _collect, ["人文薯", "心理薯"], panels=[True, False],
+    )
+
+    assert out["success"] is True
+    kinds = [c for c in page.calls if c[0] in ("type", "panel")]
+    assert kinds[0] == ("type", " @人文薯")
+    assert kinds[1] == ("panel", True), "第一个 @ 处理完要先探面板"
+    assert kinds[2] == ("panel", False), "面板还开着就得接着等,不能直接敲下一个"
+    assert kinds[3] == ("type", " @心理薯")
+
+
+def test_wait_mention_panel_closed_gives_up_after_timeout():
+    """面板一直不消失(或探测判据失灵)也**只等到超时就放行** —— @ 绝不阻断发布。"""
+    from app.browser.atomic_tasks import XHSPublishAtomicTasks
+
+    page = _MentionPage(lambda _n: {"layers": []}, panels=[True])   # 面板永远开着
+    tasks = XHSPublishAtomicTasks.__new__(XHSPublishAtomicTasks)
+    tasks.page = page
+    tasks.human = _MentionHuman(page)
+
+    assert tasks._wait_mention_panel_closed(timeout=0.05) is False
 
 
 def test_step6b_rolls_back_the_typed_text_and_takes_evidence_first():
@@ -432,6 +718,25 @@ def test_manifest_documents_every_mention_failure_reason():
     assert "exception:" in doc, "自由文本兜底也要说"
 
 
+def test_manifest_declares_the_structured_mentions_applied():
+    """回执结构变更是**契约变更**:manifest 必须说清 applied 现在是带身份的对象数组。
+
+    调用方按 manifest 写渲染,把 ``[{name,user_id}]`` 当字符串数组渲染只会显示 ``[object
+    Object]``;更要紧的是**语义**变了 —— applied 从"我们相信它成功了"变成"正文里真有这个
+    锚点、id 在此",不说清楚就没人知道可以拿它去核对。
+    """
+    from app.http.publish_rest import MANIFEST_ENTRIES
+
+    status_entry = next(
+        e for e in MANIFEST_ENTRIES
+        if e["method"] == "GET" and e["path"] == "/api/publish-jobs/{job_id}"
+    )
+    doc = status_entry["returns"] + status_entry["notes"]
+
+    assert "user_id" in doc, "applied 里的 userid 必须在 manifest 里声明"
+    assert "mention_not_anchored" in doc
+
+
 def test_manifest_declares_the_mentions_request_field():
     """建任务端点必须声明 mentions 及其三态语义(省略 / 显式列表 / 显式空)。"""
     from app.http.publish_rest import MANIFEST_ENTRIES
@@ -481,7 +786,9 @@ def test_publish_note_runs_step6b_right_after_topics(monkeypatch):
 
         def step6b_add_mentions(self, mentions=None):
             order.append("mentions")
-            return {"success": True, "mentions_applied": list(mentions),
+            return {"success": True,
+                    "mentions_applied": [{"name": m, "user_id": f"uid-{m}",
+                                          "official": True} for m in mentions],
                     "mentions_failed": []}
 
         def step7_click_publish_and_wait(self, max_wait=30):
@@ -500,7 +807,8 @@ def test_publish_note_runs_step6b_right_after_topics(monkeypatch):
 
     assert out["success"] is True
     assert order == ["topics", "mentions", "publish"]
-    assert out["mentions_applied"] == ["人文薯", "心理薯"]
+    assert [m["name"] for m in out["mentions_applied"]] == ["人文薯", "心理薯"]
+    assert out["mentions_applied"][0]["user_id"] == "uid-人文薯"
     assert out["mentions_failed"] == []
 
 
@@ -523,7 +831,8 @@ def test_publish_once_echoes_mentions_requested_applied_failed(monkeypatch):
             return {
                 "success": True, "note_id": "n1", "note_url": "u1",
                 "topics_applied": [], "topics_failed": [],
-                "mentions_applied": ["人文薯"],
+                "mentions_applied": [{"name": "人文薯", "user_id": "5f85",
+                                      "official": True}],
                 "mentions_failed": [
                     {"mention": "心理薯", "reason": "mention_no_exact_match"}
                 ],
@@ -538,7 +847,9 @@ def test_publish_once_echoes_mentions_requested_applied_failed(monkeypatch):
                         mentions=["人文薯", "心理薯", "薯队长"])
 
     assert r.applied["mentions_requested"] == ["人文薯", "心理薯", "薯队长"]
-    assert r.applied["mentions_applied"] == ["人文薯"]
+    assert r.applied["mentions_applied"] == [
+        {"name": "人文薯", "user_id": "5f85", "official": True}
+    ]
     assert r.applied["mentions_failed"][0]["mention"] == "心理薯"
 
 
