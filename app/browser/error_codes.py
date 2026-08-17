@@ -543,6 +543,17 @@ ERROR_CODES: dict[str, dict[str, str]] = {
              "**只有这一支**才是「这个号 @ 不到」,换名字才有意义;0 选项空壳已被分流到 "
              "mention_dropdown_not_shown。同 no_exact_match。",
     ),
+    "mention_not_anchored": _e(
+        "点中了下拉项,正文里那个 @ 却没成为锚点——只是一串文字,不通知任何人、零流量",
+        "retry", "provisional",
+        note="**重试前不必换名字**:名字是对的(下拉里精确同名那条已经点到了),坏的是这一次"
+             "的落地。2026-08-17 job348 实证:同一篇里 @人文薯 是真锚点、@心理薯 是纯文本,"
+             "而回执两个都报成功——回执、正文文字、人眼三处都显示成功,只有 DOM 知道它是死的。"
+             "回执带 anchor_html(当场 outerHTML)与 anchor_nodes:后者 0 = 正文里连这段字都"
+             "没有(@ 整个没落进去),≥1 = 字在、但一层都没有 userid。**编辑态 DOM 结构尚未"
+             "取证**,判据是多形态兼容的,连报此码且 anchor_html 里明显是个 mention 实体时,"
+             "带 job_id 上报——那说明该补一种形态,不是平台坏了。",
+    ),
     "mention_body_limit_exceeded": _e(
         "正文+话题+@ 拼装后会超平台 1000 字硬上限,本个 @ 跳过",
         "fix_request", "high",
