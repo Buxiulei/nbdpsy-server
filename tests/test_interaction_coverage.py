@@ -11,7 +11,9 @@ self-interactions 手拼分母报数,已经两次拿指标视图当台账分母�
 3. **不进分母的笔记不能消失**:没 note_id / 非公开进 unschedulable,作者号已退出矩阵的
    进顶层 unowned_notes —— 悄悄吞掉就会让运营数不清平台上的卡片去哪了,进而不信整张表;
 4. **totals 的完成率按格子重算不是按各号完成率求平均** —— 平均会让 7 篇的新号和 70 篇的
-   主力号一样重,报出来的矩阵完成率和实际欠账量对不上。
+   主力号一样重,报出来的矩阵完成率和实际欠账量对不上;
+5. **分母为 0 时完成率是 null,不是 100.0 也不是 0.0**:两个方向都是谎(100.0 让新号顶在
+   榜首、0.0 让新号和欠账号长得一样),只有 null 拒绝回答;分辨这两种情形靠 combos_total。
 """
 
 from datetime import datetime, timedelta
@@ -132,11 +134,14 @@ async def test_completion_arithmetic(tmp_path, monkeypatch):
         assert body["generated_at"] and body["note"]
 
 
-async def test_account_without_public_notes_is_full(tmp_path, monkeypatch):
-    """没有公开笔记的号 = 没有应做的活 = 没有欠账(100.0)。
+async def test_account_without_public_notes_has_null_completion(tmp_path, monkeypatch):
+    """没有公开笔记的号:完成率是 **null**,不是 100.0 也不是 0.0。
 
-    给 0.0 会让"这个号还没发过公开笔记"在看板上长得和"一格都没做"一模一样,
-    而这两件事的运营动作完全相反。
+    两个方向的谎都试过了:0.0 会让"这个号还没发过公开笔记"和"一格都没做"在看板上长得
+    一模一样(运营动作完全相反);100.0 则让新号顶在完成率榜首,读起来是"这个号最好
+    不用管"——生产 2026-08-17 号13 就是这么差点被报进老板表格第一行的。
+    只有 null 不在这条轴上,因为它拒绝回答;要分辨"没活可做"还是"有活没做",
+    读同一行的 combos_total。
     """
     async with rest_client(tmp_path, monkeypatch) as c:
         _acc_a, acc_b, _acc_c = await _seed_pool()
@@ -145,7 +150,35 @@ async def test_account_without_public_notes_is_full(tmp_path, monkeypatch):
 
         row = _row(body, acc_b)
         assert (row["combos_total"], row["combos_covered"]) == (0, 0)
-        assert row["completion_pct"] == 100.0
+        assert row["completion_pct"] is None
+
+
+async def test_combos_total_separates_no_work_from_work_undone(tmp_path, monkeypatch):
+    """completion_pct=null 的两种读法靠 combos_total 分开,这一列必须在响应里。
+
+    null + combos_total=0 = 没活可做(新号);有活没做则 combos_total>0 且完成率是个真数。
+    没有这一列的话 null 就成了纯粹的信息丢失。
+    """
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc_a, acc_b, _acc_c = await _seed_pool()
+        await _seed_note(acc_a, "n1")  # 甲有活没做
+
+        body = (await c.get(_PATH, headers=bearer(ADMIN_KEY))).json()
+
+        busy, idle = _row(body, acc_a), _row(body, acc_b)
+        assert (busy["combos_total"], busy["completion_pct"]) == (2, 0.0)
+        assert (idle["combos_total"], idle["completion_pct"]) == (0, None)
+
+
+async def test_totals_completion_is_null_when_matrix_has_no_work(tmp_path, monkeypatch):
+    """全池一篇公开笔记都没有时,矩阵完成率同样是 null —— 不是"矩阵 100% 达标"。"""
+    async with rest_client(tmp_path, monkeypatch) as c:
+        await _seed_pool()
+
+        body = (await c.get(_PATH, headers=bearer(ADMIN_KEY))).json()
+
+        assert body["totals"]["combos_total"] == 0
+        assert body["totals"]["completion_pct"] is None
 
 
 async def test_totals_recomputed_by_combo_not_averaged(tmp_path, monkeypatch):
@@ -162,7 +195,7 @@ async def test_totals_recomputed_by_combo_not_averaged(tmp_path, monkeypatch):
 
         assert _row(body, acc_a)["completion_pct"] == 100.0
         assert _row(body, acc_b)["completion_pct"] == 0.0
-        assert _row(body, acc_c)["completion_pct"] == 100.0  # 没笔记
+        assert _row(body, acc_c)["completion_pct"] is None  # 没笔记 = 算不出来
         assert body["totals"]["combos_total"] == 8
         assert body["totals"]["combos_covered"] == 2
         assert body["totals"]["completion_pct"] == 25.0

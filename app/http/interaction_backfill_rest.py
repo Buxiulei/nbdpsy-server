@@ -37,11 +37,14 @@ MANIFEST_ENTRIES = [
             "actor_account_id": "body,int|None(scope=newcomer 必填:**去互动**的那个新号)",
             "limit": "body,int|None(本轮最多做几篇;只能往小压,超过单轮上限按上限算)",
         },
-        "returns": '{job_id, actor_account_id, status:"queued", suppressed_notes:[note_id]} '
+        "returns": '{job_id, actor_account_id, status:"queued", suppressed_notes:[note_id], '
+                   'locate_gap_notes:[note_id]} '
                    '—— 挑不出可做的活时 job_id=null、status="skipped" 并附 reason(不建任务)。'
-                   'suppressed_notes = 被**笔记熔断**永久移出候选的篇(见 notes),'
-                   '**这是要人去核实的清单**,不是错误;里面既可能是被平台屏蔽的,'
-                   '也可能是在主页里排太靠后翻不到的,系统区分不了',
+                   '两个篇目清单都是"多个号在发布者主页翻不到它",但**是两类事**:'
+                   'suppressed_notes = 翻不到**且曝光也异常低**,已被熔断永久移出候选,'
+                   '**这是要人去平台核实的清单**(不是错误);'
+                   'locate_gap_notes = 翻不到但**曝光正常**(访客看得见),疑我方主页翻页'
+                   '深度不够,**照常派单不熔断**,列出来只为让这类篇不静默积累',
         "errors": "403=非管理员;422=scope 非法或 scope 与必填 id 不匹配;"
                   "429=运营者未完成任务配额已满",
         "notes": "异步契约:起后台浏览器(headed 真屏)在**一次会话里**逐篇进笔记详情点赞 + 收藏;"
@@ -71,11 +74,18 @@ MANIFEST_ENTRIES = [
                  "(那一轮只做 1 篇),成功即自动复位。②**笔记熔断** —— 一篇被 ≥"
                  f"INTERACTION_NOTE_BREAKER_ACTORS(默认 {settings.INTERACTION_NOTE_BREAKER_ACTORS})"
                  "个**有资格**(valid 且未被 ① 熔断)的不同号在**发布者主页里翻不到**它,"
-                 "即**永久**移出候选并出现在 suppressed_notes 里。⚠️ 翻不到有两种成因、台账区分不了:"
-                 "被平台屏蔽/限流(实据:三篇 views=0 的笔记被全部 9 个号报找不到),或它在主页里"
-                 "排得太靠后、超出了定位的滚动预算。两种情况下继续每轮重试都同样徒劳,所以一律停调度,"
-                 "**成因交给人判**:请人工去平台看那几篇还在不在、在主页第几屏;确认它又该补了之后,"
-                 "删掉 note_interactions 里该 note_id 的 error 行即可重新入池(系统不自动恢复)。",
+                 "**且它的曝光低于 "
+                 f"INTERACTION_NOTE_BREAKER_MIN_VIEWS(默认 "
+                 f"{settings.INTERACTION_NOTE_BREAKER_MIN_VIEWS})**,才**永久**移出候选并"
+                 "出现在 suppressed_notes 里。⚠️ **曝光那道判据是 2026-08-17 加的,别当成冗余**:"
+                 "「翻不到」只能说明**我们**在有限翻页里没找到,不能说明访客看不到 —— 实测按"
+                 "①单判据达阈值的 10 篇里有四篇阅 520/316/222/147(且多是 2024-2026 年初的老"
+                 "笔记,躺在主页列表深处),而真静默失败的指纹是阅 0-8,差两个数量级。"
+                 "所以现在:**曝光低 → 熔断**,与「访客也看不到」一致,请人工去平台看那几篇"
+                 "还在不在;**曝光正常 → 不熔断、照常派单**,只列进 locate_gap_notes 报数,"
+                 "缺口在我方翻页深度、不需要运营处理(这类篇在被修好前会持续失败并占用配额,"
+                 "数量异常增长时请反馈)。确认某篇又该补了之后,删掉 note_interactions 里该 "
+                 "note_id 的 error 行即可重新入池(熔断**不自动恢复**)。",
     },
     {
         "method": "GET", "path": "/api/interaction-backfills/{job_id}",
@@ -157,8 +167,10 @@ async def start_interaction_backfill_endpoint(
         "actor_account_id": result["actor_account_id"],
         "status": "queued" if result["job_id"] else "skipped",
         "reason": result["reason"],
-        # 被笔记熔断永久移出候选的篇:成因只能人判,不露出来就没人会去核实
+        # 被笔记熔断永久移出候选的篇(翻不到且曝光也异常低):不露出来就没人会去平台核实
         "suppressed_notes": result["suppressed_notes"],
+        # 翻不到但曝光正常的篇:照常派单,列出来只为让"我方翻页深度不够"不静默积累
+        "locate_gap_notes": result["locate_gap_notes"],
     }
 
 

@@ -116,10 +116,11 @@ class InteractionBackfillScheduler:
         logger.info(
             f"[interaction_backfill_scheduler] 已登记续跑补量:actor={actor} "
             f"本轮候选 {len(plan['targets'])} 篇,"
-            # 被笔记熔断踢掉的篇:多个号都在主页里翻不到它,成因(平台屏蔽 / 排太靠后)
-            # 只能人判。自动续跑是这个功能的主路径,不在这条日志里露出来,就没人会发现
-            # 系统已经安静地不再调度它们了。
-            f"熔断 {len(plan['suppressed_notes'])} 篇"
+            # 两类"多个号都翻不到"的篇分开报。自动续跑是这个功能的主路径,不在这条日志里
+            # 露出来就没人会发现:熔断那批系统已经安静地不再调度了(需人工去平台核实),
+            # 曝光正常那批则会安静地一直失败(缺口在我方翻页深度,DEBT #3 同族)。
+            f"熔断 {len(plan['suppressed_notes'])} 篇,"
+            f"翻不到但曝光正常 {len(plan['locate_gap_notes'])} 篇"
         )
         return 1
 
