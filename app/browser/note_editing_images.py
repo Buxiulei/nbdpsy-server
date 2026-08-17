@@ -732,7 +732,12 @@ def _first_token(text: str) -> str:
     """卡文案的**序号 token**。三处按序号认卡(``_pick_card`` / ``_ordinals`` /
     ``_verify_close_hit``)一律走这里,不各写各的。
 
-    hover 显形会把容器 innerText 从 '2' 变成 '2\n编辑'(平台事实,ea4d12d 因它翻车)。
+    hover 显形会把容器 innerText 从 '2' 变成 '2\n编辑'。**这条有生产实证**:号 1 的
+    job e93160ed(2026-08-03)删第 2 张图,reason 原文
+    ``close_point_mismatch: 落点 (1002,139) 上是 tag='path' class='' 所属图容器文案='2\n编辑'``
+    —— 落点复核走到了最后一关,``on_close_btn`` 过了、卡片也 closest 到了,挂在当时还是
+    全等的文案比对上('2\n编辑' != '2')。ea4d12d 之后这一支已免疫。
+
     ea4d12d 只把首 token 口径补给了后两处,``_pick_card`` 漏网 —— 它的发作条件是
     "带着上一次 hover 态再认一次卡",而定位类失败从不重试,这条路生产上一次都没走到过;
     删除按钮落点一改准(交集锚点),点击真打出去,``_REMOVE_ATTEMPTS`` 的重试才第一次
