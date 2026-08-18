@@ -570,6 +570,107 @@ def test_apply_content_edit_clears_before_typing():
     assert human.kinds("key") == [("key", "Control+a"), ("key", "Backspace")]
 
 
+# ---- 制表符 = Tab 键 = 焦点跳出正文框(RCA 2026-08-17,与遮罩坑叠加不是替代) ----
+
+
+@pytest.mark.unit
+def test_apply_content_edit_strips_tabs_before_typing():
+    """核心修复:平台段落分隔 ``\\n\\n\\t\\n\\n`` 里的制表符**打字前就被清掉**。
+
+    08-17 全部 20 个编辑单按制表符数 100% 分离、零例外:制表 23/18/17/12 的 4 单真失败,
+    制表 0 的 16 单一个真失败都没有。``\\t`` 在 tiptap 里是 Tab = 跳到下一个可聚焦元素,
+    焦点当场离开正文框,后面的字全落在别处。
+
+    断言落在"敲进去的是什么"上(不是"清洗函数返回什么"):真正会伤人的是敲下去那一下。
+    """
+    target = "上段\n\n\t\n\n下段"
+    cleaned = "上段\n\n \n\n下段"
+    page = FakePage(boxes=[_box()], bodies=["旧正文", "", cleaned])
+    human = FakeHuman()
+
+    result = ne.apply_content_edit(page, human, target)
+
+    typed = [c[1] for c in human.kinds("type")]
+    assert typed and all("\t" not in t for t in typed), "制表符必须在打字前就没了"
+    assert typed[0] == cleaned, "换行一个都不许误伤(段落结构是正文语义)"
+    assert result["status"] == "done"
+
+
+@pytest.mark.unit
+def test_content_length_gate_measures_the_cleaned_text_on_both_sides():
+    """长度闸两边**同一把尺子**:新正文与原文都按清洗后的长度比。
+
+    清洗只减不增,所以它撑不破闸;但两边口径必须一致 —— 拿"带制表符的原文"当上界、
+    "清洗后的新文"当被测,等于偷偷放宽,那是判据被自己的实现细节污染。
+    """
+    # 原文平台现读 1000 字符,其中 50 个 CRLF —— 清洗后只有 950 字。
+    # 拿**未清洗的 1000** 当上界(旧尺子)会放行 980;拿**清洗后的 950** 当上界才拦得住。
+    body_before = "原" * 900 + "\r\n" * 50
+    assert len(body_before) == 1000
+    new_content = "新" * 980
+
+    page = FakePage(boxes=[_box()], bodies=[body_before, "", ""])
+    result = ne.apply_content_edit(page, FakeHuman(), new_content)
+
+    assert result["status"] == "error", "两边同尺子时 980 > 950,必须拦"
+    assert result["reason"].startswith("content_too_long_for_note")
+    assert "950" in result["reason"], f"上界口径要如实写进 reason:{result['reason']}"
+
+    # 清洗后仍在上界内的照常放行(闸不是一刀切,拦的只是真变长)
+    ok_content = "新" * 940
+    page2 = FakePage(boxes=[_box()], bodies=[body_before, "", ok_content])
+    assert ne.apply_content_edit(page2, FakeHuman(), ok_content)["status"] == "done"
+
+
+@pytest.mark.unit
+def test_tab_in_content_would_have_moved_focus_out_of_the_editor():
+    """缺陷现场回放:假页面按真语义处理 ``\\t``(敲一下焦点就飞),清洗后不再触发。
+
+    这是给上面那条装牙 —— 光断言"没有 \\t 被敲"还只是形式判据,这里让假件按**真页面的
+    Tab 语义**行事:焦点一飞,后续读回就对不上目标,整步判败。清洗到位则全绿。
+    """
+
+    class _TabAwarePage(FakePage):
+        """敲到 ``\\t`` 就把焦点踢出正文框,此后打进来的字一律丢弃(落在别处了)。"""
+
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.editor_text = ""
+            self.focus_in_editor = True
+
+        def accept_typing(self, text):
+            for ch in text:
+                if ch == "\t":
+                    self.focus_in_editor = False        # Tab:焦点跳到下一个可聚焦元素
+                elif self.focus_in_editor:
+                    self.editor_text += ch
+
+        def evaluate(self, js, arg=None):
+            if js is ne._BODY_READ_JS:
+                self.reads.append("body")
+                return self.editor_text
+            return super().evaluate(js, arg)
+
+    class _TypingHuman(FakeHuman):
+        def __init__(self, page):
+            super().__init__()
+            self.page = page
+
+        def type_text(self, target, text, **kw):
+            super().type_text(target, text, **kw)
+            self.page.accept_typing(text)
+
+    page = _TabAwarePage(boxes=[_box()])
+    page.editor_text = ""                                # 清空阶段的读回:一开始就是空
+    human = _TypingHuman(page)
+
+    result = ne.apply_content_edit(page, human, "上段\n\n\t\n\n下段")
+
+    assert result["status"] == "done", f"清洗到位就不该触发 Tab:{result.get('reason')}"
+    assert page.focus_in_editor is True, "焦点必须还在正文框里"
+    assert page.editor_text == "上段\n\n \n\n下段"
+
+
 # ---- 正文步与补话题步共用同一个聚焦入口(2026-08-16/17 生产实证:两条路都中招) ----
 
 

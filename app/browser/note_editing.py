@@ -35,6 +35,7 @@ from app.browser.atomic_tasks import (
     XHS_MAX_TOPICS,
     topic_failure_detail,
 )
+from app.browser.sync_human_actions import sanitize_typing_text
 from app.browser.text_formatter import get_display_length
 from app.browser.topic_dropdown import (
     COLLECT_LAYERS_JS,
@@ -612,6 +613,14 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     # 闸**之前** —— 闸量的就是真正注入的那份文本;读回全等比对也对这份归一后的文本比。
     new_content = normalize_topic_separators(new_content)
 
+    # 控制字符清洗,**打字前、长度闸前**做(RCA 2026-08-17):平台回读正文的段落分隔实际
+    # 形态是 ``\n\n\t\n\n``(带制表符),调用方改用平台现读当基底就把它带了回来;而 ``\t``
+    # 在 tiptap 里是 Tab = 跳到下一个可聚焦元素,敲下去焦点当场离开正文框,后面的字全落在
+    # 别处。08-17 真号 20 单按制表符数 100% 分离:制表 23/18/17/12 的 4 单全败,制表 0 的
+    # 16 单一个真失败都没有。清洗口径与打字层兜底**共用同一个函数**(见 sanitize_typing_text),
+    # 两边各写一份迟早漂移成"拿两把尺子量"。
+    new_content = sanitize_typing_text(new_content)
+
     # 长度闸,**动手之前判**(判据先于破坏):不合格就零点击、零清空,笔记原样未动。
     # 放在这里而不是 REST 层,是因为判据要用**这篇的原文长度**,REST 拿不到(台账里的
     # content_text 是压平文本,长度口径也未必与编辑器 innerText 一致,不能拿来当判据)。
@@ -625,13 +634,19 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     #
     # ``body_before`` 读不回来(None)时 L0 记 0 → 闸退到 900,**fail-closed**:读不到原文
     # 就没有放宽的依据,宁可拒收让调用方重试,也不拿一个猜的上限去做全量覆盖提交。
-    length_limit = max(XHS_MAX_BODY_LENGTH, len(body_before or ""))
+    #
+    # L0 也按**清洗后**算(2026-08-17):新正文已经清洗过,拿"带制表符的原文"当上界就是
+    # 两边两把尺子 —— 平台现读里那 50 个 CRLF 会白送 50 字额度。清洗只减不增,所以这只会
+    # 让闸更严不会更松;代价是**存量笔记里控制字符越多、可写回的余量越小**(下界 900 仍在,
+    # 900 字以内的编辑不受影响)。
+    original_length = len(sanitize_typing_text(body_before or ""))
+    length_limit = max(XHS_MAX_BODY_LENGTH, original_length)
     if len(new_content) > length_limit:
         return {
             "status": "error",
             "reason": (
                 f"content_too_long_for_note: 新正文 {len(new_content)} 字超过该笔记允许上限 "
-                f"max({XHS_MAX_BODY_LENGTH}, 原 {len(body_before or '')} 字)"
+                f"max({XHS_MAX_BODY_LENGTH}, 原 {original_length} 字)"
             ),
             "body_before": body_before,
             "topics_dropped": topics_dropped,
