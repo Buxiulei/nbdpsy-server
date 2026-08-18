@@ -265,6 +265,38 @@ CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 
 CHANGELOG_ENTRIES = [
     {
+        "date": "2026-08-18",
+        "title": "补话题聚焦正文框三修:先挪开鼠标去遮罩 + 点前复核落点 + 换点/再滚重试",
+        "kind": "fix",
+        "summary": "2026-08-16/17 生产回执定的案:编辑笔记时点正文框,落点被**图片预览区的"
+                   "hover 遮罩**接管(``point_element_chain`` 一路是 ``div.mask hover-mask < "
+                   "div.img-container < … < div.img-preview-area``),焦点没进编辑器,后续打字"
+                   "全部落空。绑定证据:**同传 content+topics 时 24% 概率话题全灭**(6/21 单)"
+                   "—— 上一步操作结束时鼠标停在图片区把遮罩顶了出来;单独传 topics 无前置动作、"
+                   "鼠标不在图片区,100% 成功。同批回执还钉死第二条成因:矮视口(号6 794 / "
+                   "号2 882)下正文框被推到 ``y=-173``,而 ``scrolled_into_view`` 同时是 "
+                   "``true`` —— 滚动动作执行了、元素仍在视口外,判据只看「死中心点在不在视口"
+                   "里」,典型的**做了动作就当动作生效**。三修:①任何要点正文框的步骤之前先把"
+                   "鼠标拟人移到中性位置(标题框/视口空白带)让遮罩消失,并**回读**确认真的没了"
+                   "(读不出记「不知道」,绝不当成「没有遮罩」);②点之前用 ``elementFromPoint`` "
+                   "复核落点身上是不是编辑器,不是就**换点**(可见区带内一串候选)、再不行**再滚"
+                   "一格**把探出视口的那截拉回来,而不是像以前那样一个点定生死、点空即判败;"
+                   "③复核不过或读不出一律**不点**(不确定就不点),全部候选都过不了才判 "
+                   "``content_box_focus_failed``。",
+        "endpoints": [
+            "/api/accounts/{account_id}/note-components",
+            "/api/note-components/{job_id}",
+        ],
+        "notes": "``content_box_focus_failed`` 的失败条目里**新增三组取证字段**,反馈缺陷时"
+                 "请一并带回:``focus_candidates``(每个候选落点的 ``{point, inside, chain, "
+                 "clicked}`` —— 一眼看出被谁挡住、以及到底点没点)、``hover_masks_before`` / "
+                 "``hover_masks_after`` / ``hover_mask_rects``(挪鼠标前后显形的遮罩数与矩形,"
+                 "``None`` 表示**读不出**而不是 0)、``mouse_parked_at``(鼠标挪到了哪)。"
+                 "与 ``point_element_chain`` / ``point_inside_editor`` 同属**临时诊断字段**,"
+                 "同一条保质期纪律:遮罩这条候选被真号数据坐实/排除即撤。补话题步的最坏耗时"
+                 "上限不变(候选复核是只读探测,不额外发点击;真点下去的次数封顶 4 次)。",
+    },
+    {
         "date": "2026-08-17",
         "title": "⚠️ 回执结构变更:mentions_applied 改成带 userid 的对象数组,且只认真锚点",
         "kind": "breaking",

@@ -779,8 +779,15 @@ _BODY_FOCUS_JS = r"""() => {
     return !!(ae.closest && ae.closest("[contenteditable='true']"));
 }"""
 
-# 聚焦正文框的尝试次数(与 atomic_tasks step6 同为 2)
-_FOCUS_TRIES = 2
+# 聚焦正文框的尝试次数。原为 2(与 atomic_tasks step6 同),2026-08-18 加到 3:每轮之间
+# 现在有"再滚一格"这个**真会改变几何**的动作(见 _nudge_editor_into_view),旧代码每轮做
+# 的事完全一样、重试纯属复读,加轮数没意义;现在多一轮就多一次把正文框拉进视口的机会。
+_FOCUS_TRIES = 3
+
+# 一次聚焦调用里**真点下去**的次数上限。落点复核不过的候选一次都不点(只读探测不花点击),
+# 所以这个闸管的是"复核过了、点了却没聚上焦"那类:小红书对短时高频点击有风控,宁可判败
+# 让编排层重试,也不在同一个框上连点十几下。
+_FOCUS_MAX_CLICKS = 4
 
 
 # 聚焦失败取证(RCA 2026-08-09 号6播客):补话题第一步就报 ``content_box_focus_failed`` 时,
@@ -844,6 +851,136 @@ def _focus_forensics(page, point: tuple[float, float] | None) -> dict:
         return {"probe_error": str(exc)[:120]}
 
 
+# ── 图片区 hover 遮罩:只读探测 + 中性停靠(RCA 2026-08-16/17 生产实证)──
+#
+# 生产失败回执把成因指得很死:``point_element_chain = "div.mask hover-mask <
+# div.img-container < … < div.img-preview-area"``、``active_tag="body"``。**上一步操作
+# 结束时鼠标停在图片区**,该区的 hover 遮罩显形、盖住正文框落点,点击被它接管,焦点没进
+# 编辑器,后续打字全部落空。绑定证据:同传 content+topics 时 24% 概率话题全灭(6/21 单),
+# 而单独传 topics 无前置动作、鼠标不在图片区,100% 成功。
+#
+# 修法是**把鼠标挪到中性位置让遮罩自己消失**,而不是绕着遮罩找落点(遮罩在生产几何下盖满
+# 正文框可见区,绕不开)。挪完必须**回读**确认它真的消失了 —— "做了动作就当动作生效"正是
+# 这个缺陷的另一半(见 _scroll_into_view 与 scrolled_into_view 那笔账)。
+#
+# 探测只读:数遮罩、取矩形、顺带把视口尺寸带回来(中性停靠位算得着)。判"显形"要连
+# display/visibility/opacity 一起看 —— hover 遮罩常年在 DOM 里,靠样式收起来。
+_HOVER_MASK_JS = r"""() => {
+    // hover-mask probe:图片区悬停遮罩(生产链 div.mask hover-mask < div.img-container)
+    const sels = ".hover-mask, .img-preview-area .mask";
+    const rects = [];
+    for (const el of document.querySelectorAll(sels)) {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden') continue;
+        if (parseFloat(st.opacity || '1') === 0) continue;
+        rects.push({x: Math.round(r.x), y: Math.round(r.y),
+                    w: Math.round(r.width), h: Math.round(r.height)});
+        if (rects.length >= 12) break;      // 取证有硬上限,不把整页 DOM 拖进回执
+    }
+    return {visible: rects.length, rects: rects,
+            iw: window.innerWidth, ih: window.innerHeight};
+}"""
+
+# 回执里最多留几个遮罩矩形(临时取证的长度纪律,同 point_element_chain 的 300 字上限)
+_HOVER_MASK_RECT_CAP = 3
+
+
+def _read_hover_masks(page) -> dict | None:
+    """只读回当前显形的图片区悬停遮罩;**读不出返回 None(= 不知道,不是"没有")**。
+
+    调用方必须把 None 当"不知道"处理:回执里写 None + probe_error,绝不当成 0 个遮罩
+    然后照旧盲点 —— 数据缺失时给结论正是这条产品线反复付学费的地方。
+    """
+    try:
+        data = page.evaluate(_HOVER_MASK_JS)
+    except Exception as exc:  # noqa: BLE001 — 探测绝不制造新异常
+        logger.warning(f"[note_editing] 悬停遮罩探测失败: {str(exc)[:120]}")
+        return None
+    if not isinstance(data, dict) or "visible" not in data:
+        return None
+    return data
+
+
+def _rect_contains(rect: dict, point: tuple[float, float]) -> bool:
+    x, y = point
+    return (rect["x"] <= x <= rect["x"] + rect["w"]
+            and rect["y"] <= y <= rect["y"] + rect["h"])
+
+
+def _neutral_park_point(page, view: dict) -> tuple[float, float] | None:
+    """鼠标的中性停靠位:优先标题输入框,否则视口左侧空白带;都不成立返回 None。
+
+    停靠位**自己不能压在遮罩上**(停到另一张图上等于没挪),所以两个候选都要过一遍遮罩
+    矩形。返回 None 时调用方如实上报"没找到中性位",不硬挑一个坐标去 hover。
+    """
+    rects = view.get("rects") or []
+    box = _locate(page, [_TITLE_INPUT])
+    if box and _point_in_viewport(box):
+        point = _click_point(box)
+        if not any(_rect_contains(r, point) for r in rects):
+            return point
+    iw, ih = view.get("iw"), view.get("ih")
+    if not iw or not ih:
+        return None
+    point = (iw * 0.02, ih * 0.5)          # 视口左侧空白带(正文区从 x=442 才开始)
+    return None if any(_rect_contains(r, point) for r in rects) else point
+
+
+def _park_mouse_off_masks(page, human) -> dict:
+    """点正文框**之前**把鼠标挪到中性位置让图片区 hover 遮罩消失,并**回读确认**。
+
+    返回的是要挂进失败回执的取证片段(全部带 ``hover_mask_`` / ``mouse_parked_`` 前缀,
+    与聚焦取证的键不打架):
+
+    - ``hover_masks_before`` / ``hover_masks_after``:挪之前/之后显形的遮罩数,``None``
+      表示**读不出**(不知道),``hover_mask_probe_error`` 说明为什么;
+    - ``mouse_parked_at``:真挪到了哪(没挪就没有这个键);
+    - ``hover_mask_rects``:还在的遮罩矩形(封顶 ``_HOVER_MASK_RECT_CAP`` 个)。
+
+    这里**不判成败**:遮罩挪不掉不代表这次聚焦一定失败(遮罩可能压根不在落点上),真正
+    的闸是后面的落点复核。本函数只负责"尽力挪 + 如实回读",不许把"挪过了"当成"消失了"。
+    """
+    view = _read_hover_masks(page)
+    if view is None:
+        logger.warning("[note_editing] 悬停遮罩读不出 —— 不当作「没有遮罩」,交给落点复核把关")
+        return {"hover_masks_before": None, "hover_masks_after": None,
+                "hover_mask_probe_error": "hover_mask_probe_unreadable"}
+    if not view["visible"]:
+        return {"hover_masks_before": 0, "hover_masks_after": 0}
+    point = _neutral_park_point(page, view)
+    if point is None:
+        logger.warning("[note_editing] 有悬停遮罩但找不到中性停靠位,不硬挑坐标")
+        return {"hover_masks_before": view["visible"],
+                "hover_masks_after": view["visible"],
+                "hover_mask_rects": view["rects"][:_HOVER_MASK_RECT_CAP],
+                "hover_mask_probe_error": "no_neutral_park_point"}
+    human.hover(point, reason="鼠标移到中性位置(让图片区悬停遮罩消失)")
+    human.wait(0.3, 0.6, context="等悬停遮罩消退")
+    after = _park_readback(page, view, point)
+    if after["hover_masks_after"] != 0:
+        logger.warning(
+            f"[note_editing] 鼠标已挪到 {point} 但遮罩仍在/读不出:"
+            f"{after['hover_masks_after']} 个 —— 落点复核继续把关"
+        )
+    return after
+
+
+def _park_readback(page, before: dict, point: tuple[float, float]) -> dict:
+    """挪完鼠标的回读:遮罩到底还在不在(读不出记 None,不记 0)。"""
+    after = _read_hover_masks(page)
+    out = {
+        "hover_masks_before": before["visible"],
+        "hover_masks_after": None if after is None else after["visible"],
+        "mouse_parked_at": [round(point[0]), round(point[1])],
+        "hover_mask_rects": (after or before)["rects"][:_HOVER_MASK_RECT_CAP],
+    }
+    if after is None:
+        out["hover_mask_probe_error"] = "hover_mask_readback_unreadable"
+    return out
+
+
 # 聚焦落点在正文框**可见区带**里的相对高度:0.33 = 偏上三分之一(见 ``_focus_click_point``)
 _FOCUS_BAND_RATIO = 0.33
 
@@ -869,8 +1006,59 @@ def _focus_click_point(box: dict) -> tuple[float, float]:
     return box["x"] + box["w"] * 0.5, cy
 
 
+# 备选落点在**可见区带**里的相对位置 (x, y)。首选沿用 ``_focus_click_point``(偏上带),
+# 其余是它被挡住时的换点顺序:先往下挪(躲开压在上半屏的图片预览区),再左右挪(躲开贴着
+# 中线的浮层),最后贴近带底(躲开顶栏)。**落点在框内哪个位置没有语义**(聚上焦后紧跟
+# Control+End 把光标移到末尾),所以这几个点等效,可以纯按几何安全性排。
+_FOCUS_CANDIDATE_RATIOS = ((0.5, 0.62), (0.28, 0.45), (0.72, 0.45), (0.5, 0.88))
+
+# 失败回执里最多留几条候选点复核明细(临时取证的硬上限,同 _HOVER_MASK_RECT_CAP)
+_FOCUS_CANDIDATE_LOG_CAP = 8
+
+# 可见区带的边长下限(px):比这还窄就算不出可信落点(同 _intersection_anchor 的 min_side
+# 纪律 —— 交集退化时**绝不回落**到几何中心,那等于把奇点请回来)。
+_FOCUS_MIN_BAND = 8.0
+
+
+def _focus_click_candidates(box: dict) -> list[tuple[float, float]]:
+    """正文框矩形 → **一串**候选落点(首选 + 换点重试序列)。
+
+    只在矩形与视口的**交集**里取点(``_intersection_anchor`` 的交集中心思路,这里是同一
+    条纪律的正文框版):落点在视口外时 ``mouse.move`` 会被夹到视口边缘,点击静默落到别处。
+    交集窄到 ``_FOCUS_MIN_BAND`` 以下 → 返回空列表(**算不出可信落点就一个都不给**,由
+    调用方去滚动改几何,而不是硬点一个)。
+    """
+    visible_top = max(box["y"], 0.0)
+    visible_bottom = min(box["y"] + box["h"], box["ih"])
+    band_h = visible_bottom - visible_top
+    if band_h < _FOCUS_MIN_BAND or box["w"] < _FOCUS_MIN_BAND:
+        return []
+    return [_focus_click_point(box)] + [
+        (box["x"] + box["w"] * rx, visible_top + band_h * ry)
+        for rx, ry in _FOCUS_CANDIDATE_RATIOS
+    ]
+
+
+def _nudge_editor_into_view(page, human, box: dict) -> dict | None:
+    """正文框上/下探出视口时,朝把它拉回来的方向**再滚一格**,返回重新取的矩形。
+
+    这是对 ``scrolled_into_view=true`` 与 ``y=-173`` 同时出现在同一份回执里那件事的直接
+    修:``_scroll_into_view`` 的判据是"**落点**在不在视口内",正文框上沿探出 173px 时死
+    中心仍在视口里,于是它一次都不滚就报告"滚好了"——做了(其实没做)动作就当动作生效。
+    落点复核不过时再走这里,把探出去的那截真拉回来。
+
+    整块已在视口内 → 原样返回(没什么可挪的,不做无谓滚动);滚完读不到矩形 → None
+    (交回调用方按"定位不到"处理,不假装还拿着旧几何)。
+    """
+    if box["y"] >= 0 and box["y"] + box["h"] <= box["ih"]:
+        return box
+    human.scroll("up" if box["y"] < 0 else "down")
+    human.wait(0.3, 0.7, context="微调正文框在视口里的位置")
+    return _locate(page, [_BODY_EDITOR])
+
+
 def _focus_body_end(page, human) -> tuple[bool, dict]:
-    """拟人滚进视口 → 点击聚焦正文框 → **验焦点** → 光标移末尾。
+    """挪开鼠标去遮罩 → 拟人滚进视口 → **落点复核** → 点击聚焦 → **验焦点** → 光标移末尾。
 
     返回 ``(ok, forensic)``:``ok=True`` 时 ``forensic`` 为空 dict;失败时 ``forensic`` 带
     当场证据(见 ``_FOCUS_FORENSICS_JS``),供调用方塞进 ``content_box_focus_failed`` 回执,
@@ -879,34 +1067,75 @@ def _focus_body_end(page, human) -> tuple[bool, dict]:
     与 atomic_tasks step6 同款纪律(2026-08-03 文字版事故):正文框可能被上传预览顶出
     视口,``getBoundingClientRect`` 中心落在顶栏,点击根本没进正文框,后续 ``#话题`` 打进
     虚空、下拉永不弹。所以每次都重新滚 + 重新取坐标 + 点完只读验 ``activeElement``。
+
+    2026-08-16/17 生产实证补上的三件(债务台账 #19 / #25①,同一批回执里都有):
+
+    1. **动手前把鼠标挪开**(``_park_mouse_off_masks``):上一步停在图片区的鼠标会让 hover
+       遮罩显形并接管落点,挪完**回读**确认它真消失了;
+    2. **点之前先复核落点**:``elementFromPoint`` 命中的是不是编辑器(或其后代),不是就
+       **换点**(``_focus_click_candidates`` 给一串)、再不行**再滚一格**
+       (``_nudge_editor_into_view``),而不是像以前那样一个点定生死、点空就判败;
+    3. 复核不过 / 读不出(``inside=None``)一律**不点** —— 不确定就不点,与删图落点复核
+       同一条纪律。全部候选都过不了才判 ``content_box_focus_failed``,并把候选点明细
+       (落点 + 反查链 + 点没点)、遮罩挪前挪后的计数、正文框矩形与视口高一起带回。
     """
     scrolled_into_view = False
     last_click: tuple[float, float] | None = None
-    for _ in range(_FOCUS_TRIES):
+    clicks = 0
+    park: dict = {}
+    candidates_log: list[dict] = []
+    for attempt in range(_FOCUS_TRIES):
+        # 每轮都挪一次鼠标:上一轮的失败点击同样会把鼠标留在遮罩上
+        park = _park_mouse_off_masks(page, human)
         box = _scroll_into_view(page, human, [_BODY_EDITOR], intent="正文框(补话题)")
         if box is None:
             continue
         scrolled_into_view = True
-        cx, cy = _focus_click_point(box)
-        last_click = (cx, cy)
-        human.click((cx, cy), reason="聚焦正文框(补话题)")
-        human.wait(0.2, 0.5, context="聚焦后停顿")
-        try:
-            if bool(page.evaluate(_BODY_FOCUS_JS)):
-                human.press_key("Control+End", reason="光标移到正文末尾(补话题)")
-                return True, {}
-        except Exception:  # noqa: BLE001 — 读焦点失败当没聚焦上,下一轮重滚重点
-            pass
-        logger.warning("[note_editing] 聚焦正文框后焦点不在编辑区,重滚动重点")
+        if attempt:
+            # 第二轮起先改几何再试:重复上一轮一模一样的动作只是复读
+            box = _nudge_editor_into_view(page, human, box) or box
+        for point in _focus_click_candidates(box):
+            probe = _focus_forensics(page, point)
+            inside = probe.get("point_inside_editor")
+            entry = {"point": [round(point[0]), round(point[1])], "inside": inside,
+                     "chain": probe.get("point_element_chain"), "clicked": False}
+            if len(candidates_log) < _FOCUS_CANDIDATE_LOG_CAP:
+                candidates_log.append(entry)
+            if inside is not True:
+                # 落点上不是编辑器(遮罩/底栏/视口外),或者复核**读不出**(inside=None,
+                # 不知道)—— 两种都不点,换下一个点。不确定就不点,这是删图落点复核同款纪律。
+                continue
+            if clicks >= _FOCUS_MAX_CLICKS:
+                logger.warning(f"[note_editing] 聚焦点击已达上限 {_FOCUS_MAX_CLICKS} 次,停手")
+                break
+            last_click = point
+            clicks += 1
+            entry["clicked"] = True
+            human.click(point, reason="聚焦正文框(补话题)")
+            human.wait(0.2, 0.5, context="聚焦后停顿")
+            try:
+                if bool(page.evaluate(_BODY_FOCUS_JS)):
+                    human.press_key("Control+End", reason="光标移到正文末尾(补话题)")
+                    return True, {}
+            except Exception:  # noqa: BLE001 — 读焦点失败当没聚焦上,换点/重滚
+                pass
+            logger.warning("[note_editing] 落点复核过了但焦点仍不在编辑区,换下一个候选点")
+        if clicks >= _FOCUS_MAX_CLICKS:
+            break                      # 点击预算用完,再滚再换点也不会真点下去了
     forensic = _focus_forensics(page, last_click)
     forensic["scrolled_into_view"] = scrolled_into_view
+    forensic["focus_candidates"] = candidates_log
+    forensic.update(park)
     logger.warning(
         f"[note_editing] 补话题聚焦正文框失败 | 选择器命中={forensic.get('primary_matched')} "
         f"contenteditable数={forensic.get('contenteditable_count')} "
         f"矩形={forensic.get('primary_rect')} 视口高={forensic.get('viewport_h')} "
         f"滚进视口={scrolled_into_view} 落点={last_click} "
         f"落点在编辑器内={forensic.get('point_inside_editor')} "
-        f"落点元素链={forensic.get('point_element_chain')}"
+        f"落点元素链={forensic.get('point_element_chain')} "
+        f"遮罩(挪前/挪后)={forensic.get('hover_masks_before')}/"
+        f"{forensic.get('hover_masks_after')} "
+        f"候选点复核={candidates_log}"
     )
     return False, forensic
 
