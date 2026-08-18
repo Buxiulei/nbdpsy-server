@@ -266,7 +266,7 @@ CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 CHANGELOG_ENTRIES = [
     {
         "date": "2026-08-18",
-        "title": "补话题聚焦正文框三修:先挪开鼠标去遮罩 + 点前复核落点 + 换点/再滚重试",
+        "title": "正文框聚焦三修(改正文 + 补话题两条路合流):挪开鼠标去遮罩 + 点前复核落点 + 换点/再滚重试",
         "kind": "fix",
         "summary": "2026-08-16/17 生产回执定的案:编辑笔记时点正文框,落点被**图片预览区的"
                    "hover 遮罩**接管(``point_element_chain`` 一路是 ``div.mask hover-mask < "
@@ -282,12 +282,20 @@ CHANGELOG_ENTRIES = [
                    "复核落点身上是不是编辑器,不是就**换点**(可见区带内一串候选)、再不行**再滚"
                    "一格**把探出视口的那截拉回来,而不是像以前那样一个点定生死、点空即判败;"
                    "③复核不过或读不出一律**不点**(不确定就不点),全部候选都过不了才判 "
-                   "``content_box_focus_failed``。",
+                   "``content_box_focus_failed``。**改正文与补话题这两步现在走同一个聚焦"
+                   "入口**(它们点的本来就是同一个正文框、踩同一个遮罩,此前各写一份、只有"
+                   "补话题那支被修过)。正文步的收益尤其大:它是**全量覆盖提交**,落点被接管时"
+                   "旧实现照样会 ``Ctrl+A`` 清空再把新文本打进虚空,现在复核不过就一个字都不打、"
+                   "整步判败交回编排层弃提交(笔记原样未动,可整体重试)。",
         "endpoints": [
             "/api/accounts/{account_id}/note-components",
             "/api/note-components/{job_id}",
         ],
-        "notes": "``content_box_focus_failed`` 的失败条目里**新增三组取证字段**,反馈缺陷时"
+        "notes": "**正文步(``content``)的失败回执形状不变**(仍是 ``status``/``reason``/"
+                 "``body_before``/``topics_dropped``/``body_read_back`` 五键,调用方解析代码"
+                 "不用改),聚焦失败时证据压在 ``reason`` 里:``content_type_failed: "
+                 "content_box_focus_failed: 遮罩挪前/挪后=… 矩形=… 候选=…``。"
+                 "``content_box_focus_failed`` 的失败条目里**新增三组取证字段**,反馈缺陷时"
                  "请一并带回:``focus_candidates``(每个候选落点的 ``{point, inside, chain, "
                  "clicked}`` —— 一眼看出被谁挡住、以及到底点没点)、``hover_masks_before`` / "
                  "``hover_masks_after`` / ``hover_mask_rects``(挪鼠标前后显形的遮罩数与矩形,"

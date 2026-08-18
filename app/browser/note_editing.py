@@ -413,8 +413,15 @@ def _type_into(
     intent: str,
     clear_first: bool = True,
     read_current=None,
+    focus=None,
 ) -> tuple[bool, str | None]:
     """拟人化把 ``value`` 打进目标框。返回 ``(ok, 最后一次错误)``。
+
+    ``focus`` 是**可选的聚焦策略**,签名 ``() -> (ok, forensic)``。不传时按老样子点矩形
+    中心(标题框:单行 input,页面上没有东西压着它,实测一直够用)。正文框传
+    ``_focus_body_editor`` —— 它点之前会挪开鼠标去 hover 遮罩、复核落点身上是不是编辑器,
+    复核不过就换点/再滚,拒绝盲点(2026-08-16/17 生产实证,见该函数)。**两条路共用它**,
+    别在这里再写第二份聚焦逻辑。
 
     仿写 ``atomic_tasks._type_into_robust``,**刻意不复用它**:那个方法绑死
     ``XHSPublishFlow`` 实例(``self.page / self.human / self._take_screenshot /
@@ -444,9 +451,24 @@ def _type_into(
                 last_err = f"未找到{intent}输入框"
                 human.wait(0.4, 0.8, context="定位输入框重试")
                 continue
-            cx, cy = _click_point(box)
-            human.click((cx, cy), reason=f"聚焦{intent}")
-            human.wait(0.2, 0.5, context="聚焦后停顿")
+            if focus is not None:
+                focused, focus_forensic = focus()
+                if not focused:
+                    # 聚焦不上 = 一个字都不打(框里还是旧内容,笔记原样未动,可整体重试)。
+                    # 证据挤进 reason:本函数的调用方回执只带得动字符串(见 summarize_focus_forensic)。
+                    #
+                    # **当场返回,不走外层重试**:聚焦入口自己已经把预算跑满了(每次调用
+                    # 最多 3 轮「挪鼠标 + 重滚 + 整串候选点复核」、真点击封顶 4 次),外层
+                    # 再套 3 次就是同一套动作复读三遍 —— 换不来新信息,只把点击/滚动次数
+                    # 乘到 12 次撞风控。这与补话题那支"聚焦失败即整步失败"语义一致。
+                    return False, (
+                        f"content_box_focus_failed: "
+                        f"{summarize_focus_forensic(focus_forensic)}"
+                    )
+            else:
+                cx, cy = _click_point(box)
+                human.click((cx, cy), reason=f"聚焦{intent}")
+                human.wait(0.2, 0.5, context="聚焦后停顿")
             if clear_first:
                 # **清完必须读回为空再输入**(2026-08-03 真号打脸):E5 受控写只测了标题
                 # (input 单行,Ctrl+A 可靠),正文没测 —— tiptap 富文本的 Ctrl+A 在多节点
@@ -629,6 +651,9 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     ok, err = _type_into(
         page, human, [_BODY_EDITOR], new_content, intent="正文",
         read_current=read_body_value,
+        # 正文框与补话题点的是同一个框、踩同一个 hover 遮罩:共用聚焦入口(挪鼠标 +
+        # 落点复核 + 换点/再滚),别在这里退回"点矩形中心"那条旧路。
+        focus=lambda: _focus_body_editor(page, human, intent="正文框"),
     )
     if not ok:
         return {
@@ -1057,16 +1082,21 @@ def _nudge_editor_into_view(page, human, box: dict) -> dict | None:
     return _locate(page, [_BODY_EDITOR])
 
 
-def _focus_body_end(page, human) -> tuple[bool, dict]:
-    """挪开鼠标去遮罩 → 拟人滚进视口 → **落点复核** → 点击聚焦 → **验焦点** → 光标移末尾。
+def _focus_body_editor(page, human, *, intent: str) -> tuple[bool, dict]:
+    """挪开鼠标去遮罩 → 拟人滚进视口 → **落点复核** → 点击聚焦 → **验焦点**。
+
+    **正文框的唯一聚焦入口**:改正文(``apply_content_edit`` 经 ``_type_into``)与补话题
+    (``_focus_body_end``)点的是同一个框、踩的是同一个遮罩,所以走同一条路径 —— 两支各写
+    一份的话,今天修好的这条几何明天必然只在一支上生效(``content_box_focus_failed`` 在
+    两条路上都出现过,2026-08-16/17 生产实证)。
 
     返回 ``(ok, forensic)``:``ok=True`` 时 ``forensic`` 为空 dict;失败时 ``forensic`` 带
     当场证据(见 ``_FOCUS_FORENSICS_JS``),供调用方塞进 ``content_box_focus_failed`` 回执,
     把这个黑箱失败变成下一次可诊断的事件(RCA 2026-08-09 号6播客两单全败无从下手)。
 
     与 atomic_tasks step6 同款纪律(2026-08-03 文字版事故):正文框可能被上传预览顶出
-    视口,``getBoundingClientRect`` 中心落在顶栏,点击根本没进正文框,后续 ``#话题`` 打进
-    虚空、下拉永不弹。所以每次都重新滚 + 重新取坐标 + 点完只读验 ``activeElement``。
+    视口,``getBoundingClientRect`` 中心落在顶栏,点击根本没进正文框,后续打的字(正文
+    全文 / ``#话题``)全部落空。所以每次都重新滚 + 重新取坐标 + 点完只读验 ``activeElement``。
 
     2026-08-16/17 生产实证补上的三件(债务台账 #19 / #25①,同一批回执里都有):
 
@@ -1087,7 +1117,7 @@ def _focus_body_end(page, human) -> tuple[bool, dict]:
     for attempt in range(_FOCUS_TRIES):
         # 每轮都挪一次鼠标:上一轮的失败点击同样会把鼠标留在遮罩上
         park = _park_mouse_off_masks(page, human)
-        box = _scroll_into_view(page, human, [_BODY_EDITOR], intent="正文框(补话题)")
+        box = _scroll_into_view(page, human, [_BODY_EDITOR], intent=intent)
         if box is None:
             continue
         scrolled_into_view = True
@@ -1111,11 +1141,10 @@ def _focus_body_end(page, human) -> tuple[bool, dict]:
             last_click = point
             clicks += 1
             entry["clicked"] = True
-            human.click(point, reason="聚焦正文框(补话题)")
+            human.click(point, reason=f"聚焦{intent}")
             human.wait(0.2, 0.5, context="聚焦后停顿")
             try:
                 if bool(page.evaluate(_BODY_FOCUS_JS)):
-                    human.press_key("Control+End", reason="光标移到正文末尾(补话题)")
                     return True, {}
             except Exception:  # noqa: BLE001 — 读焦点失败当没聚焦上,换点/重滚
                 pass
@@ -1127,7 +1156,7 @@ def _focus_body_end(page, human) -> tuple[bool, dict]:
     forensic["focus_candidates"] = candidates_log
     forensic.update(park)
     logger.warning(
-        f"[note_editing] 补话题聚焦正文框失败 | 选择器命中={forensic.get('primary_matched')} "
+        f"[note_editing] 聚焦{intent}失败 | 选择器命中={forensic.get('primary_matched')} "
         f"contenteditable数={forensic.get('contenteditable_count')} "
         f"矩形={forensic.get('primary_rect')} 视口高={forensic.get('viewport_h')} "
         f"滚进视口={scrolled_into_view} 落点={last_click} "
@@ -1138,6 +1167,39 @@ def _focus_body_end(page, human) -> tuple[bool, dict]:
         f"候选点复核={candidates_log}"
     )
     return False, forensic
+
+
+def _focus_body_end(page, human) -> tuple[bool, dict]:
+    """补话题版聚焦:走共用入口 ``_focus_body_editor``,聚上焦再把光标移到正文末尾。
+
+    ``Control+End`` 只属于**追加**语义(话题要挂在正文末尾);改正文那支紧接着是
+    ``Ctrl+A`` 全选清空,不需要也不该借这一步的语义。
+    """
+    ok, forensic = _focus_body_editor(page, human, intent="正文框(补话题)")
+    if ok:
+        human.press_key("Control+End", reason="光标移到正文末尾(补话题)")
+    return ok, forensic
+
+
+def summarize_focus_forensic(forensic: dict) -> str:
+    """把聚焦取证压成一行短串,给**只能带字符串**的回执用(如正文步的 ``reason``)。
+
+    正文编辑的回执键集被 ``test_content_result_keys_are_stable`` 钉死(加字段会红,那条
+    约束是有意的:调用方按固定形状解析),所以这条路上的证据只能挤进 ``reason``。压缩口径
+    是"够定性、不刷屏":遮罩挪前挪后 + 正文框矩形与视口高 + 前两个候选点的反查链。
+    完整明细仍在 ``logger.warning`` 那一行里(以及补话题回执的结构化字段里)。
+    """
+    cands = forensic.get("focus_candidates") or []
+    brief = "; ".join(
+        f"({c['point'][0]},{c['point'][1]})→{c['inside']}:{(c['chain'] or '')[:60]}"
+        for c in cands[:2]
+    )
+    return (
+        f"遮罩挪前/挪后={forensic.get('hover_masks_before')}/"
+        f"{forensic.get('hover_masks_after')} 矩形={forensic.get('primary_rect')} "
+        f"视口高={forensic.get('viewport_h')} 滚进视口={forensic.get('scrolled_into_view')} "
+        f"候选={brief or '无(算不出可信落点)'}"
+    )
 
 
 # ── 补话题:等联想浮层的条件轮询预算(RCA 2026-08-09)──

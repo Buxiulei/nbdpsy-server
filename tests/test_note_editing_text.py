@@ -141,6 +141,9 @@ class FakeHuman:
         assert clear_first is False, "清空要拆成独立的 press_key 两步(value='' 时只清不输)"
         self.calls.append(("type", text))
 
+    def hover(self, target, *, reason="", **_kw):
+        self.calls.append(("hover", target))
+
     def press_key(self, key, *, reason="", **_kw):
         self.calls.append(("key", key))
 
@@ -155,13 +158,24 @@ class FakeHuman:
 
 
 class FakePage:
-    """按 JS 常量分派的假页面:只回放"读"(取矩形 / 取文本),并记录读的顺序。"""
+    """按 JS 常量分派的假页面:只回放"读"(取矩形 / 取文本 / 落点复核),并记录读的顺序。
 
-    def __init__(self, *, boxes=None, titles=None, bodies=None):
+    正文框的聚焦走 ``_focus_body_editor``(与补话题共用入口),它要读三样新东西:图片区
+    hover 遮罩、落点反查、``activeElement``。默认值是"干净页面":没遮罩、落点就在编辑器
+    上、点完焦点落进去 —— 既有用例的行为因此一字不变;新用例把 ``masks`` /
+    ``point_inside`` / ``focus_ok`` 拨到别的值来造缺陷现场。
+    """
+
+    def __init__(self, *, boxes=None, titles=None, bodies=None,
+                 masks=None, point_inside=True, focus_ok=True):
         self._boxes = list(boxes or [])
         self._titles = list(titles or [])
         self._bodies = list(bodies or [])
+        self.masks = list(masks or [])
+        self.point_inside = point_inside
+        self.focus_ok = focus_ok
         self.reads = []
+        self.point_probes = []          # 落点复核收到的坐标(拒绝盲点的证据)
 
     def evaluate(self, js, arg=None):
         if js is ne._BOX_JS:
@@ -173,6 +187,24 @@ class FakePage:
         if js is ne._BODY_READ_JS:
             self.reads.append("body")
             return _next(self._bodies)
+        if js is ne._HOVER_MASK_JS:
+            self.reads.append("masks")
+            return {"visible": len(self.masks), "rects": list(self.masks),
+                    "iw": 1440.0, "ih": 900.0}
+        if js is ne._FOCUS_FORENSICS_JS:
+            self.reads.append("point")
+            self.point_probes.append(arg)
+            return {"primary_matched": True, "contenteditable_count": 1,
+                    "primary_rect": {"x": 700.0, "y": 300.0, "w": 600.0, "h": 40.0},
+                    "viewport_h": 900.0, "active_tag": "body",
+                    "point_element_chain": (
+                        None if arg is None else
+                        "p < div.tiptap.ProseMirror < body" if self.point_inside else
+                        "div.mask hover-mask < div.img-container < div.img-preview-area"),
+                    "point_inside_editor": None if arg is None else self.point_inside}
+        if js is ne._BODY_FOCUS_JS:
+            self.reads.append("focus")
+            return self.focus_ok
         raise AssertionError(f"未预期的 evaluate:{str(js)[:60]}")
 
     def locate_count(self):
@@ -536,6 +568,92 @@ def test_apply_content_edit_clears_before_typing():
 
     assert [c[0] for c in human.calls] == ["click", "key", "key", "type"]
     assert human.kinds("key") == [("key", "Control+a"), ("key", "Backspace")]
+
+
+# ---- 正文步与补话题步共用同一个聚焦入口(2026-08-16/17 生产实证:两条路都中招) ----
+
+
+@pytest.mark.unit
+def test_apply_content_edit_refuses_to_type_when_landing_point_is_not_the_editor():
+    """落点上不是编辑器(遮罩/别的浮层接管)→ **一个字都不打**,笔记原样未动。
+
+    这条钉的是正文步也走落点复核:改动前正文步是"点矩形中心、点完就打字",落点被遮罩
+    接管时旧内容照样被 Ctrl+A 清掉、新文本打进虚空,而正文步是**全量覆盖提交**——
+    残缺态提交出去不可逆。现在复核不过就不点不打,交回编排层弃提交。
+    """
+    page = FakePage(boxes=[_box()], bodies=["旧正文"], point_inside=False)
+    human = FakeHuman()
+
+    result = ne.apply_content_edit(page, human, "新正文")
+
+    assert result["status"] == "error"
+    assert result["reason"].startswith("content_type_failed")
+    assert "content_box_focus_failed" in result["reason"]
+    assert "hover-mask" in result["reason"], "reason 要带落点反查链,不然失败又成黑箱"
+    assert human.kinds("click") == [], "复核不过 → 拒绝盲点"
+    assert human.kinds("type") == [] and human.kinds("key") == [], "更不能清空旧正文"
+    assert page.point_probes, "必须真做过落点复核"
+
+
+@pytest.mark.unit
+def test_apply_content_edit_parks_mouse_off_hover_mask_before_clicking():
+    """正文步动手前同样先把鼠标挪到中性位置(遮罩显形时),挪完再点。"""
+    page = FakePage(
+        boxes=[_box()], bodies=["旧正文", "", "新正文"],
+        masks=[{"x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0}],
+    )
+    human = FakeHuman()
+
+    result = ne.apply_content_edit(page, human, "新正文")
+
+    assert result["status"] == "done"
+    kinds = [c[0] for c in human.calls]
+    assert kinds.index("hover") < kinds.index("click"), "必须先挪鼠标再点正文框"
+    assert "masks" in page.reads, "挪完要回读遮罩,不能做完动作就当消失"
+
+
+@pytest.mark.unit
+def test_content_focus_failure_does_not_retry_the_whole_type_loop(monkeypatch):
+    """聚焦失败当场判败,**不再套外层 3 次重试**——那是同一套动作复读,只会把点击撞进风控。
+
+    聚焦入口自己已经跑满预算(每次最多 3 轮「挪鼠标 + 重滚 + 整串候选复核」、真点击封顶
+    4 次)。外层再乘 3 换不来新信息,却把最坏点击数从 4 推到 12。
+    """
+    calls = []
+    monkeypatch.setattr(
+        ne, "_focus_body_editor",
+        lambda *_a, **_kw: (calls.append(1), (False, {}))[1],
+    )
+
+    result = ne.apply_content_edit(
+        FakePage(boxes=[_box()], bodies=["旧正文"]), FakeHuman(), "新正文")
+
+    assert result["status"] == "error"
+    assert "content_box_focus_failed" in result["reason"]
+    assert len(calls) == 1, f"聚焦只该试一轮,实际 {len(calls)} 轮"
+
+
+@pytest.mark.unit
+def test_content_and_topics_go_through_the_same_focus_entry(monkeypatch):
+    """防"只修一支":正文步与补话题步必须调**同一个**聚焦函数。
+
+    两条路点的是同一个正文框、踩的是同一个遮罩,各写一份聚焦逻辑的话,今天修好的几何
+    明天只会在一支上生效 —— 这正是本次要根治的分叉。
+    """
+    seen = []
+    real = ne._focus_body_editor
+    monkeypatch.setattr(
+        ne, "_focus_body_editor",
+        lambda page, human, *, intent: (seen.append(intent), real(page, human, intent=intent))[1],
+    )
+
+    ne.apply_content_edit(
+        FakePage(boxes=[_box()], bodies=["旧正文", "", "新正文"]), FakeHuman(), "新正文")
+    assert seen, "正文步没走共用聚焦入口"
+
+    seen.clear()
+    ne._focus_body_end(FakePage(boxes=[_box()], bodies=["旧正文"]), FakeHuman())
+    assert seen, "补话题步没走共用聚焦入口"
 
 
 @pytest.mark.unit
