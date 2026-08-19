@@ -90,6 +90,7 @@ reason 三态与话题一一对应,理由也一样 —— "没弹出来"和"没�
 manifest 按它逐条核对(测试守住)。
 """
 
+import json
 import re
 from typing import Any, Dict, List, Optional
 
@@ -379,6 +380,14 @@ MENTION_ID_ATTRS = (
     "data-mention-user-id", "data-mention-id",
     "data-id", "data-uid", "userid",
 )
+# 把 user id 装在 **JSON 串属性**里的写法(tiptap 自定义 mention node 的实测形态)。
+# job 349(2026-08-19,咪问首发)回执取证:`<a class="tiptap-at" data-user='{"userId":
+# "5f859da0…","nickname":"人文薯"}' contenteditable="false">@人文薯</a>` —— 三个真锚点
+# 全因上面的属性名单一个都对不上而被判 mention_not_anchored(假阴性;平台侧 atUserList
+# 三个 userId 与锚点逐字一致,实证 @ 端到端是通的)。留证机制(anchor_html 带回执)正是
+# 为这一刻设计的:按取证补一路 JSON 解析,不另猜结构。
+MENTION_JSON_ATTRS = ("data-user", "data-mention-user")
+_MENTION_JSON_ID_KEYS = ("userId", "user_id", "userid")
 # 从链接里兜 id 的最后一路:小红书主页链接形如 /user/profile/<24位id>?xsec_token=…
 MENTION_HREF_ATTRS = ("href", "data-href", "xlink:href")
 _PROFILE_HREF_RE = re.compile(r"/user/profile/([0-9a-zA-Z_-]{6,})")
@@ -402,7 +411,14 @@ COLLECT_MENTION_ANCHORS_JS = r"""
         .trim();
     const attrsOf = (n) => {
         const o = {};
-        for (const a of (n.attributes || [])) o[a.name] = String(a.value).slice(0, 200);
+        // JSON 属性(与 Python 侧 MENTION_JSON_ATTRS 同步)给大上限:平台控制的 JSON,
+        // 键序与字段集都不是契约,往里加个带签名的 avatar URL 就能超线;截半截 JSON 会让
+        // Python 侧 json.loads 失败 → 真锚点又被判回 not_anchored(job 349 同型假阴性)。
+        // 其余属性 400 足够看清结构。
+        for (const a of (n.attributes || [])) {
+            const cap = (a.name === 'data-user' || a.name === 'data-mention-user') ? 2000 : 400;
+            o[a.name] = String(a.value).slice(0, cap);
+        }
         return o;
     };
     const want = norm(name);
@@ -464,6 +480,28 @@ def normalize_mention_text(text: str) -> str:
 
 def _identity_of(attrs: Dict[str, Any]) -> Optional[tuple]:
     """从一个元素的属性表里取 ``(user_id, 取自哪个属性)``;取不到返回 None。"""
+    # JSON 属性路排最前:它是唯一有编辑态生产取证的形态(job 349),MENTION_ID_ATTRS
+    # 则全是无取证的猜测名 —— 若真锚点元素同时挂着 tiptap 内部 data-id 与 data-user,
+    # 让猜测遮蔽取证会把 ProseMirror 的 node id 记成 user_id(applied=true 但身份是错的,
+    # window 闸拦不住:它就是那个真锚点元素)。
+    for key in MENTION_JSON_ATTRS:
+        raw = str(attrs.get(key) or "").strip()
+        if not raw.startswith("{"):
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue  # 截断/损坏的 JSON:取不出就走下一路,宁可漏报也不谎报
+        if not isinstance(data, dict):
+            continue
+        for id_key in _MENTION_JSON_ID_KEYS:
+            value = data.get(id_key)
+            if isinstance(value, int):
+                value = str(value)
+            # 只认字符串:嵌套 dict/list/bool 被 str() 强转成 repr 串照样落库,是
+            # 「宁可漏报也不谎报」的反面,还会截断本可能救回正确 id 的 href 兜底路
+            if isinstance(value, str) and value.strip():
+                return value.strip(), f"{key}.{id_key}"
     for key in MENTION_ID_ATTRS:
         value = str(attrs.get(key) or "").strip()
         if value:

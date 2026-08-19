@@ -157,7 +157,9 @@ class CoverPage:
                  operator_absent=False, modal_never_opens=False,
                  upload_tab_absent=False, file_input_absent=False,
                  confirm_never_enables=False, modal_never_closes=False,
-                 preview_unchanged=False, settle_after_s=0.0, never_settles=False):
+                 preview_unchanged=False, settle_after_s=0.0, never_settles=False,
+                 recommend_spins_forever=False, nocover_clears_early=False,
+                 state_unreadable_after_confirm=False):
         self.no_cover = no_cover
         self.fingerprint = fingerprint
         self.section_absent = section_absent
@@ -172,6 +174,16 @@ class CoverPage:
         self.preview_unchanged = preview_unchanged
         self.settle_after_s = settle_after_s
         self.never_settles = never_settles
+        # 平台自家「智能推荐封面生成中」的转圈,与我们的上传互不相干且可能永不收敛
+        # (job eb2602e7,2026-08-19 咪问首发:空转超过整个 90s 窗口)
+        self.recommend_spins_forever = recommend_spins_forever
+        # 平台在收图瞬间就先摘掉服务端态 noCover(注释自认「会不会当场摘掉没取证过」的
+        # 那种可能行为):指纹还没变、图还在传,辅助信号先翻了
+        self.nocover_clears_early = nocover_clears_early
+        # 确认后封面区现状整窗读不出(.operator 判据取不到):「判不出」必须报「不知道」,
+        # 不许谎报成「没变」
+        self.state_unreadable_after_confirm = state_unreadable_after_confirm
+        self._confirmed = False
 
         self.modal_open = False
         self.upload_tab_active = False
@@ -214,6 +226,9 @@ class CoverPage:
         if self.modal_never_closes:
             return
         self.modal_open = False
+        self._confirmed = True
+        if self.nocover_clears_early:
+            self.no_cover = False                   # 服务端态先翻,指纹按各自节奏走
         if self.preview_unchanged:
             return
         if self.never_settles:
@@ -239,6 +254,8 @@ class CoverPage:
     def evaluate(self, js, _arg=None):
         if "noCover" in js:
             if self.section_absent or self.state_unreadable:
+                return None
+            if self.state_unreadable_after_confirm and self._confirmed:
                 return None
             self._in_transition()
             return {"no_cover": self.no_cover, "fingerprint": self.fingerprint}
@@ -276,6 +293,9 @@ class CoverPage:
             text = "设置封面 PK封面 默认截取第一帧作为封面 智能推荐封面"
             if self._in_transition():
                 text += " 封面上传中 智能推荐封面生成中，请稍等"
+            elif self.recommend_spins_forever:
+                # 只有平台的推荐生成器在转,「封面上传中」不在场(咪问首发的实况文案形态)
+                text += " 智能推荐封面生成中，请稍等 封面效果评估通过，未发现封面质量问题"
             return [_El(text)]
         if sel in bnc._COVER_THUMB_CANDIDATES:
             if self.section_absent or self.thumb_absent:
@@ -302,8 +322,7 @@ def _fast_cover_windows(monkeypatch):
     for name in (
         "_COVER_OPERATOR_TIMEOUT_S", "_COVER_MODAL_OPEN_TIMEOUT_S",
         "_COVER_INPUT_TIMEOUT_S", "_COVER_CONFIRM_TIMEOUT_S",
-        "_COVER_MODAL_CLOSE_TIMEOUT_S", "_COVER_PREVIEW_TIMEOUT_S",
-        "_COVER_SETTLE_TIMEOUT_S",
+        "_COVER_MODAL_CLOSE_TIMEOUT_S", "_COVER_SETTLE_TIMEOUT_S",
     ):
         monkeypatch.setattr(bnc, name, 0.4)
 
@@ -440,12 +459,11 @@ def test_preview_unchanged_after_confirm_is_error_not_silent_success():
 
 @pytest.fixture
 def _real_cover_windows(monkeypatch):
-    """把回读/收敛两段窗口还原成真实秒数(假时钟推进,不真等)。
+    """把收敛窗口还原成真实秒数(假时钟推进,不真等)。
 
-    过渡态用例要断言的正是"10s 回读窗口不够、90s 收敛窗口够",窗口被压成 0.4s 就什么
-    都验不出来了。
+    过渡态用例要断言的正是"25s 后才收敛也等得到、失败单把 90s 用满",窗口被压成 0.4s
+    就什么都验不出来了。
     """
-    monkeypatch.setattr(bnc, "_COVER_PREVIEW_TIMEOUT_S", 10.0)
     monkeypatch.setattr(bnc, "_COVER_SETTLE_TIMEOUT_S", 90.0)
 
 
@@ -484,6 +502,92 @@ def test_transient_state_never_settling_reports_still_uploading(
     assert "cover_preview_unchanged" not in outcome["reason"]
     assert "封面上传中" in (outcome.get("observed") or {}).get("cover_section_text", "")
     assert page.clock.now >= 90.0, "没把整个收敛窗口用满就放弃了"
+
+
+def test_recommend_generator_spinning_does_not_block_success(
+    monkeypatch, _real_cover_windows
+):
+    """「智能推荐封面生成中」空转不误伤:我们的图已收下(指纹已变)→ 立刻 done。
+
+    job eb2602e7(2026-08-19,咪问首发)的病灶:那句文案是**平台给它自己 3 张推荐图**的
+    进度条,与我们的上传互不相干,且空转超过了整个收敛窗口 —— 旧写法把它当必须收敛的
+    前置,整单误判 cover_still_uploading 且**未提交**,编辑器里换好的封面随页面关闭丢弃。
+    等待的对象只能是**结果**(封面区指纹),不是别人的进度条。
+    """
+    page = CoverPage(recommend_spins_forever=True)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, human = _apply(page)
+
+    assert outcome["status"] == "done", outcome
+    assert outcome["fingerprint_after"] == "cdn/custom-1"
+    assert page.clock.now < 30.0, "指纹早变了还在陪平台的推荐生成器空等"
+    _assert_no_forbidden_click(human)
+
+
+def test_recommend_spinning_with_unchanged_preview_is_preview_unchanged(
+    monkeypatch, _real_cover_windows
+):
+    """推荐生成器在转 + 指纹真没变 → ``cover_preview_unchanged``,**不是** still_uploading。
+
+    归因分岔只认「封面上传中」(我们这张图自己的进度)。平台自家组件在转,不能给
+    "图多半已经传上去了,原样重试即可"的话术背书 —— 那会指挥运营去重跑一单真没换成的活,
+    每次重跑都是一次真号会话。
+    """
+    page = CoverPage(preview_unchanged=True, recommend_spins_forever=True)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, _human = _apply(page)
+
+    assert outcome["status"] == "error"
+    assert "cover_preview_unchanged" in outcome["reason"]
+    assert "cover_still_uploading" not in outcome["reason"]
+    assert "智能推荐封面生成中" in outcome["reason"], "当场过渡文案要进归因取证"
+    assert page.clock.now >= 90.0, "没把收敛窗口用满就判了没变"
+
+
+def test_nocover_clearing_early_during_upload_is_not_taken_as_success(
+    monkeypatch, _real_cover_windows
+):
+    """「封面上传中」在场时 noCover 先翻**不算成功**:等到指纹真变了才 done。
+
+    noCover 是服务端态辅助信号,平台会不会在收图瞬间就摘掉它没取证过;旧两段式里它从未
+    在上传途中被评估,合并轮询不能让它变成上传途中最快触发的成功路径 —— 否则上传在
+    服务端失败的单会带着 fingerprint_after == fingerprint_before 的自相矛盾回执报 done,
+    静默假阳性比假阴性更贵:成功单永远不会被重试。
+    """
+    page = CoverPage(nocover_clears_early=True, settle_after_s=25.0)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, _human = _apply(page)
+
+    assert outcome["status"] == "done", outcome
+    assert outcome["fingerprint_after"] == "cdn/custom-1"
+    assert page.clock.now >= 25.0, "noCover 先翻就提前判成了——上传途中辅助信号不当完成态"
+
+
+def test_nocover_clearing_early_with_dead_upload_is_not_done(
+    monkeypatch, _real_cover_windows
+):
+    """noCover 先翻 + 上传实际卡死(指纹永不变)→ still_uploading,**绝不是 done**。"""
+    page = CoverPage(nocover_clears_early=True, never_settles=True)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, _human = _apply(page)
+
+    assert outcome["status"] == "error"
+    assert "cover_still_uploading" in outcome["reason"]
+
+
+def test_unreadable_state_after_confirm_is_unknown_not_unchanged():
+    """确认后现状整窗读不出 → 报「判不出」(cover_state_unreadable_after_confirm),
+    **不是**「没变」(cover_preview_unchanged)。
+
+    把「读不到」写成「noCover 还在且指纹没动」是拿缺席当证据:那两个事实从未被观测到,
+    回执却会指挥调用方按它们做决策。
+    """
+    page = CoverPage(state_unreadable_after_confirm=True)
+    outcome, _human = _apply(page)
+
+    assert outcome["status"] == "error"
+    assert "cover_state_unreadable_after_confirm" in outcome["reason"]
+    assert "cover_preview_unchanged" not in outcome["reason"]
 
 
 def test_static_recommend_cover_label_is_not_treated_as_transient():

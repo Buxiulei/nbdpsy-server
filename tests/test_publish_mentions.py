@@ -252,6 +252,90 @@ def test_anchor_href_only_form_yields_the_user_id():
     assert out["via"] == "href"
 
 
+def test_anchor_tiptap_data_user_json_form_is_recognized():
+    """编辑态**实锚点**形态(job 349,2026-08-19 咪问首发,回执 anchor_html 逐字取证):
+
+    ``<a class="tiptap-at" data-user='{"userId":"5f859da0…","nickname":"人文薯"}'
+    contenteditable="false">@人文薯</a>`` —— id 装在 data-user 的 **JSON 串**里,
+    旧属性名单一个都对不上,三个真锚点全被判 mention_not_anchored(假阴性),而平台侧
+    atUserList 三个 userId 与锚点逐字一致。假阴性与假阳性一样贵:运营看到"失败"就会去
+    重编辑补 @,那是拿一次真号会话去改一篇本来好的笔记。
+    """
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [_anchor_node("@人文薯", [
+        ("A", "@人文薯", {"class": "tiptap-at", "contenteditable": "false",
+                          "data-user": '{"userId":"000000000000000000000002",'
+                                       '"nickname":"人文薯"}'}),
+        ("P", "…正文段落 @人文薯 @心理薯 @薯队长", {"data-id": "paragraph-77"}),
+    ])]}
+
+    out = select_mention_anchor(payload, "人文薯")
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000002"
+    assert out["via"] == "data-user.userId", "id 必须来自 JSON 属性,不是段落的 data-id"
+
+
+def test_anchor_json_non_string_id_is_not_borrowed():
+    """data-user 的 JSON 合法但 userId 不是字符串(嵌套 dict/list/bool)→ 不借用。
+
+    str() 强转会把 repr 垃圾串当 user_id 落库标 applied —— 「宁可漏报也不谎报」的反面,
+    且回执与平台 atUserList 永不相等,「记录」降级成「记错人」。
+    """
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [_anchor_node("@人文薯", [
+        ("A", "@人文薯", {"class": "tiptap-at",
+                          "data-user": '{"userId": {"id": "000000000000000000000002"}}'}),
+    ])]}
+
+    out = select_mention_anchor(payload, "人文薯")
+
+    assert out["success"] is False
+    assert out["reason"] == "mention_not_anchored"
+
+
+def test_anchor_evidenced_json_route_beats_guessed_data_id():
+    """同一锚点元素上 data-user(有 job 349 取证)与 data-id(无取证的猜测名,tiptap 常挂
+    内部 node id)并存 → id 取自 JSON 路。
+
+    让猜测遮蔽取证,user_id 会被记成 ProseMirror 的内部 node id:applied=true 但身份是
+    错的,window 闸拦不住(它就是那个真锚点元素)。
+    """
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [_anchor_node("@人文薯", [
+        ("A", "@人文薯", {"class": "tiptap-at", "data-id": "node-77",
+                          "data-user": '{"userId":"000000000000000000000002"}'}),
+    ])]}
+
+    out = select_mention_anchor(payload, "人文薯")
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000002"
+    assert out["via"] == "data-user.userId"
+
+
+def test_anchor_truncated_data_user_json_stays_not_anchored():
+    """data-user 的 JSON 被截断/损坏 → 解析失败就**走下一路**,取不出仍判 not_anchored。
+
+    宁可漏报也不谎报:半截 JSON 里抠子串出来当 userid,就是把"记录"降级回"猜测"。
+    """
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [_anchor_node("@人文薯", [
+        ("A", "@人文薯", {"class": "tiptap-at",
+                          "data-user": '{"userId":"5f859da000000'}),
+    ])]}
+
+    out = select_mention_anchor(payload, "人文薯")
+
+    assert out["success"] is False
+    assert out["reason"] == "mention_not_anchored"
+    assert out["anchor_nodes"] == 1
+
+
 def test_plain_text_mention_is_not_anchored_and_leaves_evidence():
     """job348 的那半篇:打了字、也点了下拉,正文里却只是一个 ``<span>``。
 

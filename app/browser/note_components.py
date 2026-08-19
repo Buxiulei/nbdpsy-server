@@ -4092,15 +4092,19 @@ _COVER_MODAL_OPEN_TIMEOUT_S = 10.0  # 点入口后等弹窗
 _COVER_INPUT_TIMEOUT_S = 8.0       # 切 tab 后等 file input 懒挂载
 _COVER_CONFIRM_TIMEOUT_S = 30.0    # 等平台收下这张图、「确定」解禁(上传要时间)
 _COVER_MODAL_CLOSE_TIMEOUT_S = 10.0  # 点确定后等弹窗自己走
-_COVER_PREVIEW_TIMEOUT_S = 10.0    # 过渡态收敛后等封面区刷新
-# 过渡态文案:点完确定,封面区会先停在「封面上传中」(这张自定义图在传)与「智能推荐封面
-# 生成中」(平台那 3 张推荐图在生成)。这期间缩略图指纹还是旧的,回读到的"没变"是**等早
-# 了**而不是没换成 —— job e21f68e3(2026-08-14)就死在这:取证里两句都在,原样重跑即成功。
-# 判据用整句「智能推荐封面生成中」而不是区标题「智能推荐封面」:后者一直在,拿它当判据
-# 就变成每一单都白等满收敛窗口。
+# 过渡态文案:点完确定,封面区可能停在「封面上传中」(这张自定义图在传)与「智能推荐封面
+# 生成中」(平台那 3 张推荐图在生成)。**它们只参与失败归因,不当等待前置**:
+# - 「封面上传中」是我们这张图的进度:传完指纹自然变,等待的对象是指纹,不是这句文案;
+# - 「智能推荐封面生成中」是平台自家组件的进度,与我们的上传互不相干。job eb2602e7
+#   (2026-08-19,咪问首发)它空转超过整个 90s 窗口,而我们的图早已被「确定」收下 ——
+#   旧写法把它当必须收敛的前置,整单误判 cover_still_uploading 且**未提交**,编辑器里
+#   换好的封面随页面关闭丢弃。拿别人的进度条当自己的完成态,两把尺子的老病。
+# 判据用整句「智能推荐封面生成中」而不是区标题「智能推荐封面」:后者一直在,拿它参与
+# 归因会把每一单都带进歧途。
 _COVER_TRANSIENT_TEXTS = ("封面上传中", "智能推荐封面生成中")
-# 等过渡态收敛的上限。比其余各段窗口大一个量级是有意的:这一段等的是平台上传/转码一段
-# 视频封面,不是前端渲染;真实上界没取证到,按"最慢那一次"给足余量。
+# 等「封面区真变了」的总窗口(含平台收图/转码这张图的时间)。比其余各段窗口大一个量级
+# 是有意的:job e21f68e3(2026-08-14)实测过渡 25s+ 才收敛;真实上界没取证到,按"最慢
+# 那一次"给足余量。指纹一变立即返回,这个上限只有失败单才会用满。
 _COVER_SETTLE_TIMEOUT_S = 90.0
 # 封面区当前态:``no_cover``(还是平台首帧吗)+ ``fingerprint``(缩略图背景图 URL)。
 # 判"换成了没有"用这两条的**任一变化**:noCover 只反映服务端态,提交前平台会不会当场
@@ -4443,37 +4447,60 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[s
             "已强行点取消关掉(留着它会盖住发布按钮)",
         )
 
-    # ⑦bis 等过渡态收敛:弹窗关了不等于封面换完了,平台还在「封面上传中」「智能推荐封面
-    #      生成中」,这期间指纹一定还是旧的 —— 不等它走完就回读,等于拿过渡态当结论
+    # ⑦bis+⑧ 合并回读:等的是**结果**(封面区指纹变 / noCover 消失),不是过渡文案消失。
+    # 见 _COVER_TRANSIENT_TEXTS 上方的取证:「智能推荐封面生成中」是平台自家组件的进度条,
+    # 可以比整个窗口活得都久;拿它当前置,成功单会被误判 cover_still_uploading 且不提交
+    # (job eb2602e7)。过渡文案只在窗口用满仍没变时参与**归因**,不参与成败。
     marks = _cover_transient_marks(page)
     if marks:
-        logger.info(f"[note_components] 封面区还在过渡态 {marks},等它收敛再回读")
-        settled = _poll_cover(
-            page, lambda: True if not _cover_transient_marks(page) else None,
-            _COVER_SETTLE_TIMEOUT_S,
-        )
-        if settled is None:
+        logger.info(f"[note_components] 封面区还有过渡文案 {marks},在收敛窗口内等指纹变化")
+
+    def _changed_state():
+        state = _read_cover_state(page)
+        if state is None or not _cover_changed(before, state):
+            return None
+        fp_changed = bool(state.get("fingerprint")) and (
+            state.get("fingerprint") != before.get("fingerprint"))
+        # 「封面上传中」在场时只认指纹变化。noCover 是**服务端态辅助信号**,平台会不会在
+        # 收图瞬间就先摘掉它没取证过(见 _COVER_STATE_JS 上方注释);旧两段式先等过渡收敛
+        # 再评估,这个信号从未在上传途中被当过完成态 —— 合并轮询不能让它变成上传途中最快
+        # 触发的成功路径,否则上传在服务端失败的单会被静默判成 done(比假阴性更贵:
+        # 成功单永远不会被重试)。
+        if not fp_changed and "封面上传中" in _cover_transient_marks(page):
+            return None
+        return state
+
+    after = _poll_cover(page, _changed_state, _COVER_SETTLE_TIMEOUT_S)
+    if after is None:
+        marks = _cover_transient_marks(page)
+        final = _read_cover_state(page)
+        if "封面上传中" in marks:
             return _cover_error(
                 page, human,
-                f"cover_still_uploading: 封面区 {_COVER_SETTLE_TIMEOUT_S:.0f}s 内一直停在"
-                f"{'/'.join(_COVER_TRANSIENT_TEXTS)}的过渡态;"
-                "**这不是「没换成」** —— 图多半已经传上去了,只是平台还没出结果,原样重试即可",
+                f"cover_still_uploading: 「封面上传中」{_COVER_SETTLE_TIMEOUT_S:.0f}s 后仍在、"
+                "封面区指纹也没变。图可能已被平台收下、也可能这次上传已卡死 —— 两种都与"
+                "取证相容;可原样重试**一次**,重试后仍此态就停手排查,别无界重跑"
+                "(每次重跑都是一次真号会话)",
                 close_modal=False,
                 fingerprint_before=before.get("fingerprint"),
             )
-
-    # ⑧ 回读:封面区真变了才算成功(与"点了就当成功"划清界限)
-    def _changed_state():
-        state = _read_cover_state(page)
-        return state if _cover_changed(before, state) else None
-
-    after = _poll_cover(page, _changed_state, _COVER_PREVIEW_TIMEOUT_S)
-    if after is None:
+        if final is None:
+            # 「读不出」不写成「没变」:整窗判不出现状时,正面承认不知道 ——
+            # 把缺席当证据,回执就会指挥调用方按一个从未观测到的事实做决策
+            return _cover_error(
+                page, human,
+                "cover_state_unreadable_after_confirm: 点了确定、弹窗已关,但收敛窗口内"
+                "封面区现状一直读不出(.operator 判据取不到);换没换成**不知道**,"
+                "不是「没变」—— 按不可确认处置,不要按失败话术去无脑重试",
+                close_modal=False,
+                fingerprint_before=before.get("fingerprint"),
+            )
         return _cover_error(
             page, human,
             "cover_preview_unchanged: 弹窗关了但封面区没变"
-            f"(noCover 还在且缩略图指纹没动,原值 {before.get('fingerprint', '')[:60]!r});"
-            "**不当成功**",
+            f"(noCover 还在且缩略图指纹没动,原值 {before.get('fingerprint', '')[:60]!r}"
+            + (f";当场过渡文案 {marks}" if marks else "")
+            + ");**不当成功**",
             close_modal=False,
             fingerprint_before=before.get("fingerprint"),
         )

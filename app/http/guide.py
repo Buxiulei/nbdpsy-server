@@ -265,6 +265,30 @@ CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 
 CHANGELOG_ENTRIES = [
     {
+        "date": "2026-08-19",
+        "title": "换封面收尾改结果驱动;@ applied 认识编辑器 data-user JSON(两条判据修正)",
+        "kind": "fix",
+        "summary": "①换封面收尾不再等「智能推荐封面生成中」消失 —— 那是平台给它自己 3 张"
+                   "推荐图的生成器,与我们的上传无关,它可以空转超过整个 90 秒窗口(真实案例:"
+                   "一单已成功的换封面被误判 cover_still_uploading 且未提交,换好的封面被丢弃)。"
+                   "现在窗口内封面缩略图指纹一变立即提交;窗口用满仍没变时按当场文案归因:"
+                   "「封面上传中」在场 → cover_still_uploading(语义收窄:重试一次仍此态就停手,"
+                   "别无界重跑);现状整窗读不出 → 新码 cover_state_unreadable_after_confirm"
+                   "(「判不出」不再谎报成「没变」);其余 → cover_preview_unchanged。"
+                   "此前 guide 描述的「等这两句消失后再判」已作废。"
+                   "②@ 提及:0.24.10 的锚点判据不认识编辑器真实形态(id 装在 data-user 属性的"
+                   "JSON 串里),三个真挂上的 @ 全报 mention_not_anchored 假阴性 —— 平台侧"
+                   "atUserList 证实 @ 端到端是通的。已补 JSON 解析一路(回执 via 会是"
+                   "data-user.userId 这种新取值)。**收到 mention_not_anchored 别急着重编辑"
+                   "补 @**:先拿带 xsec_token 的分享链走 notes/extract 核平台实况,假阴性时"
+                   "重编辑是拿真号会话去改一篇本来好的笔记。",
+        "endpoints": [
+            "/api/accounts/{account_id}/note-components",
+            "/api/note-components/{job_id}",
+            "/api/publish-jobs",
+        ],
+    },
+    {
         "date": "2026-08-18",
         "title": "⚠️ 正文里的制表符会把焦点敲出编辑器:打字前一律清洗(与聚焦三修叠加,不是替代)",
         "kind": "fix",
