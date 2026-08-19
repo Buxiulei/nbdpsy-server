@@ -50,6 +50,12 @@ _FIELD_NOTES = {
         "判断一篇笔记是否公开必须写 `permission_code == 0`,写 `not permission_code` "
         "会把 null(未知)误判成公开。"
     ),
+    "deleted_at": (
+        "非空=本系统确认这篇已删(删除链落账或人工核实补记),别再把它当锚点/编辑目标/"
+        "验收样本——死笔记的更新页永远打不开。**空≠活着**:台账同步不对账平台侧消失的行,"
+        "平台上删了台账可能不知道(2026-08-19 实锤三组同题旧篇);判死活的硬办法是带 "
+        "xsec_token 现读(notes/extract)。凡按曝光/时间挑笔记,先滤 deleted_at 非空。"
+    ),
     "sync_status": (
         "pending_id=已发布、待补 note_id(发布当场就落了台账行,平台侧字段还没同步回来);"
         "linked=已关联到发布任务与内容归档(source_publish_job_id / content_archive_id 可用);"
@@ -108,7 +114,8 @@ MANIFEST_ENTRIES = [
             "offset": "query,int=0",
         },
         "returns": "{notes:[{id,account_id,note_id,title,note_url,note_type,published_at,"
-                   "platform_published_at,generated_at,permission_code,permission_msg,"
+                   "platform_published_at,generated_at,deleted_at(0.24.13 起;空≠活着,"
+                   "语义见 meta.field_notes),permission_code,permission_msg,"
                    "visibility_changed_at,visibility_changed_by,sync_status,protected,"
                    "source_publish_job_id,content_archive_id,operator_id,"
                    "related_counselor,note_purpose,purpose_source,content_fetched_at,"
@@ -301,6 +308,9 @@ def _note_view(row: PublishedNote, *, include_content: bool = False) -> dict:
         "visibility_changed_at": _utc(row.visibility_changed_at),
         "visibility_changed_by": row.visibility_changed_by,
         "sync_status": row.sync_status,
+        # 0.24.13 起下发(DEBT #39,一天三咬:按标题清查命中死行/号8 选锚/验收差点拿死行
+        # 当样本)。语义见 _FIELD_NOTES["deleted_at"]:空≠活着。
+        "deleted_at": _utc(row.deleted_at),
         # 保护位:true = 这篇被显式豁免出笔记上限淘汰(见 PUT .../notes/{note_id}/protected)。
         # 列表里给它,是因为 GET /api/managed-accounts 的 protected_count 只说"保了几篇",
         # 说不出"保的是哪几篇",运营没法核对自己标对没有。
