@@ -405,6 +405,12 @@ async def default_catalog_note_id(account_id: int) -> str | None:
     调用方没指定 note_id 时用它兜底:目录查询本身与具体哪篇笔记无关(打开谁的编辑器,
     合集与活动列表都一样),但总得打开一篇。台账里 ``sync_status=pending_id`` 的行还没
     补到 note_id,天然被 ``is_not(None)`` 排除。
+
+    **必须滤掉 ``deleted_at`` 非空的行**(0.24.12,DEBT #39 预言的现行实例):号8 的
+    collections 连挂 6 次(ReadTimeout×4 + 502×2),就是选锚选中了平台侧已删的
+    「测试｜勿发」——死笔记的更新页永远 editor_not_ready,每次调用白烧一个 70-90s 的
+    浏览器会话。⚠️ 台账同步只补 id 不对账"平台上消失的行",平台侧删除可能根本没被记上
+    (那次就是),这道滤网只挡记上了的;记不上的那半修在台账侧,别指望这里。
     """
     async with get_session() as session:
         return await session.scalar(
@@ -412,6 +418,7 @@ async def default_catalog_note_id(account_id: int) -> str | None:
             .where(
                 PublishedNote.account_id == account_id,
                 PublishedNote.note_id.is_not(None),
+                PublishedNote.deleted_at.is_(None),
             )
             .order_by(PublishedNote.published_at.desc(), PublishedNote.id.desc())
             .limit(1)

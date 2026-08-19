@@ -30,6 +30,10 @@
   量出 {}(就位窗口期),旧代码一枪判死 `cover_entry_rect_unmeasurable`。入口改带
   重悬停的 30s 轮询窗口,量到即走;窗口方差是分钟级,运营侧「发布→sync-ledger→等
   10 分钟→fix-cover」节奏仍是主路,本修只救边缘 case。
+- **collections/activities 选锚滤掉已删笔记(号8 生产实锤,DEBT #39 现行实例)**:
+  默认落脚点选中平台侧已删的测试笔记,死笔记更新页永远 editor_not_ready,collections
+  连挂 6 次、每次白烧 70-90s 浏览器会话。选锚补 `deleted_at IS NULL`;台账侧「同步
+  不对账平台消失行」的缺口另记(本次靠人工补记 deleted_at 恢复)。
 - 发版记账:本车原编号 0.24.11,因封面热修(判据修正)插队先发,顺延为 0.24.12。
 
 
