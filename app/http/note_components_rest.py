@@ -154,8 +154,10 @@ MANIFEST_ENTRIES = [
                                         "status='skipped'、applied.original_declaration=true、"
                                         "**零点击**,可安全批量重跑)",
             "title": "body,str|None(整体替换标题;省略/null=不改;**空串=清空标题**,"
-                     "与 null 语义不同;显示长度 >20 直接 422,**不截断**)",
+                     "与 null 语义不同;显示长度 >20 直接 422,**不截断**;"
+                     "**图文与视频笔记都受理**,0.24.13 起)",
             "content": f"body,str|None(整体替换正文;省略/null=不改;"
+                       f"**图文与视频笔记都受理**,0.24.13 起;"
                        f"≤{XHS_MAX_BODY_LENGTH} 字(编辑既存超 {XHS_MAX_BODY_LENGTH} 字笔记时"
                        f"放宽至 max({XHS_MAX_BODY_LENGTH}, 原文长度),**绝不允许变得比原来更长**;"
                        f"硬天花板 {XHS_ABS_BODY_LIMIT});**不支持清空**,空串 422)",
@@ -205,7 +207,9 @@ MANIFEST_ENTRIES = [
                   f"判 max({XHS_MAX_BODY_LENGTH}, 原文长度),不合格是 job 内该步失败不是 422)/ "
                   "给了图片操作却没给 expected_image_count / remove 下标重复或越界 / "
                   "删完原图剩 <1 / 改完总数 >18 / add_images 落盘失败 / "
-                  "台账 note_type 不是图文(视频笔记与 null 一律拒绝);"
+                  "带图片增删时台账 note_type 不是图文(视频没有图列) / "
+                  "只改标题/正文时 note_type 为 null 或未知(图文与视频都受理,0.24.13 起) / "
+                  "**台账已标记删除的笔记一律 422**(死笔记更新页打不开,含 cover 请求);"
                   "422 还包括 cover 自身不合法:扩展名不在白名单 / 文件不存在 / "
                   "**台账 note_type 不是视频**(图文笔记与 null 一律拒绝,图文的封面是第一张图);"
                   "带 cover 时台账查无此 note_id 同样 404;"
@@ -747,12 +751,18 @@ class NoteComponentsRequest(BaseModel):
         }
 
 
-async def _assert_editable_note(session, account_id: int, note_id: str) -> None:
-    """请求带文本/图片编辑时的台账前置校验:这篇必须在台账里、且是**图文**笔记。
+async def _assert_editable_note(session, account_id: int, note_id: str,
+                                *, has_image_ops: bool) -> None:
+    """请求带文本/图片编辑时的台账前置校验,准入按编辑内容分层(0.24.13)。
 
-    编辑走的是更新页深链,只对图文(``noteType=normal``)验证过;视频笔记的更新页结构
-    完全没碰过,而这是一次全量覆盖提交 —— 与其让它排队两分钟后在浏览器层撞墙,不如在
-    入口按台账拦掉(设计 3.1 服务层前置校验)。
+    - **标题/正文编辑:图文与视频都受理** —— 2026-08-19 号5 6a7b4a62 只读探针实证:
+      视频更新页与图文**同构**(同一条深链就绪、同一批标题框/正文框选择器命中、话题
+      chip 同为 tiptap 原子节点),且**没有图片预览区**(hover 遮罩宿主不存在,聚焦链
+      风险反而更低)。此前"视频一律拒"的依据只是"没取证过",不是"结构不同"。
+    - **图片增删:仍只对图文** —— 视频更新页没有图列,add/remove 在那里没有语义。
+    - **已删笔记一律拒**(DEBT #39/#49,2026-08-19 号8 选锚与号1 探针两起实锤):
+      死笔记的更新页永远 editor_not_ready,放进队列就是白烧一个 70-90s 浏览器会话。
+      ⚠️ 台账同步不对账平台消失行,deleted_at 为空不保证活着——这道闸只挡记上了的。
 
     只对**带编辑字段**的请求生效:纯三组件请求的台账要求与老版本一字不变。
     """
@@ -765,15 +775,30 @@ async def _assert_editable_note(session, account_id: int, note_id: str) -> None:
     if row is None:
         raise NotFoundError(
             f"账号 {account_id} 的台账里没有 note_id={note_id} 的笔记;"
-            f"改标题/正文/图片要按台账认这篇是不是图文笔记,查不到就不编辑"
+            f"改标题/正文/图片要按台账认这篇的类型与存活,查不到就不编辑"
         )
-    if row.note_type not in _IMAGE_NOTE_TYPES:
+    if row.deleted_at is not None:
         raise HTTPException(
             status_code=422,
-            detail=f"note_id={note_id} 的台账 note_type={row.note_type!r},不是图文笔记"
-                   f"(图文为 {'/'.join(_IMAGE_NOTE_TYPES)});"
-                   f"文本/图片编辑只对图文笔记验证过,视频笔记与未知类型一律拒绝。"
-                   f"note_type 为 null 说明台账还没同步到这篇的平台类型,先同步再编辑",
+            detail=f"note_id={note_id} 在台账里已标记删除(deleted_at={row.deleted_at}),"
+                   f"死笔记的更新页永远打不开;若别的来源显示它还活着,先核实台账删除标记",
+        )
+    if has_image_ops:
+        if row.note_type not in _IMAGE_NOTE_TYPES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"note_id={note_id} 的台账 note_type={row.note_type!r};"
+                       f"**图片增删只对图文笔记**(图文为 {'/'.join(_IMAGE_NOTE_TYPES)}),"
+                       f"视频更新页没有图列。标题/正文编辑视频可用(0.24.13 起),"
+                       f"把 add_images/remove_image_indexes 去掉再发",
+            )
+    elif row.note_type not in _IMAGE_NOTE_TYPES + _VIDEO_NOTE_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"note_id={note_id} 的台账 note_type={row.note_type!r} 未知;"
+                   f"标题/正文编辑受理图文({'/'.join(_IMAGE_NOTE_TYPES)})与视频"
+                   f"({'/'.join(_VIDEO_NOTE_TYPES)})。note_type 为 null 说明台账还没"
+                   f"同步到这篇的平台类型,先同步再编辑",
         )
 
 
@@ -794,6 +819,12 @@ async def _assert_video_note(session, account_id: int, note_id: str) -> None:
         raise NotFoundError(
             f"账号 {account_id} 的台账里没有 note_id={note_id} 的笔记;"
             f"改封面要按台账认这篇是不是视频笔记,查不到就不改"
+        )
+    if row.deleted_at is not None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"note_id={note_id} 在台账里已标记删除(deleted_at={row.deleted_at}),"
+                   f"死笔记的更新页永远打不开,不受理改封面",
         )
     if row.note_type not in _VIDEO_NOTE_TYPES:
         raise HTTPException(
@@ -840,7 +871,10 @@ async def start_note_components_endpoint(
         if await session.get(XhsAccount, account_id) is None:
             raise NotFoundError(f"账号 {account_id} 不存在")
         if edits is not None:
-            await _assert_editable_note(session, account_id, payload.note_id)
+            await _assert_editable_note(
+                session, account_id, payload.note_id,
+                has_image_ops=bool(payload.add_images or payload.remove_image_indexes),
+            )
         if payload.cover:
             await _assert_video_note(session, account_id, payload.note_id)
         # 引用哪篇:显式 quoted_note_id 优先;推导**仅在显式给了 related_counselor 时**

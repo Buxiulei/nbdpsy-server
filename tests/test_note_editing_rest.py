@@ -48,8 +48,9 @@ def _api_role(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
 
 
-async def _seed_note(account_id: int, note_id: str = _NOTE, note_type="normal") -> None:
-    """种一行台账(编辑类请求的前置:得先认得这篇、且是图文)。"""
+async def _seed_note(account_id: int, note_id: str = _NOTE, note_type="normal",
+                     deleted_at=None) -> None:
+    """种一行台账(编辑类请求的前置:得先认得这篇的类型与存活)。"""
     now = datetime(2026, 8, 1)
     async with db_module.async_session() as s:
         s.add(
@@ -57,6 +58,7 @@ async def _seed_note(account_id: int, note_id: str = _NOTE, note_type="normal") 
                 account_id=account_id, note_id=note_id, title="旧标题",
                 note_type=note_type, content_text="旧正文", published_at=now,
                 sync_status="linked", first_seen_at=now, last_synced_at=now,
+                deleted_at=deleted_at,
             )
         )
         await s.commit()
@@ -276,22 +278,90 @@ async def test_ledger_check_is_scoped_by_account(tmp_path, monkeypatch):
         assert r.status_code == 404, r.text
 
 
-async def test_non_image_note_type_is_422(tmp_path, monkeypatch):
-    """非图文(视频 / 类型未知 null)→ 422:更新页结构只对图文验证过,这是全量覆盖提交。"""
+async def test_unknown_note_type_is_still_422(tmp_path, monkeypatch):
+    """note_type=null(台账还没同步到平台类型)→ 422:类型都不知道,不做全量覆盖提交。"""
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("编辑未知型号", "uEdUnknown", _COOKIES)
+        await _seed_note(acc, note_id="unknown-note", note_type=None)
+
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "unknown-note", "content": "新正文"},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 422, r.text
+        assert "note_type" in r.text
+        assert await _job_count() == 0
+
+
+async def test_video_note_content_edit_is_accepted(tmp_path, monkeypatch):
+    """视频笔记的标题/正文编辑受理(0.24.13):更新页与图文同构已真号取证。
+
+    2026-08-19 号5 6a7b4a62 只读探针:同一条深链就绪、`_TITLE_INPUT`/`_BODY_EDITOR`
+    同选择器命中、话题 chip 同为 tiptap 原子节点、**无图片预览区**。"视频一律拒"的
+    旧依据是"没取证过",不是"结构不同"——取证补上,闸按证据放行。
+    """
     _api_role(monkeypatch, tmp_path)
     async with rest_client(tmp_path, monkeypatch) as c:
         acc = await seed_account("编辑视频号", "uEdVideo", _COOKIES)
         await _seed_note(acc, note_id="video-note", note_type="video")
-        await _seed_note(acc, note_id="unknown-note", note_type=None)
 
-        for note_id in ("video-note", "unknown-note"):
-            r = await c.post(
-                f"/api/accounts/{acc}/note-components",
-                json={"note_id": note_id, "content": "新正文"},
-                headers=bearer(ADMIN_KEY),
-            )
-            assert r.status_code == 422, f"{note_id} -> {r.text}"
-            assert "note_type" in r.text
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "video-note", "title": "新标题", "content": "新正文"},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 202, r.text
+        assert await _job_count() == 1
+
+
+async def test_video_note_image_ops_stay_422(tmp_path, monkeypatch):
+    """视频笔记的图片增删仍拒:视频更新页没有图列,add/remove 在那里没有语义。"""
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("编辑视频图号", "uEdVideoImg", _COOKIES)
+        await _seed_note(acc, note_id="video-note", note_type="video")
+
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "video-note", "remove_image_indexes": [1],
+                  "expected_image_count": 3},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 422, r.text
+        assert "图片增删" in r.text
+        assert await _job_count() == 0
+
+
+async def test_deleted_note_edit_is_422(tmp_path, monkeypatch):
+    """台账已标记删除的笔记一律拒(DEBT #39/#49):死笔记更新页永远 editor_not_ready,
+    放进队列就是白烧一个 70-90s 浏览器会话。编辑与改封面两条入口都要拦。"""
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("编辑死行号", "uEdDead", _COOKIES)
+        await _seed_note(acc, note_id="dead-normal", note_type="normal",
+                         deleted_at=datetime(2026, 8, 11))
+        await _seed_note(acc, note_id="dead-video", note_type="video",
+                         deleted_at=datetime(2026, 8, 11))
+
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "dead-normal", "content": "新正文"},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 422, r.text
+        assert "已标记删除" in r.text
+
+        cover = tmp_path / "cover.png"
+        cover.write_bytes(b"fake-png")
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "dead-video", "cover": str(cover)},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 422, r.text
+        assert "已标记删除" in r.text
         assert await _job_count() == 0
 
 

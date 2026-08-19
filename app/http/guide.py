@@ -266,6 +266,24 @@ CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 CHANGELOG_ENTRIES = [
     {
         "date": "2026-08-19",
+        "title": "视频笔记开放标题/正文编辑;台账已删笔记在入口一律拒",
+        "kind": "feature",
+        "summary": "①POST note-components 的 title/content 现在**对视频笔记也受理**"
+                   "(真号只读探针实证视频更新页与图文同构,同一批选择器直接命中,且没有"
+                   "图片预览区)。add_images/remove_image_indexes **仍只对图文**(视频没有"
+                   "图列,带图片操作的请求会 422 并提示去掉再发);note_type 为 null 仍 422"
+                   "(先 sync-ledger 再编辑)。②**台账 deleted_at 非空的笔记,编辑与 cover "
+                   "请求一律 422**——死笔记的更新页永远打不开,以前会白烧一个 70-90 秒浏览器"
+                   "会话再报 editor_not_ready。⚠️ 台账同步目前不对账平台侧消失的行,"
+                   "deleted_at 为空不保证活着;若编辑撞 editor_not_ready 且怀疑笔记已删,"
+                   "报服务端核台账。",
+        "endpoints": [
+            "/api/accounts/{account_id}/note-components",
+            "/api/note-components/{job_id}",
+        ],
+    },
+    {
+        "date": "2026-08-19",
         "title": "换封面收尾改结果驱动;@ applied 认识编辑器 data-user JSON(两条判据修正)",
         "kind": "fix",
         "summary": "①换封面收尾不再等「智能推荐封面生成中」消失 —— 那是平台给它自己 3 张"
