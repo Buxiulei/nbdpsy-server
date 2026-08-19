@@ -476,7 +476,14 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "publish_host_not_found": _e("页面上没有发布按钮宿主元素"),
     "publish_button_not_located": _e("宿主像素带内没找到足够的小红书红像素,定位不出发布按钮"),
     "publish_point_mismatch": _e("算出的发布按钮落点上命中的不是发布按钮,拒绝盲点"),
-    "editor_not_ready": _e("更新页始终没渲染出编辑器就绪标志"),
+    "editor_not_ready": _e(
+        "更新页始终没渲染出编辑器就绪标志",
+        note="三种成因按频次:①**这篇已在平台被删**(2026-08-19 两起实锤:号8 选锚中死行/"
+             "号1 探针撞 08-11 删了重发的旧篇;台账 deleted_at 为空不保证活着,同步不对账"
+             "平台消失行)——处置=核台账 deleted_at、再带 xsec_token 现读;②creator 域"
+             "需重新扫码;③note_id 不属于本号。0.24.13 起入口按台账 deleted_at 预拦,"
+             "仍收到本码时优先怀疑①的\"台账没记上\"形态,别先去重扫码(那要动生产会话)。",
+    ),
     "skipped_due_to_abort": _e("前序破坏性编辑步失败,本步一次都没执行"),
     "restore_exception": _e("失败回滚(还原原状)时抛异常"),
     "components_exception": _e("组件编辑任务在 sync_client 层抛异常中断"),
