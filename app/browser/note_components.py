@@ -76,7 +76,7 @@ from app.browser.note_editing_images import (
     image_gate,
     remove_images as remove_images_step,
 )
-from app.browser.sync_human_actions import SyncHumanActions
+from app.browser.sync_human_actions import SyncHumanActions, sanitize_typing_text
 
 # 更新页深链(设计 2.1,三次独立验证成功)。**优先用它定位**,不走"笔记管理页悬停点第 3
 # 个图标"那条路 —— 那条路上①权限设置与③编辑的 class 完全相同、④是删除,调研期间已真的
@@ -3557,7 +3557,10 @@ def _verify_after_submit(
         read_back["title"] = got
         # 标题用**全等**(归一后):没有"末尾会被追加东西"的情形。读不出 → None(未确认),
         # 绝不当成"清空成功"——`title=""` 时 _norm(None) == _norm("") 会把定位失败谎报成生效。
-        verified["title"] = None if got is None else (_norm(got) == _norm(title))
+        # 目标侧先过打字层同一把清洗(0.24.12 审查):实际敲进编辑器的是清洗后的文本,
+        # 拿未清洗目标比,含 C0/DEL 的标题会永远报未生效 → 调用方按回执重跑破坏性重编辑
+        verified["title"] = None if got is None else (
+            _norm(got) == _norm(sanitize_typing_text(title)))
         if verified["title"] is not True:
             logger.error(
                 f"[note_components] 标题回读未生效:期望 {title[:40]!r},实读 {got!r}"
@@ -3567,7 +3570,9 @@ def _verify_after_submit(
         read_back["content"] = got
         # **这里才用前缀判据**:活动步已经把话题追加到正文末尾了,全等必然假阴性。
         # 编辑器内那一步用的是全等(note_editing.apply_content_edit),两条判据别混用。
-        verified["content"] = None if got is None else content_prefix_ok(got, content)
+        # 同上:前缀判据的目标侧也过同一把清洗,两侧才在同一尺度上
+        verified["content"] = None if got is None else content_prefix_ok(
+            got, sanitize_typing_text(content))
         if verified["content"] is not True:
             logger.error(
                 f"[note_components] 正文回读未生效:实读 {(got or '')[:60]!r} "
@@ -4087,7 +4092,10 @@ _COVER_MODAL_FILE_INPUT = "input.upload-input[type='file']"
 _COVER_MODAL_CONFIRM = ".btn-confirm"
 _COVER_MODAL_CANCEL = ".cancelBtn"
 # 各段窗口(秒):都按"真页面最慢那一次"给,失败路径靠它们收敛而不是干等
-_COVER_OPERATOR_TIMEOUT_S = 4.0    # 悬停后等浮层渲染
+_COVER_OPERATOR_TIMEOUT_S = 4.0    # 悬停后等浮层渲染(单拍)
+# 「修改封面」入口从出现到矩形可量的就位窗口(0.24.12,job f3caddce):发布后紧跟补救,
+# 「智能推荐封面生成中」期间入口在、矩形量出 {};窗口内带重悬停轮询,量到即走
+_COVER_ENTRY_SETTLE_TIMEOUT_S = 30.0
 _COVER_MODAL_OPEN_TIMEOUT_S = 10.0  # 点入口后等弹窗
 _COVER_INPUT_TIMEOUT_S = 8.0       # 切 tab 后等 file input 懒挂载
 _COVER_CONFIRM_TIMEOUT_S = 30.0    # 等平台收下这张图、「确定」解禁(上传要时间)
@@ -4351,35 +4359,57 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[s
 
     # ② 入口按**实测矩形中心**点:它与「遇到问题?」贴得极近且有 tooltip 覆盖区,
     #    element.click() 的可点性判定会撞上去(真号两轮取证都靠坐标点才命中)
-    entry = _poll_cover(
-        page, lambda: page.query_selector(_COVER_OPERATOR_TEXT), _COVER_OPERATOR_TIMEOUT_S
-    )
-    if entry is None:
-        return _cover_error(
-            page, human,
-            f"cover_entry_not_found: 悬停缩略图后仍没找到「{_COVER_ENTRY_TEXT}」"
-            f"({_COVER_OPERATOR_TEXT});真实结构见 observed.cover_section_html",
-            close_modal=False,
+    # 入口就位有窗口期(0.24.12,job f3caddce 生产实锤):发布后紧跟补救时,「智能推荐
+    # 封面生成中」期间入口元素在、矩形却量出 {}(浮层没渲染完),一枪定生死会把时序问题
+    # 判成结构问题。窗口内带重悬停轮询:每一拍重新悬停缩略图唤浮层再找再量,量到即走;
+    # 窗口用满仍量不到才报错。文案不符/命中红线词仍**立即中止不重试**——那不是时序问题。
+    entry = None
+    box: Dict[str, Any] = {}
+    entry_deadline = time.monotonic() + _COVER_ENTRY_SETTLE_TIMEOUT_S
+    while True:
+        entry = _poll_cover(
+            page, lambda: page.query_selector(_COVER_OPERATOR_TEXT), _COVER_OPERATOR_TIMEOUT_S
         )
-    try:
-        entry_text = _norm(entry.inner_text())
-        box = entry.bounding_box() or {}
-    except Exception as exc:  # noqa: BLE001
-        return _cover_error(page, human, f"cover_entry_unreadable: {exc}", close_modal=False)
-    if _COVER_ENTRY_TEXT not in entry_text or any(k in entry_text for k in _COVER_FORBIDDEN):
-        return _cover_error(
-            page, human,
-            f"cover_entry_text_mismatch: {_COVER_OPERATOR_TEXT} 的文案是 {entry_text[:30]!r},"
-            f"不是「{_COVER_ENTRY_TEXT}」——不敢点(旁边就是「遇到问题?」与推荐封面)",
-            close_modal=False,
-        )
-    if not (box.get("width") and box.get("height")):
-        return _cover_error(
-            page, human,
-            f"cover_entry_rect_unmeasurable: 「{_COVER_ENTRY_TEXT}」量不到矩形({box}),"
-            "按坐标点是躲开 tooltip 覆盖区的唯一办法,量不到就不点",
-            close_modal=False,
-        )
+        if entry is not None:
+            try:
+                entry_text = _norm(entry.inner_text())
+                box = entry.bounding_box() or {}
+            except Exception as exc:  # noqa: BLE001
+                return _cover_error(page, human, f"cover_entry_unreadable: {exc}",
+                                    close_modal=False)
+            if _COVER_ENTRY_TEXT not in entry_text or any(
+                    k in entry_text for k in _COVER_FORBIDDEN):
+                return _cover_error(
+                    page, human,
+                    f"cover_entry_text_mismatch: {_COVER_OPERATOR_TEXT} 的文案是 "
+                    f"{entry_text[:30]!r},不是「{_COVER_ENTRY_TEXT}」——不敢点"
+                    "(旁边就是「遇到问题?」与推荐封面)",
+                    close_modal=False,
+                )
+            if box.get("width") and box.get("height"):
+                break
+        if time.monotonic() >= entry_deadline:
+            if entry is None:
+                return _cover_error(
+                    page, human,
+                    f"cover_entry_not_found: 悬停缩略图后仍没找到「{_COVER_ENTRY_TEXT}」"
+                    f"({_COVER_OPERATOR_TEXT});真实结构见 observed.cover_section_html",
+                    close_modal=False,
+                )
+            return _cover_error(
+                page, human,
+                f"cover_entry_rect_unmeasurable: 「{_COVER_ENTRY_TEXT}」在 "
+                f"{_COVER_ENTRY_SETTLE_TIMEOUT_S:.0f}s 内始终量不到矩形({box}),"
+                "按坐标点是躲开 tooltip 覆盖区的唯一办法,量不到就不点;"
+                "多与「智能推荐封面生成中」的就位窗口相关,稍后原样重试一次,仍此码再排查",
+                close_modal=False,
+            )
+        if thumb is not None:
+            try:
+                human.hover(thumb, reason="重悬停封面缩略图(等「修改封面」矩形就位)")
+            except Exception:  # noqa: BLE001 — 悬停失败不致命,下一拍再试
+                pass
+        page.wait_for_timeout(1200)
     center = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
     human.click(
         entry, random_offset=False,

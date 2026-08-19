@@ -299,14 +299,20 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "original_not_applied": _e("点满封顶轮数开关仍未进入目标态"),
     "original_exception": _e("原创声明步抛异常中断"),
 
-    # --- 正文框(content_box):话题与 @ 提及共用的入口 -----------------------------
-    # 两条路径(补话题 / @ 账号)第一步都要先找到并聚焦正文框,失败时同码同处置。
+    # --- 正文框(content_box):改正文 / 补话题 / @ 提及共用的入口 -------------------
+    # 三条路径第一步都要先聚焦正文框(0.24.12 起共用 _focus_body_editor),失败时同码同处置;
+    # 正文步的本码嵌在 content_type_failed 的 reason 里。
     "content_box_not_found": _e(
         "四种选择器都没命中正文编辑框,本步整批跳过(不阻断发布,笔记照发)"),
     "content_box_focus_failed": _e(
-        "点了正文框但 activeElement 回读仍不在 contenteditable 里,连点两次都没聚上",
-        note="不验焦点就打字 = 把话题/@ 打进虚空还以为是「下拉没匹配」。"
-             "RCA 2026-08-09(号6播客)起失败条目自带当场取证字段,成因仍未明。",
+        "正文框聚焦失败:候选落点复核全不过(常态是**零点击**——复核不过一律不点),"
+        "或点了(封顶 4 次/3 轮)但 activeElement 回读仍不在 contenteditable 里",
+        "retry", "high",
+        note="成因已定案(0.24.12,2026-08-16/17 生产回执):①图片预览区 hover 遮罩接管落点"
+             "(上一步鼠标停在图片区);②矮视口下正文框被顶出视口。失败条目自带取证:"
+             "focus_candidates(每个候选的落点/复核/点没点)、hover_masks_before/after"
+             "(None=读不出,不是 0)、mouse_parked_at、矩形与视口高。整体重试有效"
+             "(聚焦入口已带挪鼠标/换点/再滚,失败即弃提交笔记原样未动)。",
     ),
 
     # --- 话题(topics) -----------------------------------------------------------
@@ -413,9 +419,27 @@ ERROR_CODES: dict[str, dict[str, str]] = {
         "新正文长度超过该笔记允许的上限 max(900, 原文长度)", "fix_request", "high",
         note="编辑期只许不变长(0.23.2 起):把正文压到回执给的上限内再发。"),
     "body_editor_not_found": _e("正文编辑器未命中或滚不进视口"),
-    "content_type_failed": _e("往正文编辑器敲字时抛异常"),
+    "content_type_failed": _e(
+        "正文写入步失败:聚焦拒点(reason 内嵌 content_box_focus_failed 及其取证,非异常)、"
+        "清空不净,或敲字时抛异常",
+        note="0.24.12 起本码承载的不只是异常:聚焦复核不过会零点击判败(取证见内嵌的 "
+             "content_box_focus_failed 字段),按「抛异常」类瞬态错误建模会漏掉这条支。",
+    ),
     "content_readback_mismatch": _e("正文回读值与目标不符"),
     "content_read_exception": _e("读取笔记正文时抛异常"),
+    "content_sanitized_to_empty": _e(
+        "正文清洗控制字符后为空/纯空白,拒绝执行(否则等于清空整篇笔记)",
+        "fix_request", "high",
+        note="0.24.12 新增守卫:REST min_length=1 只拦字面空串,纯控制字符(\\x01、单个"
+             "\\t 等)会被打字层清洗成空,若放行则清空后打零字、空==空全等闸报 done——"
+             "一篇好笔记被静默清空且回执全绿。收到本码去查调用方的基底数据来源。",
+    ),
+    "title_sanitized_to_empty": _e(
+        "标题清洗控制字符后为空/纯空白;要清空标题请显式传空串",
+        "fix_request", "high",
+        note="与 content_sanitized_to_empty 同族:清空标题是合法意图但必须显式表达,"
+             "纯控制字符垃圾输入不当「清空」执行。",
+    ),
 
     # --- 可见性与权限(visibility / permission) ----------------------------------
     "unsupported_privacy": _e(

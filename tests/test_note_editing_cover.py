@@ -159,7 +159,7 @@ class CoverPage:
                  confirm_never_enables=False, modal_never_closes=False,
                  preview_unchanged=False, settle_after_s=0.0, never_settles=False,
                  recommend_spins_forever=False, nocover_clears_early=False,
-                 state_unreadable_after_confirm=False):
+                 state_unreadable_after_confirm=False, entry_rect_ready_after_s=0.0):
         self.no_cover = no_cover
         self.fingerprint = fingerprint
         self.section_absent = section_absent
@@ -177,6 +177,9 @@ class CoverPage:
         # 平台自家「智能推荐封面生成中」的转圈,与我们的上传互不相干且可能永不收敛
         # (job eb2602e7,2026-08-19 咪问首发:空转超过整个 90s 窗口)
         self.recommend_spins_forever = recommend_spins_forever
+        # 「修改封面」入口的矩形要多少秒后才量得到(job f3caddce:发布后紧跟补救,
+        # 入口在、矩形量出 {});0 = 一直量得到
+        self.entry_rect_ready_after_s = entry_rect_ready_after_s
         # 平台在收图瞬间就先摘掉服务端态 noCover(注释自认「会不会当场摘掉没取证过」的
         # 那种可能行为):指纹还没变、图还在传,辅助信号先翻了
         self.nocover_clears_early = nocover_clears_early
@@ -304,7 +307,10 @@ class CoverPage:
         if sel == bnc._COVER_OPERATOR_TEXT:
             if self.section_absent or self.operator_absent:
                 return []
-            return [_El("修改封面", on_click=self._open_modal)]
+            box = None
+            if self.entry_rect_ready_after_s and self.clock.now < self.entry_rect_ready_after_s:
+                box = {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0}
+            return [_El("修改封面", on_click=self._open_modal, box=box)]
         if sel == bnc._COVER_MODAL:
             return [self._modal_el()] if self.modal_open else []
         if sel in ("智能推荐封面", "PK封面"):
@@ -323,6 +329,7 @@ def _fast_cover_windows(monkeypatch):
         "_COVER_OPERATOR_TIMEOUT_S", "_COVER_MODAL_OPEN_TIMEOUT_S",
         "_COVER_INPUT_TIMEOUT_S", "_COVER_CONFIRM_TIMEOUT_S",
         "_COVER_MODAL_CLOSE_TIMEOUT_S", "_COVER_SETTLE_TIMEOUT_S",
+        "_COVER_ENTRY_SETTLE_TIMEOUT_S",
     ):
         monkeypatch.setattr(bnc, name, 0.4)
 
@@ -588,6 +595,35 @@ def test_unreadable_state_after_confirm_is_unknown_not_unchanged():
     assert outcome["status"] == "error"
     assert "cover_state_unreadable_after_confirm" in outcome["reason"]
     assert "cover_preview_unchanged" not in outcome["reason"]
+
+
+def test_entry_rect_unmeasurable_is_polled_with_rehover_until_ready(monkeypatch):
+    """入口矩形就位有窗口期(job f3caddce,2026-08-19 聊创伤):量不到不一枪判死。
+
+    发布后紧跟补救时,「智能推荐封面生成中」期间入口元素在、矩形量出 {} —— 旧代码
+    一枪定生死,把时序问题判成结构问题。窗口内带重悬停轮询,量到即走。
+    """
+    page = CoverPage(entry_rect_ready_after_s=8.0)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    monkeypatch.setattr(bnc, "_COVER_ENTRY_SETTLE_TIMEOUT_S", 30.0)
+    outcome, human = _apply(page)
+
+    assert outcome["status"] == "done", outcome
+    assert page.clock.now >= 8.0, "没等到矩形就位就下了结论"
+    assert any("重悬停" in r for r in human.hovers), "窗口内必须重悬停唤浮层再量"
+    _assert_no_forbidden_click(human)
+
+
+def test_entry_rect_never_ready_reports_unmeasurable_after_window(monkeypatch):
+    """窗口用满仍量不到 → 报 cover_entry_rect_unmeasurable(语义不变,只是不再秒判)。"""
+    page = CoverPage(entry_rect_ready_after_s=10_000.0)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    monkeypatch.setattr(bnc, "_COVER_ENTRY_SETTLE_TIMEOUT_S", 30.0)
+    outcome, _human = _apply(page)
+
+    assert outcome["status"] == "error"
+    assert "cover_entry_rect_unmeasurable" in outcome["reason"]
+    assert page.clock.now >= 30.0, "没把就位窗口用满就放弃了"
 
 
 def test_static_recommend_cover_label_is_not_treated_as_transient():

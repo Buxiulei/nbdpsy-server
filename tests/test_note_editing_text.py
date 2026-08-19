@@ -426,6 +426,109 @@ def test_apply_title_edit_readback_normalizes_whitespace():
 
 
 @pytest.mark.unit
+def test_content_of_pure_control_chars_is_rejected_not_executed_as_clear():
+    """P0 守卫(0.24.12 审查):纯控制字符正文清洗后为空 → 整单拒绝,零动作。
+
+    REST min_length=1 只拦字面空串;"\\x01" 一路放行的话:清洗成空 → 长度闸 0≤900 过 →
+    清空整篇后打零字 → 空==空全等闸报 done —— 一篇好笔记被静默清空且回执全绿。清洗之前
+    这类输入是 fail-closed 的(readback_mismatch),清洗不能把它翻成毁数据。
+    """
+    page = FakePage(boxes=[_box()], bodies=["原来的正文内容"])
+    human = FakeHuman()
+
+    result = ne.apply_content_edit(page, human, "\x01")
+
+    assert result["status"] == "error"
+    assert result["reason"].startswith("content_sanitized_to_empty")
+    assert human.calls == [], "守卫必须在任何点击/清空动作之前挡下"
+    assert result["body_before"] == "原来的正文内容"
+
+
+@pytest.mark.unit
+def test_content_of_single_tab_is_rejected_not_executed_as_clear():
+    """单个 "\\t" 清洗成单空格、归一后为空 —— 同样拒绝(拿一个空格覆盖全文同属毁数据)。"""
+    page = FakePage(boxes=[_box()], bodies=["原来的正文内容"])
+    human = FakeHuman()
+
+    result = ne.apply_content_edit(page, human, "\t")
+
+    assert result["status"] == "error"
+    assert result["reason"].startswith("content_sanitized_to_empty")
+    assert human.calls == []
+
+
+@pytest.mark.unit
+def test_length_limit_normalizes_chip_separators_on_both_sides():
+    """长度闸两侧同一把尺(0.24.12 审查):原文侧也过话题分隔归一,chip 间空格不白送额度。
+
+    原文侧只清洗不归一的话,原文里每个话题分隔空格都会白送一字额度 ——「编辑不许变长」
+    可被超出 s 字(s=chip 分隔空白数)。
+    """
+    body_before = ("字" * 990) + " #A[话题]# #B[话题]# #C[话题]#"
+    expected = len(ne.sanitize_typing_text(ne.normalize_topic_separators(body_before)))
+    too_long = "新" * (expected + 1)
+    page = FakePage(boxes=[_box()], bodies=[body_before])
+    human = FakeHuman()
+
+    result = ne.apply_content_edit(page, human, too_long)
+
+    assert result["status"] == "error"
+    assert result["reason"].startswith("content_too_long_for_note")
+    assert f"原 {expected} 字" in result["reason"], "上限必须按归一+清洗后的原文长度报"
+
+
+@pytest.mark.unit
+def test_title_of_pure_control_chars_is_rejected_not_treated_as_clear():
+    """纯控制字符标题不当「清空」执行:清空是合法意图,但必须显式传 ""。"""
+    page = FakePage(boxes=[_box()], titles=["旧标题"])
+    human = FakeHuman()
+
+    result = ne.apply_title_edit(page, human, "\x08")
+
+    assert result["status"] == "error"
+    assert result["reason"].startswith("title_sanitized_to_empty")
+    assert human.calls == [], "守卫必须在任何动作之前挡下"
+
+
+@pytest.mark.unit
+def test_title_with_embedded_control_char_compares_on_cleaned_scale():
+    """标题带嵌入 C0(打字层会剥掉)→ 比对侧同一把尺子,不再黑箱假失败。
+
+    旧行为:下游敲进去的是清洗后的「标题尾」,全等却拿未清洗的「标题\\x08尾」比 →
+    title_readback_mismatch,mismatch 串两边肉眼全同。
+    """
+    page = FakePage(boxes=[_box()], titles=["旧标题", "", "标题尾"])
+    human = FakeHuman()
+
+    result = ne.apply_title_edit(page, human, "标题\x08尾")
+
+    assert result["status"] == "done", result
+    assert human.kinds("type") == [("type", "标题尾")], "敲进去的必须是清洗后的文本"
+
+
+@pytest.mark.unit
+def test_focus_scrolls_before_parking_mouse():
+    """顺序硬约束(0.24.12 审查 P1):先滚后停靠。
+
+    human.scroll 的滚轮打在**鼠标当前位置**(创作中心翻页那条已付学费的机制),而停靠的
+    退化位在视口左侧空白带 —— 先停靠再滚,滚轮打在内容列之外,内层容器收不到滚动,
+    编辑器永远进不了视口,整步假阴性判败。编辑器首轮在视口外的页面上,滚动必须发生在
+    停靠 hover 之前。
+    """
+    page = FakePage(boxes=[_box(y=-300.0), _box()],
+                    masks=[{"x": 0.0, "y": 150.0, "w": 400.0, "h": 100.0}])
+    human = FakeHuman()
+
+    ok, _forensic = ne._focus_body_editor(page, human, intent="正文框")
+
+    assert ok is True
+    kinds = [k for k, _ in human.calls]
+    assert "scroll" in kinds and "hover" in kinds
+    assert kinds.index("scroll") < kinds.index("hover"), \
+        "必须先滚后停靠:停靠完再滚,滚轮就打在内容列之外"
+
+
+@pytest.mark.unit
 def test_apply_title_edit_clear_to_empty_is_done():
     """``title=""`` 清空标题:读回空串就是成功(不是"没读到")。"""
     page = FakePage(boxes=[_box()], titles=["旧标题", "", ""])

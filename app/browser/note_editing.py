@@ -531,6 +531,21 @@ def apply_title_edit(page, human, new_title: str) -> dict:
     把残缺真发布。怎么处置(设计 4.4 的弃提交)是编排层 T6 的事,本函数只如实报状态,
     不点发布、不做补救。
     """
+    # 与正文/打字层同一把尺子(0.24.12 审查):下游 type_text 入口会清洗控制字符,这里若拿
+    # 未清洗目标做全等,含 C0/DEL 的标题就永远 title_readback_mismatch(mismatch 串两边
+    # 肉眼全同的黑箱假失败)。清洗后为空而原请求非空 = 纯控制字符垃圾输入,不当「清空标题」
+    # 执行 —— 清空是合法意图,但必须显式传 ""。
+    cleaned_title = sanitize_typing_text(new_title)
+    if new_title and not _norm(cleaned_title):
+        return {
+            "status": "error",
+            "reason": "title_sanitized_to_empty: 标题清洗控制字符后为空/纯空白;"
+                      "要清空标题请显式传空串",
+            "title_before": read_title_value(page),
+            "title_read_back": None,
+        }
+    new_title = cleaned_title
+
     title_before = read_title_value(page)
     box = _scroll_into_view(page, human, [_TITLE_INPUT], intent="标题框")
     if box is None:
@@ -620,6 +635,20 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     # 16 单一个真失败都没有。清洗口径与打字层兜底**共用同一个函数**(见 sanitize_typing_text),
     # 两边各写一份迟早漂移成"拿两把尺子量"。
     new_content = sanitize_typing_text(new_content)
+    # 清洗后空目标守卫(0.24.12 审查 P0):REST 的 min_length=1 只拦字面空串,纯控制字符
+    # ("\x01" / 单个 "\t"…)会被清洗成空/纯空白 —— 不拦的话,长度闸 0≤900 放行、清空后
+    # 打零字、空==空全等闸再报 done:一篇好笔记被静默清空且回执全绿。清洗之前这类输入
+    # 是 fail-closed 的(readback_mismatch),不能让清洗把它翻成毁数据。清空整篇正文
+    # 不是本端点支持的意图,一律拒。
+    if not _norm(new_content):
+        return {
+            "status": "error",
+            "reason": "content_sanitized_to_empty: 正文清洗控制字符后为空/纯空白,拒绝执行"
+                      "(否则等于清空整篇笔记);请检查调用方的基底数据来源",
+            "body_before": body_before,
+            "topics_dropped": topics_dropped,
+            "body_read_back": None,
+        }
 
     # 长度闸,**动手之前判**(判据先于破坏):不合格就零点击、零清空,笔记原样未动。
     # 放在这里而不是 REST 层,是因为判据要用**这篇的原文长度**,REST 拿不到(台账里的
@@ -639,7 +668,9 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     # 两边两把尺子 —— 平台现读里那 50 个 CRLF 会白送 50 字额度。清洗只减不增,所以这只会
     # 让闸更严不会更松;代价是**存量笔记里控制字符越多、可写回的余量越小**(下界 900 仍在,
     # 900 字以内的编辑不受影响)。
-    original_length = len(sanitize_typing_text(body_before or ""))
+    # 归一+清洗**两道都过**再量(0.24.12 审查):新正文侧是先归一话题分隔再清洗才量的,
+    # 原文侧少归一这半道,chip 间分隔空格就会白送等量额度,「编辑不许变长」被超出 s 字
+    original_length = len(sanitize_typing_text(normalize_topic_separators(body_before or "")))
     length_limit = max(XHS_MAX_BODY_LENGTH, original_length)
     if len(new_content) > length_limit:
         return {
@@ -852,7 +883,10 @@ _FOCUS_FORENSICS_JS = r"""(pt) => {
     let inside = null;
     if (Array.isArray(pt) && pt.length === 2) {
         let el = document.elementFromPoint(pt[0], pt[1]);
-        inside = !!(primary && el && primary.contains(el));
+        // 「读不出」与「确定不在」分开(0.24.12 审查):elementFromPoint 返回 null(视口外/
+        // 边缘像素)或 primary 瞬时不在(重渲染中)时留 null —— 写成 false 会把「不知道」
+        // 当成「被什么挡住了」送进取证,下游 RCA 按候选链归因就走偏了
+        inside = (primary && el) ? primary.contains(el) : null;
         const parts = [];
         for (let i = 0; i < 5 && el; i++) {   // 落点元素本身 + 最多 4 层祖先
             const cls = typeof el.className === 'string' ? el.className.slice(0, 40) : '';
@@ -1130,8 +1164,11 @@ def _focus_body_editor(page, human, *, intent: str) -> tuple[bool, dict]:
     park: dict = {}
     candidates_log: list[dict] = []
     for attempt in range(_FOCUS_TRIES):
-        # 每轮都挪一次鼠标:上一轮的失败点击同样会把鼠标留在遮罩上
-        park = _park_mouse_off_masks(page, human)
+        # 顺序必须「先滚后停靠」(0.24.12 审查 P1):human.scroll 的滚轮打在**鼠标当前
+        # 位置**(创作中心翻页那条已付过学费的机制),而停靠的退化位在视口左侧空白带 ——
+        # 停靠完再滚,滚轮打在内容列之外,页面若由内层容器滚动则整轮空转,编辑器永远进
+        # 不了视口,假阴性判败。先用上一步留下的鼠标位滚(旧行为,生产验证过),滚到位
+        # 再停靠;停靠只挪鼠标不滚动,几何不变,矩形便宜地重取一次求稳。
         box = _scroll_into_view(page, human, [_BODY_EDITOR], intent=intent)
         if box is None:
             continue
@@ -1139,6 +1176,9 @@ def _focus_body_editor(page, human, *, intent: str) -> tuple[bool, dict]:
         if attempt:
             # 第二轮起先改几何再试:重复上一轮一模一样的动作只是复读
             box = _nudge_editor_into_view(page, human, box) or box
+        # 每轮都停靠一次:上一轮的失败点击同样会把鼠标留在遮罩上
+        park = _park_mouse_off_masks(page, human)
+        box = _locate(page, [_BODY_EDITOR]) or box
         for point in _focus_click_candidates(box):
             probe = _focus_forensics(page, point)
             inside = probe.get("point_inside_editor")
@@ -1156,6 +1196,10 @@ def _focus_body_editor(page, human, *, intent: str) -> tuple[bool, dict]:
             last_click = point
             clicks += 1
             entry["clicked"] = True
+            # 真点过的候选绝不因日志截断丢失(0.24.12 审查):截断发生在 clicked 置位之前,
+            # 第 9 个及以后的候选真点了回执里却全是 clicked=false,风控口径也会少记点击
+            if all(e is not entry for e in candidates_log):
+                candidates_log.append(entry)
             human.click(point, reason=f"聚焦{intent}")
             human.wait(0.2, 0.5, context="聚焦后停顿")
             try:
