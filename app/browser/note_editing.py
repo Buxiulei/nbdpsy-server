@@ -59,6 +59,13 @@ _TOPIC_PATTERN = re.compile(r"#([^#\[\]]+)\[话题\]#")
 # 的 ``_TRAILING_HASHTAGS_RE`` 同口径)。
 _TOPIC_CHIP_SEP_PATTERN = re.compile(r"(\[话题\]#)[\s　]+(?=#[^#\[\]]+\[话题\]#)")
 
+# 正文**尾部连排**的话题标记段(0.24.14「编辑内保留」)。chip 口径与 ``_TOPIC_PATTERN`` 一致,
+# 标记之间与末尾允许半角/全角空白(与 ``_TOPIC_CHIP_SEP_PATTERN`` 同口径)。``$`` 锁死"一路
+# 连排到结尾"——中间夹一个正文字符,这一段就整体不算尾部,正则在那个位置根本匹配不上,于是
+# 只会命中真正贴着结尾的那一串。``re.search`` 取的是**最左**的可行起点,故整串尾部标记会被
+# 一次剥净,不会只剥掉最后一个。
+_TAIL_TOPICS_PATTERN = re.compile(r"(?:[\s　]*#[^#\[\]]+\[话题\]#)+[\s　]*$")
+
 
 def plan_image_removal(indexes: list[int]) -> list[int]:
     """删除下标 → 实际下手顺序:去重后**降序**。
@@ -126,6 +133,40 @@ def normalize_topic_separators(body: str | None) -> str:
     匹配。归一只减不增长度(吞空白),故不改变"编辑不许变长"的语义。
     """
     return _TOPIC_CHIP_SEP_PATTERN.sub(r"\1", body or "")
+
+
+def split_tail_topics(body: str | None) -> tuple[str, list[str]]:
+    """把正文**尾部连排**的话题标记段剥出来:返回 ``(剥完的正文, 尾部话题名单)``。
+
+    0.24.14「编辑内保留」的第一步(DEBT #52)。调用方(运营工具)拿平台现读的正文当基底
+    回写,那份文本末尾就带着 ``…#A[话题]# #B[话题]#`` 一串标记;它们逐字打进编辑器只是
+    **字面文本**,不是能参与分发的实体。剥出来交给话题步重挂,才是真实体。
+
+    **只剥尾部连排的那一段**,正文中段的标记一个都不动:中段标记多半是作者行文里真写了
+    这么一串(引用、举例),把它挪到末尾就是替调用方改内容。判「尾部」的口径是**这段
+    标记一路连排到字符串结尾**(标记之间、以及末尾允许有半角/全角空白,与
+    ``normalize_topic_separators`` 同口径),中间只要夹了一个正文字符,这一段就整体不算尾部。
+
+    **剥完什么都不剩时不剥**(返回原串 + 空名单):``content`` 整篇只有话题标记,剥完正文
+    为空,而清空整篇正文不是本端点支持的意图(``apply_content_edit`` 的
+    ``content_sanitized_to_empty`` 会拒)。这种退化输入保持接线之前的行为逐字节不变 ——
+    宁可让它照旧走老路,也不为一个没人要的形态造一条新语义。
+
+    Returns:
+        ``(head, names)``:``head`` 是剥掉尾部标记段之后的正文(**不 strip 其余空白**,
+        只吞掉被剥那段自带的前导空白);``names`` 按**从左到右**的原始顺序给话题名
+        (不带 ``#``、不带 ``[话题]#``),重复的原样保留 —— 去重保序交给
+        ``normalize_topic_names``,本函数只负责"剥"这一件事。
+    """
+    text = body or ""
+    match = _TAIL_TOPICS_PATTERN.search(text)
+    if match is None:
+        return text, []
+    names = extract_topics(match.group(0))
+    head = text[:match.start()]
+    if not names or not _norm(head):
+        return text, []
+    return head, names
 
 
 def content_prefix_ok(read_back: str | None, target: str) -> bool:
