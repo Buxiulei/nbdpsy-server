@@ -12,7 +12,10 @@
   封面随页面关闭丢弃(线上白帧封面因此原样保留)。现在收尾等的是**结果**:封面区指纹
   变了(`_cover_changed`)立即往下提交;窗口用满仍没变时,过渡文案只参与**归因**——
   「封面上传中」在场 → `cover_still_uploading`(我们的图真在传,原样重试即可);
-  不在场 → `cover_preview_unchanged`(真没换成)并把当场过渡文案带进取证。
+  不在场 → `cover_preview_unchanged`(真没换成)并把当场过渡文案带进取证;整窗现状
+  读不出 → 新码 `cover_state_unreadable_after_confirm`(「判不出」不谎报成「没变」)。
+  「封面上传中」在场时只认指纹变化 —— noCover 是未取证的服务端态辅助信号,不能在
+  上传途中当完成态(否则服务端失败的上传会被静默判成 done)。
   拿别人的进度条当自己的完成态,两把尺子的老病,解药同一味:判据用性质本身。
 - **@ applied 假阴性(job 349)**:0.24.10 的锚点判据候选属性没有 `data-user`,而编辑态
   真实锚点是 `<a class="tiptap-at" data-user='{"userId":…}'>`(回执 anchor_html 取证——

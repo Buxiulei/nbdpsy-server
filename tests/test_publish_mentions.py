@@ -277,6 +277,46 @@ def test_anchor_tiptap_data_user_json_form_is_recognized():
     assert out["via"] == "data-user.userId", "id 必须来自 JSON 属性,不是段落的 data-id"
 
 
+def test_anchor_json_non_string_id_is_not_borrowed():
+    """data-user 的 JSON 合法但 userId 不是字符串(嵌套 dict/list/bool)→ 不借用。
+
+    str() 强转会把 repr 垃圾串当 user_id 落库标 applied —— 「宁可漏报也不谎报」的反面,
+    且回执与平台 atUserList 永不相等,「记录」降级成「记错人」。
+    """
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [_anchor_node("@人文薯", [
+        ("A", "@人文薯", {"class": "tiptap-at",
+                          "data-user": '{"userId": {"id": "000000000000000000000002"}}'}),
+    ])]}
+
+    out = select_mention_anchor(payload, "人文薯")
+
+    assert out["success"] is False
+    assert out["reason"] == "mention_not_anchored"
+
+
+def test_anchor_evidenced_json_route_beats_guessed_data_id():
+    """同一锚点元素上 data-user(有 job 349 取证)与 data-id(无取证的猜测名,tiptap 常挂
+    内部 node id)并存 → id 取自 JSON 路。
+
+    让猜测遮蔽取证,user_id 会被记成 ProseMirror 的内部 node id:applied=true 但身份是
+    错的,window 闸拦不住(它就是那个真锚点元素)。
+    """
+    from app.browser.mention_dropdown import select_mention_anchor
+
+    payload = {"nodes": [_anchor_node("@人文薯", [
+        ("A", "@人文薯", {"class": "tiptap-at", "data-id": "node-77",
+                          "data-user": '{"userId":"000000000000000000000002"}'}),
+    ])]}
+
+    out = select_mention_anchor(payload, "人文薯")
+
+    assert out["success"] is True
+    assert out["user_id"] == "000000000000000000000002"
+    assert out["via"] == "data-user.userId"
+
+
 def test_anchor_truncated_data_user_json_stays_not_anchored():
     """data-user 的 JSON 被截断/损坏 → 解析失败就**走下一路**,取不出仍判 not_anchored。
 

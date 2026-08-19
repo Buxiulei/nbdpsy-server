@@ -411,9 +411,14 @@ COLLECT_MENTION_ANCHORS_JS = r"""
         .trim();
     const attrsOf = (n) => {
         const o = {};
-        // 400 不是 200:data-user 是装着 userId+nickname 的 JSON 串(job 349 取证),
-        // 截半截 JSON 会让 Python 侧 json.loads 失败 → 真锚点又被判回 not_anchored
-        for (const a of (n.attributes || [])) o[a.name] = String(a.value).slice(0, 400);
+        // JSON 属性(与 Python 侧 MENTION_JSON_ATTRS 同步)给大上限:平台控制的 JSON,
+        // 键序与字段集都不是契约,往里加个带签名的 avatar URL 就能超线;截半截 JSON 会让
+        // Python 侧 json.loads 失败 → 真锚点又被判回 not_anchored(job 349 同型假阴性)。
+        // 其余属性 400 足够看清结构。
+        for (const a of (n.attributes || [])) {
+            const cap = (a.name === 'data-user' || a.name === 'data-mention-user') ? 2000 : 400;
+            o[a.name] = String(a.value).slice(0, cap);
+        }
         return o;
     };
     const want = norm(name);
@@ -475,10 +480,10 @@ def normalize_mention_text(text: str) -> str:
 
 def _identity_of(attrs: Dict[str, Any]) -> Optional[tuple]:
     """从一个元素的属性表里取 ``(user_id, 取自哪个属性)``;取不到返回 None。"""
-    for key in MENTION_ID_ATTRS:
-        value = str(attrs.get(key) or "").strip()
-        if value:
-            return value, key
+    # JSON 属性路排最前:它是唯一有编辑态生产取证的形态(job 349),MENTION_ID_ATTRS
+    # 则全是无取证的猜测名 —— 若真锚点元素同时挂着 tiptap 内部 data-id 与 data-user,
+    # 让猜测遮蔽取证会把 ProseMirror 的 node id 记成 user_id(applied=true 但身份是错的,
+    # window 闸拦不住:它就是那个真锚点元素)。
     for key in MENTION_JSON_ATTRS:
         raw = str(attrs.get(key) or "").strip()
         if not raw.startswith("{"):
@@ -490,9 +495,17 @@ def _identity_of(attrs: Dict[str, Any]) -> Optional[tuple]:
         if not isinstance(data, dict):
             continue
         for id_key in _MENTION_JSON_ID_KEYS:
-            value = str(data.get(id_key) or "").strip()
-            if value:
-                return value, f"{key}.{id_key}"
+            value = data.get(id_key)
+            if isinstance(value, int):
+                value = str(value)
+            # 只认字符串:嵌套 dict/list/bool 被 str() 强转成 repr 串照样落库,是
+            # 「宁可漏报也不谎报」的反面,还会截断本可能救回正确 id 的 href 兜底路
+            if isinstance(value, str) and value.strip():
+                return value.strip(), f"{key}.{id_key}"
+    for key in MENTION_ID_ATTRS:
+        value = str(attrs.get(key) or "").strip()
+        if value:
+            return value, key
     for key in MENTION_HREF_ATTRS:
         hit = _PROFILE_HREF_RE.search(str(attrs.get(key) or ""))
         if hit:

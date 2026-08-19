@@ -4457,17 +4457,41 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[s
 
     def _changed_state():
         state = _read_cover_state(page)
-        return state if _cover_changed(before, state) else None
+        if state is None or not _cover_changed(before, state):
+            return None
+        fp_changed = bool(state.get("fingerprint")) and (
+            state.get("fingerprint") != before.get("fingerprint"))
+        # 「封面上传中」在场时只认指纹变化。noCover 是**服务端态辅助信号**,平台会不会在
+        # 收图瞬间就先摘掉它没取证过(见 _COVER_STATE_JS 上方注释);旧两段式先等过渡收敛
+        # 再评估,这个信号从未在上传途中被当过完成态 —— 合并轮询不能让它变成上传途中最快
+        # 触发的成功路径,否则上传在服务端失败的单会被静默判成 done(比假阴性更贵:
+        # 成功单永远不会被重试)。
+        if not fp_changed and "封面上传中" in _cover_transient_marks(page):
+            return None
+        return state
 
     after = _poll_cover(page, _changed_state, _COVER_SETTLE_TIMEOUT_S)
     if after is None:
         marks = _cover_transient_marks(page)
+        final = _read_cover_state(page)
         if "封面上传中" in marks:
             return _cover_error(
                 page, human,
                 f"cover_still_uploading: 「封面上传中」{_COVER_SETTLE_TIMEOUT_S:.0f}s 后仍在、"
-                "封面区指纹也没变;**这不是「没换成」** —— 图多半已经传上去了,"
-                "只是平台还没出结果,原样重试即可",
+                "封面区指纹也没变。图可能已被平台收下、也可能这次上传已卡死 —— 两种都与"
+                "取证相容;可原样重试**一次**,重试后仍此态就停手排查,别无界重跑"
+                "(每次重跑都是一次真号会话)",
+                close_modal=False,
+                fingerprint_before=before.get("fingerprint"),
+            )
+        if final is None:
+            # 「读不出」不写成「没变」:整窗判不出现状时,正面承认不知道 ——
+            # 把缺席当证据,回执就会指挥调用方按一个从未观测到的事实做决策
+            return _cover_error(
+                page, human,
+                "cover_state_unreadable_after_confirm: 点了确定、弹窗已关,但收敛窗口内"
+                "封面区现状一直读不出(.operator 判据取不到);换没换成**不知道**,"
+                "不是「没变」—— 按不可确认处置,不要按失败话术去无脑重试",
                 close_modal=False,
                 fingerprint_before=before.get("fingerprint"),
             )
