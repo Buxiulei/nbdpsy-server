@@ -209,7 +209,9 @@ MANIFEST_ENTRIES = [
                   "删完原图剩 <1 / 改完总数 >18 / add_images 落盘失败 / "
                   "带图片增删时台账 note_type 不是图文(视频没有图列) / "
                   "只改标题/正文时 note_type 为 null 或未知(图文与视频都受理,0.24.13 起) / "
-                  "**台账已标记删除的笔记一律 422**(死笔记更新页打不开,含 cover 请求);"
+                  "**台账已标记删除的笔记,一切请求(编辑/cover/纯组件)一律 422**"
+                  "(死笔记更新页对任何操作都打不开;台账**查无此行**的纯组件请求仍照旧放行,"
+                  "deleted_at 为空不保证活着——同步不对账平台消失行);"
                   "422 还包括 cover 自身不合法:扩展名不在白名单 / 文件不存在 / "
                   "**台账 note_type 不是视频**(图文笔记与 null 一律拒绝,图文的封面是第一张图);"
                   "带 cover 时台账查无此 note_id 同样 404;"
@@ -751,6 +753,29 @@ class NoteComponentsRequest(BaseModel):
         }
 
 
+async def _assert_note_not_deleted(session, account_id: int, note_id: str) -> None:
+    """**一切**指向这篇笔记的请求共用的死行闸(0.24.13,对抗审查 P1 收口)。
+
+    死笔记的更新页对编辑/封面/补话题/挂合集**同样**打不开 —— 闸只挂两条入口时,纯组件
+    请求照样白烧 70-90s 会话,契约却写着「一律 422」。台账**查无此行不拦**(纯组件请求
+    "台账里没有也照常 202"的老语义一字不变);查到了且 deleted_at 非空才拒。
+    ⚠️ 台账同步不对账平台消失行(#49),deleted_at 为空不保证活着——这道闸只挡记上了的。
+    """
+    row = await session.scalar(
+        select(PublishedNote).where(
+            PublishedNote.account_id == account_id,
+            PublishedNote.note_id == note_id,
+        )
+    )
+    if row is not None and row.deleted_at is not None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"note_id={note_id} 在台账里已标记删除(deleted_at={row.deleted_at}),"
+                   f"死笔记的更新页对任何操作都打不开;若别的来源显示它还活着,"
+                   f"先核实台账删除标记",
+        )
+
+
 async def _assert_editable_note(session, account_id: int, note_id: str,
                                 *, has_image_ops: bool) -> None:
     """请求带文本/图片编辑时的台账前置校验,准入按编辑内容分层(0.24.13)。
@@ -777,20 +802,21 @@ async def _assert_editable_note(session, account_id: int, note_id: str,
             f"账号 {account_id} 的台账里没有 note_id={note_id} 的笔记;"
             f"改标题/正文/图片要按台账认这篇的类型与存活,查不到就不编辑"
         )
-    if row.deleted_at is not None:
-        raise HTTPException(
-            status_code=422,
-            detail=f"note_id={note_id} 在台账里已标记删除(deleted_at={row.deleted_at}),"
-                   f"死笔记的更新页永远打不开;若别的来源显示它还活着,先核实台账删除标记",
-        )
     if has_image_ops:
         if row.note_type not in _IMAGE_NOTE_TYPES:
+            if row.note_type in _VIDEO_NOTE_TYPES:
+                remedy = ("视频更新页没有图列。标题/正文编辑视频可用(0.24.13 起),"
+                          "把 add_images/remove_image_indexes 去掉再发")
+            else:
+                # 类型未知时不能给"去掉图片再发"的指引:照做重发照样 422(先同步才是正解)
+                remedy = ("note_type 为 null/未知,台账还没同步到这篇的平台类型 —— 先 "
+                          "POST /api/accounts/{account_id}/note-ledger-syncs 同步,再决定"
+                          "怎么编辑")
             raise HTTPException(
                 status_code=422,
                 detail=f"note_id={note_id} 的台账 note_type={row.note_type!r};"
-                       f"**图片增删只对图文笔记**(图文为 {'/'.join(_IMAGE_NOTE_TYPES)}),"
-                       f"视频更新页没有图列。标题/正文编辑视频可用(0.24.13 起),"
-                       f"把 add_images/remove_image_indexes 去掉再发",
+                       f"**图片增删只对图文笔记**(图文为 {'/'.join(_IMAGE_NOTE_TYPES)})。"
+                       f"{remedy}",
             )
     elif row.note_type not in _IMAGE_NOTE_TYPES + _VIDEO_NOTE_TYPES:
         raise HTTPException(
@@ -819,12 +845,6 @@ async def _assert_video_note(session, account_id: int, note_id: str) -> None:
         raise NotFoundError(
             f"账号 {account_id} 的台账里没有 note_id={note_id} 的笔记;"
             f"改封面要按台账认这篇是不是视频笔记,查不到就不改"
-        )
-    if row.deleted_at is not None:
-        raise HTTPException(
-            status_code=422,
-            detail=f"note_id={note_id} 在台账里已标记删除(deleted_at={row.deleted_at}),"
-                   f"死笔记的更新页永远打不开,不受理改封面",
         )
     if row.note_type not in _VIDEO_NOTE_TYPES:
         raise HTTPException(
@@ -870,6 +890,7 @@ async def start_note_components_endpoint(
         await assert_account_access(operator, account_id, session)
         if await session.get(XhsAccount, account_id) is None:
             raise NotFoundError(f"账号 {account_id} 不存在")
+        await _assert_note_not_deleted(session, account_id, payload.note_id)
         if edits is not None:
             await _assert_editable_note(
                 session, account_id, payload.note_id,

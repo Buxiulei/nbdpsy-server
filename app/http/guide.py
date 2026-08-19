@@ -272,7 +272,7 @@ CHANGELOG_ENTRIES = [
                    "(真号只读探针实证视频更新页与图文同构,同一批选择器直接命中,且没有"
                    "图片预览区)。add_images/remove_image_indexes **仍只对图文**(视频没有"
                    "图列,带图片操作的请求会 422 并提示去掉再发);note_type 为 null 仍 422"
-                   "(先 sync-ledger 再编辑)。②**台账 deleted_at 非空的笔记,编辑与 cover "
+                   "(先 POST /api/accounts/{account_id}/note-ledger-syncs 同步再编辑)。②**台账 deleted_at 非空的笔记,编辑与 cover "
                    "请求一律 422**——死笔记的更新页永远打不开,以前会白烧一个 70-90 秒浏览器"
                    "会话再报 editor_not_ready。⚠️ 台账同步目前不对账平台侧消失的行,"
                    "deleted_at 为空不保证活着;若编辑撞 editor_not_ready 且怀疑笔记已删,"

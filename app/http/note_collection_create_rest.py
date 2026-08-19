@@ -105,6 +105,7 @@ MANIFEST_ENTRIES = [
                  "(同名在创建之前就被查重挡掉了,压根走不到创建),只有 "
                  "`collection_name_already_exists` 那条 error 上它是 true。"
                  "error 的 reason 前缀可自判:`editor_not_ready`=载体笔记的更新页进不去"
+                 "(头号成因是载体笔记已被平台删除——台账 deleted_at 为空不保证活着,先核台账)"
                  "(note_id 不属于本号,或 creator 域要重新扫码登录;**一步都没做**);"
                  "`collection_name_already_exists`=已有同名"
                  "(**什么都没建**,回执带现有 id);`collection_entry_not_found`=载体笔记"

@@ -503,7 +503,9 @@ def open_update_page(page, account_id: int, note_id: str) -> None:
             return
     raise NoteComponentsError(
         f"editor_not_ready: 更新页始终没渲染出「{_EDITOR_READY_TEXT}」"
-        f"(note_id={note_id};creator 域可能需重新扫码登录,或该 note_id 不属于本号)"
+        f"(note_id={note_id})。三种成因并列,按频次排序(DEBT #26,不许只写一种):"
+        f"①**这篇已在平台被删**(2026-08-19 两起实锤;台账 deleted_at 为空不保证活着,"
+        f"先核台账再带 token 现读);②creator 域需重新扫码登录;③note_id 不属于本号"
     )
 
 

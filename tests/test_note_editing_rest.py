@@ -362,6 +362,16 @@ async def test_deleted_note_edit_is_422(tmp_path, monkeypatch):
         )
         assert r.status_code == 422, r.text
         assert "已标记删除" in r.text
+
+        # 纯组件请求(补话题)同样拦(对抗审查 P1:死笔记更新页对任何操作都打不开,
+        # 闸只挂编辑/cover 两条入口时,契约的「一律 422」是假话)
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "dead-normal", "topics": ["心理健康"]},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 422, r.text
+        assert "已标记删除" in r.text
         assert await _job_count() == 0
 
 
