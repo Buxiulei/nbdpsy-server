@@ -90,6 +90,7 @@ reason 三态与话题一一对应,理由也一样 —— "没弹出来"和"没�
 manifest 按它逐条核对(测试守住)。
 """
 
+import json
 import re
 from typing import Any, Dict, List, Optional
 
@@ -379,6 +380,14 @@ MENTION_ID_ATTRS = (
     "data-mention-user-id", "data-mention-id",
     "data-id", "data-uid", "userid",
 )
+# 把 user id 装在 **JSON 串属性**里的写法(tiptap 自定义 mention node 的实测形态)。
+# job 349(2026-08-19,咪问首发)回执取证:`<a class="tiptap-at" data-user='{"userId":
+# "5f859da0…","nickname":"人文薯"}' contenteditable="false">@人文薯</a>` —— 三个真锚点
+# 全因上面的属性名单一个都对不上而被判 mention_not_anchored(假阴性;平台侧 atUserList
+# 三个 userId 与锚点逐字一致,实证 @ 端到端是通的)。留证机制(anchor_html 带回执)正是
+# 为这一刻设计的:按取证补一路 JSON 解析,不另猜结构。
+MENTION_JSON_ATTRS = ("data-user", "data-mention-user")
+_MENTION_JSON_ID_KEYS = ("userId", "user_id", "userid")
 # 从链接里兜 id 的最后一路:小红书主页链接形如 /user/profile/<24位id>?xsec_token=…
 MENTION_HREF_ATTRS = ("href", "data-href", "xlink:href")
 _PROFILE_HREF_RE = re.compile(r"/user/profile/([0-9a-zA-Z_-]{6,})")
@@ -402,7 +411,9 @@ COLLECT_MENTION_ANCHORS_JS = r"""
         .trim();
     const attrsOf = (n) => {
         const o = {};
-        for (const a of (n.attributes || [])) o[a.name] = String(a.value).slice(0, 200);
+        // 400 不是 200:data-user 是装着 userId+nickname 的 JSON 串(job 349 取证),
+        // 截半截 JSON 会让 Python 侧 json.loads 失败 → 真锚点又被判回 not_anchored
+        for (const a of (n.attributes || [])) o[a.name] = String(a.value).slice(0, 400);
         return o;
     };
     const want = norm(name);
@@ -468,6 +479,20 @@ def _identity_of(attrs: Dict[str, Any]) -> Optional[tuple]:
         value = str(attrs.get(key) or "").strip()
         if value:
             return value, key
+    for key in MENTION_JSON_ATTRS:
+        raw = str(attrs.get(key) or "").strip()
+        if not raw.startswith("{"):
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue  # 截断/损坏的 JSON:取不出就走下一路,宁可漏报也不谎报
+        if not isinstance(data, dict):
+            continue
+        for id_key in _MENTION_JSON_ID_KEYS:
+            value = str(data.get(id_key) or "").strip()
+            if value:
+                return value, f"{key}.{id_key}"
     for key in MENTION_HREF_ATTRS:
         hit = _PROFILE_HREF_RE.search(str(attrs.get(key) or ""))
         if hit:
