@@ -1014,3 +1014,135 @@ def test_append_topics_empty_to_add_is_skipped():
     assert out["status"] == "skipped"
     assert out["in_editor_added"] == [] and out["failed"] == []
     assert human.clicks == [] and human.typed == []
+
+
+# ==================== 编辑内保留:apply_topic_preserve(0.24.14 / DEBT #52) ====================
+#
+# 语义与上面「补挂话题」**故意不同**:那边失败只是"追加没成功、正文原内容无损",故不连坐;
+# 这边失败意味着"这次编辑会让笔记真丢掉本来就有的话题",与删错图同族 —— 判败就得让编排层
+# 整单弃提交。所以这一组的牙全在两处:**判败时一个字都没打**,以及**判据是回读不是点选**。
+
+
+class _UnreadableBodyPage(_TopicPage):
+    """正文回读不出的假页面(``read_body_value`` → None)。
+
+    存在的理由是"读不出 ≠ 没有":正文读不回来时若把它当成"正文里没有话题",保留步会算出
+    一份错的差集、或干脆判「都挂上了」——这两条都会让笔记静默丢话题。
+    """
+
+    def evaluate(self, js, arg=None):
+        # 判别条件按 JS 正文认(与父类同款):``innerText`` 只出现在 _BODY_READ_JS 里,
+        # 而 "contenteditable" 在正文只读、几何定位两段 JS 里都有,拿它分不开
+        if "innerText" in js:                              # read_body_value
+            raise RuntimeError("正文框句柄脱离 DOM")
+        return super().evaluate(js, arg)
+
+
+def test_preserve_remounts_dropped_topics_and_confirms_by_readback():
+    """正文替换冲掉的旧话题逐个挂回去 → done,且判据是**回读到实体**不是"点选返回成功"。"""
+    page = _TopicPage(body="新正文", available={"失眠", "焦虑"})
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, ["失眠", "焦虑"])
+
+    assert out["status"] == "done"
+    assert out["requested"] == ["失眠", "焦虑"]
+    assert out["in_editor_added"] == ["失眠", "焦虑"]
+    assert out["missing"] == []
+    # 真挂成了实体(回读得出),而不是留了一串字面文本
+    assert set(ne.extract_topics(page.body)) == {"失眠", "焦虑"}
+    # 重挂之后的正文回读带回来(编排层拿它当"活动注入了什么"的差值基线)
+    assert out["body_read_back"] == page.body
+
+
+def test_preserve_one_topic_lost_fails_the_whole_step():
+    """有一个挂不回去 → 整步判败并点名是哪个(编排层据此弃提交,不是"少一个也算成")。"""
+    page = _TopicPage(body="新正文", available={"失眠"})   # 「焦虑」下拉不命中
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, ["失眠", "焦虑"])
+
+    assert out["status"] == "error"
+    assert out["reason"].startswith("topic_preserve_not_remounted:")
+    assert "焦虑" in out["reason"]
+    assert out["missing"] == ["焦虑"]
+    # 不连坐:挂上的那个如实记账;逐个成因由 append_topics 的明细带出
+    assert out["in_editor_added"] == ["失眠"]
+    assert [f["tag"] for f in out["failed"]] == ["焦虑"]
+
+
+def test_preserve_over_body_limit_types_nothing_at_all():
+    """正文顶到天花板、旧话题装不回去 → **一个字都不打**就判败(判据先于破坏)。"""
+    page = _TopicPage(body="字" * 995, available={"失眠"})
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, ["失眠"])
+
+    assert out["status"] == "error"
+    assert out["reason"].startswith("topic_preserve_body_limit_exceeded:")
+    assert human.typed == [] and human.clicks == [], "判败路径不许在正文里留任何痕迹"
+    assert [d["tag"] for d in out["over_limit"]] == ["失眠"]
+
+
+def test_preserve_over_topic_cap_types_nothing_at_all():
+    """新正文自己写满了话题名额 → 旧实体挂不回去,同样零点击判败。"""
+    page = _TopicPage(body="新正文 " + " ".join(f"#新{i}[话题]#" for i in range(10)),
+                      available={"失眠"})
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, ["失眠"])
+
+    assert out["status"] == "error"
+    assert out["reason"].startswith("topic_preserve_over_cap:")
+    assert out["truncated"] == ["失眠"]
+    assert human.typed == [] and human.clicks == []
+
+
+def test_preserve_topic_already_in_body_is_not_remounted_twice():
+    """保留话题已经在正文里(中段标记没被剥)→ 不重复挂,零点击,仍判 done。"""
+    page = _TopicPage(body="新正文 #失眠[话题]# 还有后文", available={"失眠"})
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, ["失眠"])
+
+    assert out["status"] == "done"
+    assert out["in_editor_added"] == []
+    assert human.typed == [], "已经在正文里的话题不该再打一遍"
+
+
+def test_preserve_empty_list_is_skipped_with_zero_actions():
+    """没有要保留的话题 → skipped,连正文都不读(旧行为兼容的那条路)。"""
+    page = _TopicPage(body="新正文")
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, [])
+
+    assert out["status"] == "skipped"
+    assert human.typed == [] and human.clicks == []
+
+
+def test_preserve_unreadable_body_says_unknown_not_absent():
+    """正文读不出 → 判败,且理由写明是**读不出**不是"正文里没有"(读不出≠观测到没有)。"""
+    page = _UnreadableBodyPage(body="新正文", available={"失眠"})
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, ["失眠"])
+
+    assert out["status"] == "error"
+    assert out["reason"].startswith("topic_preserve_body_unreadable:")
+    assert "读不出不等于" in out["reason"]
+    # "不知道"用 None 表达,不用空列表冒充"确认没有"
+    assert out["missing"] is None
+    assert human.typed == []
+
+
+def test_preserve_dedups_and_keeps_old_entities_first():
+    """旧实体在前、尾部剥下来的在后,重复的只挂一次(去重保序)。"""
+    page = _TopicPage(body="新正文", available={"失眠", "焦虑", "热线"})
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, ["失眠", "焦虑", "#失眠", "热线"])
+
+    assert out["requested"] == ["失眠", "焦虑", "热线"]
+    assert out["in_editor_added"] == ["失眠", "焦虑", "热线"]
+    assert out["status"] == "done"

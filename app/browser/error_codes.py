@@ -225,7 +225,7 @@ ERROR_CODES: dict[str, dict[str, str]] = {
         "平台列表里没有该 note_id 且标题兜底也定位不到(标题为空 / 同题多张)"),
     "note_components_all_failed": _e("请求的组件或话题一项都没确认生效"),
     "note_edit_aborted_before_submit": _e(
-        "破坏性编辑步失败,已放弃提交:一次发布都没点,笔记原样未动"),
+        "编辑步(破坏性编辑 / 保留话题重挂)失败,已放弃提交:一次发布都没点,笔记原样未动"),
     "note_collection_exception": _e("笔记合集创建任务抛异常中断"),
     "note_id_missing": _e("请求 payload 里没有 note_id", "fix_request", "high"),
     "note_not_eligible": _e(
@@ -357,6 +357,49 @@ ERROR_CODES: dict[str, dict[str, str]] = {
              "再被剪掉,我们这边一路成功、笔记实际缺尾巴,所以宁可当场报。处置:缩短正文"
              "或少给话题,原样重发只会再被闸一次。逐个裁决,装得下的那几个已经补上了。"),
     "topics_exception": _e("话题步抛异常中断"),
+
+    # --- 编辑内保留话题(0.24.14 / DEBT #52)-------------------------------------
+    # 这一族全部发生在**发布还没点**的时候,失败一律整单弃提交、笔记原样未动 —— 所以处置
+    # 的第一句都是"笔记没被动过",与提交之后的失败(必须先人工核对现状)不是一回事。
+    "topic_preserve_body_unreadable": _e(
+        "正文替换后回读不出正文,算不出该把哪些旧话题挂回去,弃提交",
+        "retry", "provisional",
+        note="读不出**不等于**正文里没有话题;这是渲染/时序问题,笔记原样未动,原样重试即可。"),
+    "topic_preserve_readback_unreadable": _e(
+        "旧话题重挂之后正文回读不出,**不知道**挂回了没有(不是「没挂回」),弃提交",
+        "retry", "provisional",
+        note="同上,笔记原样未动。别把它当成「话题丢了」——那是 topic_preserve_lost_on_platform。"),
+    "topic_preserve_over_cap": _e(
+        "旧话题挂回去会超过单篇话题数上限,一个字都没打,弃提交",
+        "fix_request", "high",
+        note="新正文里自己写的话题标记占了名额。处置:新正文少写几个话题标记,给旧实体腾位置;"
+             "原样重发只会再被闸一次。"),
+    "topic_preserve_body_limit_exceeded": _e(
+        "旧话题挂回去会让正文超过平台正文硬天花板,一个字都没打,弃提交",
+        "fix_request", "high",
+        note="话题实体(``#名字[话题]#``)的字数计入正文长度,口径与 topic_body_limit_exceeded "
+             "同一条。处置:把新正文改短;平台对超长是静默剪尾巴,宁可当场报也不交给它剪。"),
+    "topic_preserve_not_remounted": _e(
+        "旧话题没能挂回编辑器(下拉没弹 / 没精确匹配 / 聚焦失败),弃提交",
+        "investigating", "provisional",
+        note="**逐个成因在同一条回执的 failed[] 里**(append_topics 交回的明细),表层这个码"
+             "只说「整单没提交」。别据它换词或盲目重试:先看明细落在话题族哪一支"
+             "(topic_dropdown_not_shown 可重试 / no_exact_match 才是平台没这个词 / "
+             "topic_dropdown_not_found 是我们的判据失灵要人改代码)。"),
+    "topic_preserve_exception": _e("保留话题重挂步抛异常中断,弃提交"),
+    "topic_preserve_failed": _e(
+        "保留话题重挂判败,但具体败在哪一支没记下来——重挂步交回的结果里缺 reason",
+        "investigating", "provisional",
+        note="**兜底默认值,正常路径发射不到**(``_attach_preserve_fields`` 里 "
+             "``step.get(\"reason\", …)`` 的默认位)。``apply_topic_preserve`` 每条 error "
+             "路径都带真码,所以它一旦真出现,说的是**我们自己的记账漏了**,不是平台侧的事:"
+             "别自动重试,把 job_id 连回执一起留证。口径同 topic_dropdown_miss。"),
+    "topic_preserve_lost_on_platform": _e(
+        "旧话题在编辑器里挂回去了,提交后回读平台实况却没有——这次编辑真让笔记丢了话题",
+        "manual", "provisional",
+        note="**这条与上面几个不同:提交已经发生、收不回来**。先人工核对笔记当前状态再决定,"
+             "别盲目重跑(每次重跑都是又一次全量覆盖提交)。与 topic_not_confirmed_on_readback "
+             "同族(平台静默丢弃),区别只在丢的是**本来就有的**话题。"),
 
     # --- 图片增删(images) -------------------------------------------------------
     "image_count_mismatch": _e("页面实际图数与调用方声明的 expected_image_count 不符"),

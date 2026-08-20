@@ -314,6 +314,8 @@ _FIX_REQUEST_ROSTER = {
     "note_not_eligible",
     "title_sanitized_to_empty",
     "topic_body_limit_exceeded",
+    "topic_preserve_body_limit_exceeded",
+    "topic_preserve_over_cap",
     "topic_truncated_over_cap",
     "unsupported_privacy",
 }

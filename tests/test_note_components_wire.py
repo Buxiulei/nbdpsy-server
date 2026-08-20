@@ -38,6 +38,16 @@ _DEFAULT_STEPS = {
         "topics_dropped": ["身边的心理学"],
         "body_read_back": "新正文",
     },
+    # 保留话题重挂(0.24.14):正文替换冲掉的 #身边的心理学 在同一会话里挂了回去,
+    # ``body_read_back`` 是重挂之后的正文(编排层拿它当"活动注入了什么"的差值基线)
+    "topic_preserve": {
+        "status": "done",
+        "requested": ["身边的心理学"],
+        "in_editor_added": ["身边的心理学"],
+        "missing": [],
+        "failed": [],
+        "body_read_back": "新正文 #身边的心理学[话题]#",
+    },
 }
 
 
@@ -80,6 +90,14 @@ class _Human:
         raise AssertionError("编排层不该自己点东西——点击都在被 stub 的步骤函数里")
 
 
+# 正文步的"这篇本来就没话题"变体:旧正文里没有实体、请求 content 尾部也没有标记 →
+# 保留重挂一次都不该触发,整条链的行为与 0.24.14 接线之前逐字节一致(旧行为兼容)。
+_CONTENT_NO_TOPICS = {
+    "status": "done", "body_before": "旧正文", "topics_dropped": [],
+    "body_read_back": "新正文",
+}
+
+
 def _script(values):
     """按调用次序吐值,吐完之后一直给最后一个(免得每个用例都要凑够调用次数)。"""
     box = list(values)
@@ -99,8 +117,9 @@ def _wire(
     gate_error=None,
     image_counts=(4, 5),
     title_read="新标题",
-    body_read="新正文 #心理学小课堂[话题]#",
-    body_texts=("旧正文", "新正文 #心理学小课堂[话题]#"),
+    body_read="新正文 #身边的心理学[话题]# #心理学小课堂[话题]#",
+    body_texts=("旧正文 #身边的心理学[话题]#",
+                "新正文 #身边的心理学[话题]# #心理学小课堂[话题]#"),
     activity_linked=True,
     permission="公开可见",
 ):
@@ -137,6 +156,7 @@ def _wire(
     monkeypatch.setattr(bnc, "add_images_step", _step("image_add", "paths"))
     monkeypatch.setattr(bnc, "apply_title_edit", _step("title", "title"))
     monkeypatch.setattr(bnc, "apply_content_edit", _step("content", "content"))
+    monkeypatch.setattr(bnc, "apply_topic_preserve", _step("topic_preserve", "preserve"))
 
     def fake_apply_components(_page, _human, _responses, *, collection_id=None,
                               collection_name=None, remove_collection_id=None,
@@ -184,17 +204,19 @@ _FULL_EDIT = {
 
 
 def test_edit_steps_run_in_designed_order(monkeypatch):
-    """删图 → 加图 → 标题 → 正文 → 组件 → 发布,一步不许换位。
+    """删图 → 加图 → 标题 → 正文 → 保留话题重挂 → 组件 → 发布,一步不许换位。
 
     顺序不是审美:①图片最可能失败(证据最少),放最前让弃提交尽早发生;②正文必须在活动
-    之前 —— 活动把话题追加到正文末尾,反过来 ``Ctrl+A`` 会把刚注入的话题一并清掉。
+    之前 —— 活动把话题追加到正文末尾,反过来 ``Ctrl+A`` 会把刚注入的话题一并清掉;
+    ③保留话题重挂**紧跟正文步**(0.24.14):它是编辑动作本身的一部分,与正文步共用同一条
+    弃提交路径;排到组件之后的话,弃提交要跨过已经设好的组件,语义就浑了。
     """
     calls = _wire(monkeypatch, [])
 
     result = _run(activity_id="43561", **_FULL_EDIT)
 
     assert [c for c in calls if isinstance(c, str)] == [
-        "open", "image_remove", "image_add", "title", "content",
+        "open", "image_remove", "image_add", "title", "content", "topic_preserve",
         "components", "publish", "open",   # 末尾那次 open 是提交后重进页面回读
     ]
     assert calls.count("publish") == 1
@@ -202,6 +224,8 @@ def test_edit_steps_run_in_designed_order(monkeypatch):
     assert ("indexes", [3, 1]) in calls
     assert ("paths", ["/tmp/a.png", "/tmp/b.png"]) in calls
     assert ("title", "新标题") in calls and ("content", "新正文") in calls
+    # 要保留的名单 = 正文步报的 topics_dropped(替换前的既有实体)
+    assert ("preserve", ["身边的心理学"]) in calls
     assert result["aborted_before_submit"] is False
 
 
@@ -368,7 +392,8 @@ def test_unreadable_readback_is_none_not_false(monkeypatch):
 
 def test_pure_edit_request_submits_without_components(monkeypatch):
     """没有任何组件的纯编辑请求照样提交 —— "至少一项成才提交"要认编辑步。"""
-    calls = _wire(monkeypatch, [], body_texts=("旧正文", "新正文"), body_read="新正文")
+    calls = _wire(monkeypatch, [], steps={"content": _CONTENT_NO_TOPICS},
+                  body_texts=("旧正文", "新正文"), body_read="新正文")
 
     result = _run(title="新标题", content="新正文")
 
@@ -400,7 +425,8 @@ def test_pure_component_request_is_untouched(monkeypatch):
 
 def test_readback_summary_content_only_nulls_image_fields(monkeypatch):
     """纯正文编辑(没动图):摘要在,content_* 有值,image_count / last_image 为 null。"""
-    _wire(monkeypatch, [], body_texts=("旧正文", "新正文"), body_read="新正文")
+    _wire(monkeypatch, [], steps={"content": _CONTENT_NO_TOPICS},
+          body_texts=("旧正文", "新正文"), body_read="新正文")
 
     result = _run(content="新正文")
 
@@ -941,3 +967,201 @@ def test_topics_only_request_over_body_limit_never_submits(monkeypatch):
     assert result["topics_failed"][0]["reason"].startswith("topic_body_limit_exceeded:")
     assert result["topics_failed"][0]["projected_length"] == 1004
     assert "note_components_all_failed" in result["error"]
+
+
+# ---------------- 编辑内保留(0.24.14 / DEBT #52) ----------------
+#
+# 背景:``apply_content_edit`` 整体替换会把既有话题实体一并冲掉,这是设计内行为;08-17 起
+# 运营工具丢了配套的 topics 参数,≈23 篇笔记的话题实体被清零 —— 回执每单都如实报了
+# topics_dropped,却没人读。裁决是**把保留做进编辑动作本身**:正文打完、发布还没点的时候
+# 就把话题挂回去,挂不回就整单弃提交。
+#
+# 本组钉编排:名单怎么算出来的、失败走哪条路、回执说了什么。步骤内部由 test_note_topics.py
+# 的 apply_topic_preserve 那一组钉。
+
+
+def test_preserve_failure_aborts_the_whole_submit(monkeypatch):
+    """保留话题挂不回去 → **整单弃提交**:一次发布都不点,笔记连同原话题原样未动。
+
+    这是与「补挂话题」失败语义的分水岭:那边是"追加没成功、正文原内容无损"故不连坐;
+    这边提交出去笔记就真丢了本来就有的话题,与删错图同族 —— 不可逆,只能不提交。
+    """
+    calls = _wire(
+        monkeypatch, [],
+        steps={"topic_preserve": {
+            "status": "error",
+            "reason": "topic_preserve_not_remounted: 保留话题 ['身边的心理学'] 没能挂回编辑器",
+            "requested": ["身边的心理学"], "in_editor_added": [],
+            "missing": ["身边的心理学"], "failed": [],
+        }},
+    )
+
+    result = _run(activity_id="43561", **_FULL_EDIT)
+
+    # 到保留步为止就停手:组件步、发布都没发生
+    assert [c for c in calls if isinstance(c, str)] == [
+        "open", "image_remove", "image_add", "title", "content", "topic_preserve",
+    ]
+    assert "publish" not in calls and "components" not in calls
+    assert result["aborted_before_submit"] is True and result["submitted"] is False
+    assert result["status"] == "failed"
+    # 失败原因带上是哪几个话题没挂回(不是只给一个光秃秃的码)
+    assert "topic_preserve_not_remounted" in result["error"]
+    assert "身边的心理学" in result["error"]
+    reasons = {f["component"]: f["reason"] for f in result["failed"]}
+    assert "topic_preserve_not_remounted" in reasons["topic_preserve"]
+    # 组件如实记「因前序失败未执行」,别让调用方以为设上了
+    assert "skipped_due_to_abort" in reasons["activity"]
+    # 弃提交时保留名单恒为空:一次提交都没发生,谈不上"保住了几个"
+    assert result["topics_preserved"] == []
+
+
+def test_preserve_success_reports_what_was_kept(monkeypatch):
+    """保留成功 → 照常提交,回执里 topics_preserved 给**平台实况确认**真挂回去的那些。"""
+    calls = _wire(monkeypatch, [])
+
+    result = _run(activity_id="43561", **_FULL_EDIT)
+
+    assert calls.count("publish") == 1
+    assert result["status"] == "done" and result["failed"] == []
+    assert result["topics_preserved"] == ["身边的心理学"]
+    assert result["topics_tail_stripped"] == []
+    # topics_dropped 语义不变:替换前的既有实体名单,与"保住了没有"是两件事
+    assert result["topics_dropped"] == ["身边的心理学"]
+
+
+def test_tail_topic_markers_are_stripped_before_typing_and_remounted(monkeypatch):
+    """请求 content 尾部的话题标记:**打进编辑器的是剥完的正文**,标记进保留名单重挂。
+
+    逐字打进去只是字面文本、不参与分发 —— 这正是运营拿平台现读正文回写时踩的形态。
+    """
+    calls = _wire(
+        monkeypatch, [],
+        steps={"content": {"status": "done", "body_before": "旧正文 #身边的心理学[话题]#",
+                           "topics_dropped": ["身边的心理学"],
+                           "body_read_back": "新正文"},
+               "topic_preserve": {"status": "done", "requested": ["身边的心理学", "失眠"],
+                                  "in_editor_added": ["身边的心理学", "失眠"], "missing": [],
+                                  "failed": [],
+                                  "body_read_back": "新正文 #身边的心理学[话题]# #失眠[话题]#"}},
+        body_texts=("旧正文 #身边的心理学[话题]#",
+                    "新正文 #身边的心理学[话题]# #失眠[话题]#"),
+        body_read="新正文 #身边的心理学[话题]# #失眠[话题]#",
+    )
+
+    result = _run(content="新正文 #失眠[话题]#")
+
+    # 正文步收到的是**剥完**的文本(尾部标记没被逐字打进去)
+    assert ("content", "新正文") in calls
+    assert ("content", "新正文 #失眠[话题]#") not in calls
+    # 保留名单 = 旧实体在前、尾部剥下来的在后
+    assert ("preserve", ["身边的心理学", "失眠"]) in calls
+    assert result["topics_tail_stripped"] == ["失眠"]
+    assert result["topics_preserved"] == ["身边的心理学", "失眠"]
+    assert result["status"] == "done"
+
+
+def test_preserved_topics_are_not_reported_as_activity_injected(monkeypatch):
+    """差值基线用**重挂之后**的正文:刚挂回去的旧实体不许算进 topics_injected。
+
+    拿正文步的回读当基线的话,保留话题会被算成"关联活动往正文追加的",那是假报 ——
+    而这条产品线最忌讳的就是假报。
+    """
+    _wire(monkeypatch, [])
+
+    result = _run(activity_id="43561", **_FULL_EDIT)
+
+    # 活动真注入的只有 #心理学小课堂;#身边的心理学 是我们自己挂回去的
+    assert result["topics_injected"] == ["心理学小课堂"]
+    assert result["body_appended"] == "#心理学小课堂[话题]#"
+
+
+def test_preserved_topic_lost_on_platform_downgrades_status(monkeypatch):
+    """编辑器里挂回去了、提交后平台实况却没有 → 不谎报 done,如实降级并点名丢了谁。
+
+    提交已经发生、收不回来 —— 能做的只有别把一次真丢话题的编辑报成全绿。
+    """
+    _wire(
+        monkeypatch, [],
+        # 提交后回读:平台把刚挂回去的 #身边的心理学 静默丢了
+        body_texts=("旧正文 #身边的心理学[话题]#",
+                    "新正文 #身边的心理学[话题]# #心理学小课堂[话题]#",
+                    "新正文 #心理学小课堂[话题]#"),
+    )
+
+    result = _run(activity_id="43561", **_FULL_EDIT)
+
+    assert result["submitted"] is True
+    assert result["status"] == "partially_applied"
+    assert result["topics_preserved"] == []
+    lost = [f for f in result["failed"] if f["component"] == "topic_preserve"]
+    assert len(lost) == 1
+    assert lost[0]["reason"].startswith("topic_preserve_lost_on_platform:")
+    assert lost[0]["lost_topics"] == ["身边的心理学"]
+
+
+def test_preserved_unreadable_platform_body_says_unknown(monkeypatch):
+    """平台正文读不出 → topics_preserved=None(**不知道**),不当成"一个都没保住"。"""
+    _wire(
+        monkeypatch, [],
+        body_texts=("旧正文 #身边的心理学[话题]#",
+                    "新正文 #身边的心理学[话题]# #心理学小课堂[话题]#",
+                    ""),      # read_body_text 读不出时回的就是空串
+    )
+
+    result = _run(activity_id="43561", **_FULL_EDIT)
+
+    assert result["topics_preserved"] is None
+    # "不知道"不该顺手记一笔"丢了" —— 那是把缺席当证据
+    assert [f for f in result["failed"] if f["component"] == "topic_preserve"] == []
+
+
+def test_note_without_topics_never_runs_the_preserve_step(monkeypatch):
+    """旧行为兼容:旧正文没实体、请求 content 也没尾部标记 → 保留步一次都不调用。"""
+    calls = _wire(monkeypatch, [], steps={"content": _CONTENT_NO_TOPICS},
+                  body_texts=("旧正文", "新正文"), body_read="新正文")
+
+    result = _run(content="新正文")
+
+    assert "topic_preserve" not in calls
+    assert result["status"] == "done"
+    assert result["topics_preserved"] == [] and result["topics_tail_stripped"] == []
+
+
+def test_pure_component_request_has_no_preserve_keys(monkeypatch):
+    """纯组件请求零变化:不走保留步,结果里也不多出保留相关的键。"""
+    calls = _wire(monkeypatch, [])
+
+    result = _run(collection_id="c1", activity_id="43561")
+
+    assert "topic_preserve" not in calls
+    for key in ("topics_preserved", "topics_tail_stripped"):
+        assert key not in result, f"纯组件请求不该多出 {key}"
+
+
+def test_explicit_topics_failure_does_not_abort_when_preserve_succeeded(monkeypatch):
+    """两档失败语义并存:保留成了就照常提交,显式新增话题挂不上只记账、**不弃提交**。"""
+    calls, seen = [], {}
+    _wire(
+        monkeypatch, calls,
+        steps={"topic_preserve": {
+            "status": "done", "requested": ["身边的心理学"],
+            "in_editor_added": ["身边的心理学"], "missing": [], "failed": [],
+            "body_read_back": "新正文 #身边的心理学[话题]#"}},
+        body_texts=("旧正文 #身边的心理学[话题]#",
+                    "新正文 #身边的心理学[话题]#",
+                    # 提交后:保留的在,显式请求的「热线」平台没收下
+                    "新正文 #身边的心理学[话题]#"),
+        body_read="新正文 #身边的心理学[话题]#",
+    )
+    _stub_append_topics(monkeypatch, seen)
+
+    result = _run(content="新正文", topics=["热线"])
+
+    assert seen["to_add"] == ["热线"]                 # 显式话题照常走补挂步
+    assert calls.count("publish") == 1               # 保留成了 → 照常提交,不弃提交
+    assert result["aborted_before_submit"] is False
+    assert result["topics_preserved"] == ["身边的心理学"]
+    # 显式那个没挂上,只进 topics_failed,不连坐保留、不连坐正文
+    assert [f["component"] for f in result["topics_failed"]] == ["topic:热线"]
+    assert result["applied"]["content"] is True

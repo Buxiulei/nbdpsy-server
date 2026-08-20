@@ -7,7 +7,7 @@
 - ``apply_components``:在**已经打开的编辑器页**上设置三组件(发布新笔记与编辑已发布
   笔记共用这一段);
 - ``set_note_components``:编辑已发布笔记的完整流程 —— 深链进更新页 → 权限只读留底 →
-  **破坏性编辑步(图片增删 / 标题 / 正文,任一失败即弃提交)** → 设置组件 → 点发布 →
+  **破坏性编辑步(图片增删 / 标题 / 正文 / 保留话题重挂,任一失败即弃提交)** → 设置组件 → 点发布 →
   **重进更新页逐项回读**。文本与图片的实现在 ``note_editing*.py``,本文件只做编排:
   一次请求**只有一次提交**,提交次数就是风险次数(编辑设计
   ``docs/design/2026-08-03-note-editing-design.md`` 第二节裁决)。
@@ -64,11 +64,14 @@ from app.browser.note_editing import (
     append_topics,
     apply_content_edit,
     apply_title_edit,
+    apply_topic_preserve,
     content_prefix_ok,
     image_count_equation,
+    normalize_topic_names,
     plan_topic_appends,
     read_body_value,
     read_title_value,
+    split_tail_topics,
 )
 from app.browser.note_editing_images import (
     add_images as add_images_step,
@@ -2817,12 +2820,17 @@ def _run_edit_steps(
     remove_image_indexes: Optional[List[int]],
     expected_image_count: Optional[int],
     images_before: Optional[int],
+    tail_topics: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """按 ``_EDIT_STEP_KEYS`` 顺序跑破坏性编辑步;**任一失败立刻停手**(编辑设计 4.4)。
 
     Returns:
         ``{"outcomes": {键: 步骤结果}, "aborted": bool, "abort_reason": str|None,
-        "removed": 实删数, "added": 实增数, "topics_dropped": list|None}``。
+        "removed": 实删数, "added": 实增数, "topics_dropped": list|None,
+        "topic_preserve": 保留话题重挂步的结果|None, "topics_preserve_requested": list}``。
+
+    ``tail_topics`` 是编排层从请求 ``content`` **尾部**剥下来的话题标记名单
+    (``split_tail_topics``),与替换前的既有实体并集之后就是"要保留的话题"。
 
     与组件步的失败语义**故意不同**:组件失败只是"没设上",原内容无损,所以部分成也提交;
     而这里失败意味着编辑器里躺着**残缺态**(标题清了一半、图删了一张卡住),提交出去就是
@@ -2890,6 +2898,36 @@ def _run_edit_steps(
             aborted = True
             abort_reason = outcome.get("reason")
 
+    # ── 保留话题重挂(0.24.14 / DEBT #52):正文步之后、**任何提交动作之前** ──
+    #
+    # 为什么挂在这里而不是编排层后面那个补话题步(⑤quater):保留**是编辑动作本身的一部分**,
+    # 不是事后补偿。放在这里,它天然共用破坏性编辑步的弃提交路径 —— 挂不回去就一次发布都不点、
+    # 笔记原样未动;放到组件步之后再判,弃提交要跨过已经设好的组件,语义就浑了。
+    # 与补话题步的失败语义**故意不同**:那边是"追加没成功,原内容无损"故不连坐;这边是
+    # "这次编辑会让笔记真丢话题",与删错图同族,必须整单弃提交。
+    preserve: List[str] = []
+    preserve_outcome: Optional[Dict[str, Any]] = None
+    if outcomes.get("content", {}).get("status") == "done":
+        # 旧实体在前、尾部剥下来的在后,``normalize_topic_names`` 去重保序
+        preserve = normalize_topic_names(list(topics_dropped or []) + list(tail_topics or []))
+    if preserve:
+        try:
+            preserve_outcome = apply_topic_preserve(page, human, preserve)
+        except Exception as exc:  # noqa: BLE001 — 异常同样收敛成"这步失败 → 弃提交"
+            logger.exception("[note_components] 保留话题重挂异常")
+            preserve_outcome = {
+                "status": "error", "reason": f"topic_preserve_exception: {exc}",
+                "requested": preserve, "in_editor_added": [], "missing": None, "failed": [],
+            }
+        logger.info(
+            f"[note_components] 保留话题重挂: {preserve_outcome.get('status')} "
+            f"要保留={preserve} 点选上={preserve_outcome.get('in_editor_added')} "
+            f"{preserve_outcome.get('reason', '')}"
+        )
+        if preserve_outcome.get("status") == "error":
+            aborted = True
+            abort_reason = abort_reason or preserve_outcome.get("reason")
+
     return {
         "outcomes": outcomes,
         "aborted": aborted,
@@ -2897,6 +2935,8 @@ def _run_edit_steps(
         "removed": removed,
         "added": added,
         "topics_dropped": topics_dropped,
+        "topic_preserve": preserve_outcome,
+        "topics_preserve_requested": preserve,
     }
 
 
@@ -3026,6 +3066,63 @@ def _finalize_topics(
     return result
 
 
+def _attach_preserve_fields(
+    result: Dict[str, Any],
+    edits: Dict[str, Any],
+    tail_topics: Optional[List[str]],
+    platform_topics: Optional[List[str]],
+    *,
+    submitted: bool,
+) -> Dict[str, Any]:
+    """挂上「编辑内保留」的回执字段;保留话题没落到平台上时把整体 status 降级(0.24.14)。
+
+    三个字段各答一个问题(DEBT #52 要的就是"看得见发生了什么"):
+
+    - ``topics_tail_stripped``:从请求 ``content`` **尾部**剥掉的话题标记(剥了才谈得上重挂);
+    - ``topics_preserved``:**提交后回读平台实况**确认真挂回去的保留话题。``None`` = 平台正文
+      没能回读、**不知道**(不是"一个都没保住");弃提交时恒为 ``[]`` —— 一次提交都没发生,
+      笔记连同它原来的话题原样未动,谈不上"保住了几个";
+    - ``topics_dropped``(既有键,语义不变):替换前正文里的既有实体名单。
+
+    降级规则:保留话题在平台实况里少了任何一个,就往 ``failed`` 记一笔并把 ``done`` 降成
+    ``partially_applied`` —— 提交已经发生、收不回来,但绝不能让一次真丢话题的编辑报 done。
+    """
+    result["topics_tail_stripped"] = list(tail_topics or [])
+    preserve = list(edits.get("topics_preserve_requested") or [])
+    step = edits.get("topic_preserve") or {}
+    if not preserve:
+        result["topics_preserved"] = []
+        return result
+    if not submitted:
+        result["topics_preserved"] = []
+        if step.get("status") == "error":
+            result["failed"].append({
+                "component": "topic_preserve",
+                "reason": step.get("reason", "topic_preserve_failed"),
+                **{k: v for k, v in step.items() if k not in ("status", "reason")},
+            })
+        return result
+    if platform_topics is None:
+        # 读不出 ≠ 观测到没有:这里只说"不知道",让调用方去核对,不谎报也不吓唬
+        result["topics_preserved"] = None
+        return result
+    present = set(platform_topics)
+    result["topics_preserved"] = [t for t in preserve if t in present]
+    lost = [t for t in preserve if t not in present]
+    if lost:
+        result["failed"].append({
+            "component": "topic_preserve",
+            "reason": f"topic_preserve_lost_on_platform: 保留话题 {lost} 在编辑器里挂回去了,"
+                      f"提交后回读平台实况却没有 —— 这次编辑让笔记真丢了这几个话题;"
+                      f"**先核对笔记当前状态再决定**,别盲目重跑(重跑是又一次全量覆盖提交)",
+            "lost_topics": lost,
+        })
+        if result.get("status") == "done":
+            result["status"] = "partially_applied"
+            result.pop("error", None)
+    return result
+
+
 def _build_readback_summary(
     read_back: Dict[str, Optional[str]],
     images_after: Optional[int],
@@ -3103,6 +3200,14 @@ def set_note_components(
             浏览器层靠名字确认"当前所在合集就是目标",比对不上绝不动手。
         title: 整体替换标题;``None``=不改,``""``=清空(两者语义不同,编辑设计 3.1)。
         content: 整体替换正文;``None``=不改(不支持清空,编辑设计 1.2)。
+            **话题实体在编辑内保留**(0.24.14 / DEBT #52):请求 content **尾部连排**的
+            ``#xx[话题]#`` 标记先被剥下来(``split_tail_topics``,只剥尾部、中段不动),与
+            **替换前**正文里的既有实体并集(旧实体在前、去重保序),在正文打完、**发布还没点**
+            的时候用同一套话题步机制重新挂成真实体;挂不回去(话题数/正文字数装不下、下拉没
+            命中、回读确认不了)→ **整单弃提交**,笔记原样未动。回执 ``topics_tail_stripped``
+            / ``topics_preserved`` / ``topics_dropped`` 三个字段分别答"剥了谁 / 保住了谁 /
+            替换前有谁"。与 ``topics`` 参数的失败语义**分两档**:保留失败弃提交,
+            ``topics`` 显式新增的失败只记账不连坐。
         add_images: 追加到图序末尾的**本地路径**列表(REST 层已落好盘)。
         remove_image_indexes: 按发布态图序删除的 1-based 下标。
         expected_image_count: 调用方声明的现有图数;有图片操作时必给,与页面实数不符
@@ -3134,7 +3239,9 @@ def set_note_components(
         "permission_before"/"permission_after"/"permission_preserved", "body_appended",
         "topics_injected", "submitted", "aborted_before_submit", "components": {逐项明细}}``;
         请求了编辑字段时按需带 ``topics_dropped`` / ``images_before`` / ``images_after`` /
-        ``read_back``(标题正文的回读真值,服务层台账回写要用)。
+        ``read_back``(标题正文的回读真值,服务层台账回写要用);请求了 ``content`` 时另带
+        ``topics_tail_stripped`` / ``topics_preserved``(后者 ``None``=平台正文没能回读、
+        不知道;弃提交时恒为 ``[]``)。
         一项都没生效时额外带 ``"error"`` 键(调用方据此把台账落 error,而不是假 done)。
 
         ``aborted_before_submit=True`` 是**独立于"提交了但没全成"的终态**:破坏性编辑步
@@ -3170,12 +3277,22 @@ def set_note_components(
             f"权限={permission_before!r} 标题={title_on_page[:20]!r} 图数={images_before}"
         )
 
-        # ②③④ 破坏性编辑步(图片闸 → 删图 → 加图 → 标题 → 正文),任一失败即停手
+        # ②bis 请求 content 的**尾部连排话题标记**先剥下来(0.24.14 / DEBT #52):它们逐字
+        # 打进编辑器只是字面文本、不是能参与分发的实体。剥出来的名单与替换前的既有实体并集,
+        # 由正文步之后的保留步重挂成真实体。``content_typed`` 才是真正打进编辑器的那份文本,
+        # 后面的回读判据(content_prefix_ok)必须拿它比,拿原始 content 比会把"末尾话题变成了
+        # 实体"误判成正文没生效。
+        content_typed, tail_topics = (
+            split_tail_topics(content) if content is not None else (None, [])
+        )
+
+        # ②③④ 破坏性编辑步(图片闸 → 删图 → 加图 → 标题 → 正文 → 保留话题重挂),任一失败即停手
         edits = _run_edit_steps(
             page, human,
-            title=title, content=content, add_images=add_images,
+            title=title, content=content_typed, add_images=add_images,
             remove_image_indexes=remove_image_indexes,
             expected_image_count=expected_image_count, images_before=images_before,
+            tail_topics=tail_topics,
         )
         if edits["aborted"]:
             # 弃提交(编辑设计 4.4):**不走组件步、不点发布**,直接返回。此刻编辑器里可能
@@ -3184,7 +3301,7 @@ def set_note_components(
                 f"[note_components] 账号{account_id} note_id={note_id}: 破坏性编辑步失败,"
                 f"放弃提交(一次发布都没点,笔记原样未动):{edits['abort_reason']}"
             )
-            return _compose(
+            result = _compose(
                 note_id,
                 _skipped_components(collection_id, quoted_note_id, activity_id,
                                     remove_collection_id, set_original_declaration,
@@ -3196,6 +3313,9 @@ def set_note_components(
                 images_after=None, topics_dropped=edits["topics_dropped"],
                 aborted_before_submit=True, abort_reason=edits["abort_reason"],
             )
+            if content is not None:
+                _attach_preserve_fields(result, edits, tail_topics, None, submitted=False)
+            return result
 
         # ⑤ 三组件逐项设置(单项失败不阻断其余项 —— 与破坏性编辑步的语义差异见 4.4)
         outcomes = apply_components(
@@ -3356,7 +3476,7 @@ def set_note_components(
             activity_id=activity_id, outcomes=outcomes, responses=responses,
             set_original_declaration=set_original_declaration,
             cover_path=cover_path,
-            title=title, content=content,
+            title=title, content=content_typed,
             wants_add=bool(add_images), wants_remove=bool(remove_image_indexes),
             images_before=images_before, removed=edits["removed"], added=edits["added"],
         )
@@ -3368,6 +3488,12 @@ def set_note_components(
         diff_baseline = body_before
         if content_step.get("status") == "done" and content_step.get("body_read_back") is not None:
             diff_baseline = _norm(content_step["body_read_back"])
+        # 保留话题重挂排在正文步之后、组件步之前(0.24.14):基线要用**重挂之后**的正文,
+        # 否则刚挂回去的旧实体会被差值算成"活动注入的",topics_injected 当场假报。
+        preserve_step = edits.get("topic_preserve") or {}
+        if (preserve_step.get("status") == "done"
+                and preserve_step.get("body_read_back") is not None):
+            diff_baseline = _norm(preserve_step["body_read_back"])
 
         result = _compose(
             note_id, outcomes, verified, submitted=submitted is not None,
@@ -3389,10 +3515,25 @@ def set_note_components(
             )
         # ⑨bis 补话题回读:_verify_after_submit 已重进更新页,此刻读正文里的话题实体就是
         # **平台实况**(不是"点了就算")。读不出正文 → None(applied.topics=None,未确认)。
+        # 平台实况正文**只读一次**,补话题步与保留话题共用(两边各读一次会给出两个真值);
+        # 两者都没请求就压根不读 —— 纯组件/纯图片请求的页面动作数不因本特性变化
+        needs_platform_topics = topic_plan is not None or bool(
+            edits.get("topics_preserve_requested"))
+        platform_body = (read_body_text(page)
+                         if submitted is not None and needs_platform_topics else None)
         if topic_plan is not None:
-            topics_after = extract_topics(read_body_text(page)) if submitted is not None \
+            topics_after = extract_topics(platform_body) if submitted is not None \
                 else topic_plan["existing"]
             _finalize_topics(result, topic_plan, topic_step, topics_after)
+        if content is not None:
+            # ``read_body_text`` 读不出时回的是**空串**,与"正文真的空"不可分 —— 而我们刚刚
+            # 打进去一整篇正文,回读空只可能是没读到。空 = **不知道**,不当"平台上一个话题
+            # 都没有"(那会把 topics_preserved 谎报成全丢)。
+            _attach_preserve_fields(
+                result, edits, tail_topics,
+                extract_topics(platform_body) if platform_body else None,
+                submitted=submitted is not None,
+            )
         # ⑩ 权限被改动:大声告警 + 尝试改回(只有实测支持的两档能改回)
         if permission_after is not None and permission_after != permission_before:
             result["permission_restored"] = _restore_permission(
@@ -3674,8 +3815,9 @@ def _compose(
     else:
         result["status"] = "failed"
         result["error"] = (
-            f"note_edit_aborted_before_submit: 破坏性编辑步失败,已放弃提交 —— "
-            f"一次发布都没点,笔记原样未动,可安全重试;首个失败原因:{abort_reason}"
+            f"note_edit_aborted_before_submit: 编辑步失败(破坏性编辑 / 保留话题重挂),"
+            f"已放弃提交 —— 一次发布都没点,笔记原样未动,可安全重试;"
+            f"首个失败原因:{abort_reason}"
             if aborted_before_submit else
             "note_components_all_failed: 请求的组件一项都没确认生效;"
             f"逐项原因见 failed({[f['component'] for f in failed]})"

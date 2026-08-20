@@ -1449,3 +1449,114 @@ def append_topics(page, human, to_add: list[str]) -> dict:
     else:
         status = "error"
     return {"status": status, "in_editor_added": added, "failed": failed}
+
+
+def apply_topic_preserve(page, human, preserve: list[str] | None) -> dict:
+    """正文整体替换之后,在**同一编辑器会话**里把该保留的话题实体重新挂回去(0.24.14)。
+
+    DEBT #52 的修向。``apply_content_edit`` 的"整体替换冲掉既有话题实体"是设计内行为,
+    08-17 起调用方丢了配套的 ``topics`` 参数,≈23 篇笔记的话题实体被清零 —— 回执每单都
+    如实报了 ``topics_dropped``,却没人读。裁决是**把保留做进编辑动作本身**:不是提交完
+    再补一单(多步流程的第二步会安静地断),而是正文打完、**发布还没点**的时候就把话题挂
+    回去,挂不回就整单弃提交、笔记原样未动。
+
+    ``preserve`` 是编排层算好的名单(替换前的既有实体 ∪ 从请求 ``content`` 尾部剥下来的
+    标记),本函数不去重不排序 —— ``normalize_topic_names`` 会在里面再规整一次,但**顺序
+    由调用方定**(旧实体在前)。
+
+    挂话题走的是**现有话题步那一套**(``plan_topic_appends`` 算差集 → ``append_topics``
+    逐个输 #话题 → 正向判据点选),没有第二条挂话题的路。
+
+    **判据**(两道,都在提交之前):
+
+    1. 计划态:``truncated`` / ``over_limit`` 只要非空,就说明有保留话题**根本挂不回去**
+       (话题数超上限 / 正文加上它超平台硬天花板)。此时**一个字都不打**直接判败 ——
+       判据先于破坏,笔记原样未动;
+    2. 效果态:挂完在**编辑器里回读正文**,``preserve`` 里每一个都要能读到实体形态才算数。
+       "点选返回 success" 只是动作做了,不是效果达成。
+
+    ⚠️ 判据的已知边界(不粉饰):``extract_topics`` 认的是**文本形态** ``#名字[话题]#``,
+    真 chip 与字面文本读回来一模一样,本函数分辨不了。这是话题子系统一直以来的口径
+    (``topics_dropped`` / ``applied.topics`` / ``topics_count`` 全都建在它上面),这里
+    不引入新判据、也不假装能分辨。影响面:新正文**中段**恰好写了 ``#X[话题]#`` 字面量时,
+    X 会被当成"已经在正文里",既不重挂也判它已保留。
+
+    读不出正文时一律 ``error`` 且理由写明**是"读不出"不是"没有"** —— 提交是全量覆盖语义,
+    确认不了就不提交(fail-closed;弃提交的代价只是重来一次,提交错的代价是覆盖真笔记)。
+
+    Returns:
+        ``{"status": "done"|"skipped"|"error", "reason"?: str, "requested": [...规整后的
+        保留名单...], "in_editor_added": [...本次真点选上的...], "missing": [...没挂回的...]
+        | None(读不出,不知道), "failed": [...append_topics 的逐个失败明细...]}``;
+        ``done`` 时另带 ``body_read_back``(重挂之后的正文回读,编排层当差值基线用),
+        计划态判败时另带 ``truncated`` / ``over_limit`` 原始明细。
+    """
+    names = normalize_topic_names(preserve)
+    if not names:
+        return {"status": "skipped", "requested": [], "in_editor_added": [],
+                "missing": [], "failed": []}
+
+    body = read_body_value(page)
+    if body is None:
+        return {
+            "status": "error",
+            "reason": "topic_preserve_body_unreadable: 正文回读不出,算不出保留话题该补哪几个"
+                      "(**读不出不等于正文里没有**);提交是全量覆盖语义,确认不了就不提交",
+            "requested": names, "in_editor_added": [], "missing": None, "failed": [],
+        }
+
+    plan = plan_topic_appends(extract_topics(body), names, body_len=len(body))
+    over_limit_tags = [d["tag"] for d in plan["over_limit"]]
+    if over_limit_tags or plan["truncated"]:
+        # 挂不回去的保留话题 = 这次编辑会让笔记真丢话题。判据先于破坏:一个字都不打,
+        # 由编排层整单弃提交。两支成因分开报,不把可能性之一写成主叙述。
+        if over_limit_tags:
+            reason = (
+                f"topic_preserve_body_limit_exceeded: 保留话题 {over_limit_tags} 挂回去会让"
+                f"正文超过平台硬天花板 {XHS_ABS_BODY_LIMIT} 字(话题实体的字数计入正文),"
+                f"挂上去平台会静默剪尾巴;一个字都没打,整单弃提交。处置:把新正文改短再发"
+            )
+        else:
+            reason = (
+                f"topic_preserve_over_cap: 保留话题 {plan['truncated']} 挂回去会超过单篇 "
+                f"{XHS_MAX_TOPICS} 个话题上限;一个字都没打,整单弃提交。"
+                f"处置:新正文里少写几个话题标记,给旧实体腾出名额"
+            )
+        return {
+            "status": "error", "reason": reason, "requested": names,
+            "in_editor_added": [], "missing": plan["truncated"] + over_limit_tags,
+            "truncated": plan["truncated"], "over_limit": plan["over_limit"], "failed": [],
+        }
+
+    step = (append_topics(page, human, plan["to_add"]) if plan["to_add"]
+            else {"status": "skipped", "in_editor_added": [], "failed": []})
+    added = list(step.get("in_editor_added") or [])
+    step_failed = list(step.get("failed") or [])
+
+    read_back = read_body_value(page)
+    if read_back is None:
+        return {
+            "status": "error",
+            "reason": "topic_preserve_readback_unreadable: 重挂之后正文回读不出,**不知道**挂回了"
+                      "没有(不是「没挂回」);提交是全量覆盖语义,确认不了就不提交",
+            "requested": names, "in_editor_added": added, "missing": None,
+            "failed": step_failed,
+        }
+    present = set(extract_topics(read_back))
+    missing = [t for t in names if t not in present]
+    if missing:
+        return {
+            "status": "error",
+            "reason": f"topic_preserve_not_remounted: 保留话题 {missing} 没能挂回编辑器,"
+                      f"提交出去这几个就真丢了;整单弃提交,笔记原样未动。"
+                      f"逐个成因见 failed[](下拉没弹 / 没精确匹配 / 聚焦失败)",
+            "requested": names, "in_editor_added": added, "missing": missing,
+            "failed": step_failed,
+        }
+    return {
+        "status": "done", "requested": names, "in_editor_added": added,
+        "missing": [], "failed": step_failed,
+        # 重挂之后的正文回读:编排层拿它当"活动往正文追加了什么"的差值基线 —— 拿正文步的
+        # 回读当基线的话,刚挂回去的旧话题会被算成"活动注入的"(topics_injected 假报)。
+        "body_read_back": read_back,
+    }
