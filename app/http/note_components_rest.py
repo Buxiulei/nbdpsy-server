@@ -158,6 +158,12 @@ MANIFEST_ENTRIES = [
                      "**图文与视频笔记都受理**,0.24.13 起)",
             "content": f"body,str|None(整体替换正文;省略/null=不改;"
                        f"**图文与视频笔记都受理**,0.24.13 起;"
+                       f"**话题实体自动保留**(0.24.14 起,不用再自己带 topics):正文**尾部**"
+                       f"连排的 #xx[话题]# 标记会被剥下来(中段的不动),与**替换前**正文里的"
+                       f"既有实体并集,在同一次编辑里重新挂成真实体再提交;挂不回去就**整单"
+                       f"弃提交**(aborted_before_submit=true,笔记原样未动,可安全重试)。"
+                       f"回执 topics_tail_stripped / topics_preserved / topics_dropped 分别是"
+                       f"「从正文尾剥了谁 / 最后保住了谁 / 替换前有谁」;"
                        f"≤{XHS_MAX_BODY_LENGTH} 字(编辑既存超 {XHS_MAX_BODY_LENGTH} 字笔记时"
                        f"放宽至 max({XHS_MAX_BODY_LENGTH}, 原文长度),**绝不允许变得比原来更长**;"
                        f"硬天花板 {XHS_ABS_BODY_LIMIT});**不支持清空**,空串 422)",
@@ -187,7 +193,13 @@ MANIFEST_ENTRIES = [
                       "带原因、**不连坐**其余话题;请求的全已挂 → 零点击零提交(幂等)。"
                       "**与 content 同传 = 正文替换之后重挂话题**:整体替换正文会把正文内的话题"
                       "实体一并冲掉(topics_dropped 如实上报),差集按**替换后**的正文算,故这个"
-                      "场景下追加即达成设置(运营批量改正文的标准用法)。话题实体的字数计入正文,"
+                      "场景下追加即达成设置(运营批量改正文的标准用法)。"
+                      "⚠️ **0.24.14 起本参数只管「新增」**:旧实体的保留已经做进 content 编辑"
+                      "本身(见 content 参数),不必也不用再把旧话题抄进 topics。两者**失败语义"
+                      "分两档**:保留失败=整单弃提交(笔记原样未动),本参数里新增的话题失败只"
+                      "记进 topics_failed、**不连坐**也不弃提交。同一个话题两边都占的,按「保留」"
+                      "档算(保留步先挂上,补挂步看到它已在正文里,幂等跳过)。"
+                      "话题实体的字数计入正文,"
                       f"正文+话题超 {XHS_ABS_BODY_LIMIT} 字硬天花板的那几个**不挂、当场报 "
                       "topic_body_limit_exceeded**(平台对超长是静默剪尾巴,宁可当场报也不交给它剪;"
                       "处置=缩短正文或少给话题,原样重发只会再被闸一次)。"
@@ -313,12 +325,16 @@ MANIFEST_ENTRIES = [
                  "同样留空**)。"
                  "── 编辑标题/正文/图片(title / content / add_images / "
                  "remove_image_indexes)另有四条必读:"
-                 "① **正文替换会丢既有话题实体**——旧正文里的 #xx[话题]# 实体在整体替换后"
-                 "不复存在,本期**不做重建**,结果里 topics_dropped 如实列出丢了哪些;"
-                 "要保话题只能自己在新 content 里重新安排;"
+                 "① **正文替换会冲掉既有话题实体,但 0.24.14 起会自动挂回去**——旧正文里的 "
+                 "#xx[话题]# 实体在整体替换后不复存在(topics_dropped 仍如实列出替换前有哪些),"
+                 "服务端会把它们与**请求 content 尾部**剥下来的标记并集,在同一次编辑、同一次"
+                 "提交里重新挂成真实体,保住了谁看 topics_preserved;**挂不回去就整单弃提交**"
+                 "(宁可这次编辑不做,也不让笔记静默丢话题)。旧版那句「要保话题只能自己在新 "
+                 "content 里重新安排」已作废,也不必再把旧话题抄进 topics;"
                  "② **aborted_before_submit=true 时笔记原样未动,可安全重试**——它表示"
-                 "标题/正文/图片这类**破坏性编辑步**中途失败,系统主动放弃了提交(编辑器里"
-                 "的改动不落库);**其余失败(尤其提交后)必须先人工核对笔记当前状态再决定**;"
+                 "标题/正文/图片这类**破坏性编辑步**、或**保留话题重挂**中途失败,系统主动"
+                 "放弃了提交(编辑器里的改动不落库);**其余失败(尤其提交后)必须先人工核对"
+                 "笔记当前状态再决定**;"
                  "③ **图片下标以发布态图序为准**,且必须同时给 expected_image_count;"
                  "页面实数与它对不上 → 整个图片操作拒绝,一次点击都不发生(文本/组件照常);"
                  "④ **台账自动回写**——title / content 回读确认生效后,自动把**回读到的平台"
@@ -337,6 +353,7 @@ MANIFEST_ENTRIES = [
                    "failed?:[{component,reason}], submitted?, permission_before?, "
                    "permission_after?, permission_preserved?, permission_restored?, "
                    "body_appended?, topics_injected?, topics_dropped?, "
+                   "topics_tail_stripped?, topics_preserved?, "
                    "topics_existing?, topics_added?, topics_truncated?, topics_failed?, "
                    "images_before?, images_after?, ledger_synced?, aborted_before_submit?, "
                    "readback_summary?:{content_length,content_head,content_tail,topics_count,"
@@ -380,9 +397,19 @@ MANIFEST_ENTRIES = [
                  "正文未编辑时 content_* / topics_count 为 null,图片未编辑时 image_count / "
                  "last_image 为 null。**拿它当场判生效内容,别用 explore 公开页即时值验收 ——"
                  "公开页有分钟级传播滞后**。"
-                 "**aborted_before_submit=true 是特殊终态**:破坏性编辑步失败导致主动放弃"
-                 "提交,**笔记原样未动,可直接安全重试**——与「提交了但只成一半」完全不同,"
-                 "别按同一套处理。"
+                 "**aborted_before_submit=true 是特殊终态**:破坏性编辑步**或保留话题重挂**"
+                 "失败导致主动放弃提交,**笔记原样未动,可直接安全重试**——与「提交了但只成"
+                 "一半」完全不同,别按同一套处理。"
+                 "── 编辑内保留(0.24.14 / 只在请求了 content 时出现)的键:"
+                 "topics_tail_stripped=从请求 content **尾部**剥下来的话题标记名(中段的不剥);"
+                 "topics_preserved=**提交后回读平台实况**确认真挂回去的旧话题 —— "
+                 "**null=平台正文没能回读、不知道**(不是「一个都没保住」),"
+                 "**弃提交时恒为 []**(一次提交都没发生,笔记连同原话题原样未动)。"
+                 "保留话题在平台实况里少了 → failed 里出现 component=`topic_preserve`、"
+                 "reason=`topic_preserve_lost_on_platform`(带 lost_topics),整体 status 从 "
+                 "done 降为 partially_applied:提交已经发生收不回来,但绝不谎报全绿。"
+                 "弃提交时 failed 里的 component=`topic_preserve` 给的是**为什么没挂回去**"
+                 "(逐个话题的成因在同一条目的 failed 明细里)。"
                  "── 补话题(topics)相关的键:**applied.topics 是列表不是三态 bool**——它是"
                  "提交后回读到的**平台实况全量话题名**(null=没能回读,未确认);topics_existing="
                  "补之前笔记已有的话题;topics_added=本次 to_add 里回读确认真挂上的;"
@@ -531,7 +558,11 @@ class NoteComponentsRequest(BaseModel):
                     f"会让它们连缩短正文的改动都提不进来);硬天花板 {XHS_ABS_BODY_LIMIT} 字,"
                     f"超了直接 422。**max(…, 原文长度) 这一档在浏览器层判**(REST 拿不到原文"
                     f"长度):不合格时该步 reason=`content_too_long_for_note`,**零点击零清空**、"
-                    f"笔记原样未动",
+                    f"笔记原样未动。"
+                    f"**话题实体自动保留**(0.24.14 / DEBT #52):正文**尾部**连排的 #xx[话题]# "
+                    f"标记会被剥下来(中段的不动),与替换前的既有实体并集后在**同一次编辑、"
+                    f"同一次提交**里重新挂成真实体;挂不回去 → 整单弃提交、笔记原样未动。"
+                    f"不必再把旧话题抄进 topics",
     )
     add_images: list | None = Field(
         default=None, min_length=1, max_length=_MAX_IMAGES,
@@ -567,7 +598,10 @@ class NoteComponentsRequest(BaseModel):
                     "零点击零提交(幂等)。带 # 或不带都行,内部规整去重。"
                     "**与 content 同传时话题在正文替换之后重挂**:整体替换正文会把正文内的话题"
                     "实体一并冲掉(topics_dropped 如实上报),差集按**替换后**的正文算,故这个"
-                    "场景下「追加」即达成「设置」。话题实体的字数计入正文长度,正文+话题超"
+                    "场景下「追加」即达成「设置」。"
+                    "⚠️ **0.24.14 起本参数只管「新增」**:旧实体的保留已做进 content 编辑本身,"
+                    "不必再把旧话题抄进来。失败语义分两档:保留失败=整单弃提交,本参数里新增的"
+                    "失败只记账不连坐。话题实体的字数计入正文长度,正文+话题超"
                     f"{XHS_ABS_BODY_LIMIT} 字硬天花板的那几个**不挂、当场报 "
                     "topic_body_limit_exceeded**(平台对超长是静默剪尾巴,不交给它剪)",
     )
@@ -984,6 +1018,9 @@ async def get_note_components_endpoint(job_id: str) -> dict:
             # 补话题(2026-08-08):applied.topics 走上面 applied 那一项透传;这里补它的
             # 明细键。存量视频笔记补话题的回执靠它们(追加语义 + 平台实况 + 逐项失败)。
             "topics_existing", "topics_added", "topics_truncated", "topics_failed",
+            # 编辑内保留(0.24.14 / DEBT #52):content 编辑时正文尾部剥了哪些话题标记、
+            # 旧实体最后保住了哪些。不透传的话浏览器层报了调用方也拿不到。
+            "topics_tail_stripped", "topics_preserved",
         ):
             if key in result:
                 view[key] = result[key]

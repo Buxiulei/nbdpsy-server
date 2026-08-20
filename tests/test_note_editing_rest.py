@@ -663,3 +663,133 @@ async def test_write_back_db_failure_is_swallowed_into_false(tmp_path, monkeypat
             _BoomSession(), acc, _NOTE, {"title": True}, {"title": "新标题"}
         )
         assert ok is False
+
+
+# ---------------- 编辑内保留(0.24.14 / DEBT #52):透传与 manifest ----------------
+
+
+async def test_poll_exposes_preserve_result_keys(tmp_path, monkeypatch):
+    """保留相关的两个结果键必须下发 —— 不透传的话浏览器层报了调用方也拿不到。
+
+    DEBT #52 的教训正是"如实上报了却没人读";这次连"读得到"都得先保证。
+    """
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("保留轮询号", "uEdPreserve", _COOKIES)
+        await _seed_job(
+            "ed-preserve-1", acc, "done",
+            {
+                "status": "done",
+                "applied": {"content": True},
+                "failed": [],
+                "submitted": True,
+                "topics_dropped": ["身边的心理学", "失眠"],
+                "topics_tail_stripped": ["失眠"],
+                "topics_preserved": ["身边的心理学", "失眠"],
+            },
+        )
+        body = (await c.get(
+            "/api/note-components/ed-preserve-1", headers=bearer(ADMIN_KEY)
+        )).json()
+
+        assert body["topics_tail_stripped"] == ["失眠"]
+        assert body["topics_preserved"] == ["身边的心理学", "失眠"]
+        # 三个键各答一个问题,别互相顶替
+        assert body["topics_dropped"] == ["身边的心理学", "失眠"]
+
+
+async def test_poll_preserve_unknown_is_null_not_empty(tmp_path, monkeypatch):
+    """``topics_preserved=null``(平台正文读不出、不知道)要原样下发,不许被抹成 []。
+
+    null 和 [] 的处置完全不同:前者"去核对",后者"确认一个都没保住"。
+    """
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("保留未知号", "uEdPreserveNull", _COOKIES)
+        await _seed_job(
+            "ed-preserve-2", acc, "done",
+            {"status": "done", "applied": {"content": True}, "failed": [],
+             "submitted": True, "topics_dropped": ["身边的心理学"],
+             "topics_tail_stripped": [], "topics_preserved": None},
+        )
+        body = (await c.get(
+            "/api/note-components/ed-preserve-2", headers=bearer(ADMIN_KEY)
+        )).json()
+
+        assert "topics_preserved" in body and body["topics_preserved"] is None
+
+
+async def test_poll_pure_component_result_has_no_preserve_keys(tmp_path, monkeypatch):
+    """纯组件请求的回执形状不变:没请求 content 就不该多出保留相关的键。"""
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("纯组件轮询号", "uEdNoPreserve", _COOKIES)
+        await _seed_job(
+            "ed-preserve-3", acc, "done",
+            {"status": "done", "applied": {"collection": True}, "failed": [],
+             "submitted": True},
+        )
+        body = (await c.get(
+            "/api/note-components/ed-preserve-3", headers=bearer(ADMIN_KEY)
+        )).json()
+
+        for key in ("topics_tail_stripped", "topics_preserved"):
+            assert key not in body, f"纯组件请求不该多出 {key}"
+
+
+def test_manifest_states_the_topic_preserve_contract():
+    """manifest 必须写清保留的四条语义:剥尾不剥中段 / 并集重挂 / 挂不回弃提交 / 两档失败。
+
+    manifest 是调用方唯一的说明书。旧版那句「本期不做重建,要保话题只能自己在新 content
+    里重新安排」现在是**错的**,照它做会让运营继续手工抄话题 —— 必须一并订正。
+    """
+    from app.http.note_components_rest import MANIFEST_ENTRIES
+
+    entry = next(
+        e for e in MANIFEST_ENTRIES
+        if e["method"] == "POST" and e["path"].endswith("/note-components")
+    )
+    text = entry["params"]["content"] + entry["params"]["topics"] + entry["notes"]
+    assert "尾部" in text and "中段" in text                 # 剥哪一段说清楚
+    assert "topics_tail_stripped" in text and "topics_preserved" in text
+    assert "弃提交" in text and "笔记原样未动" in text
+    assert "不连坐" in text                                  # 两档失败语义
+    # 作废的旧说明不许留着(留着就是让运营照错的做)
+    assert "本期**不做重建**" not in entry["notes"]
+
+
+def test_polling_manifest_documents_preserve_keys():
+    """轮询端点要列出保留键,并写清 null 与 [] 的区别 —— 两者处置完全不同。"""
+    from app.http.note_components_rest import MANIFEST_ENTRIES
+
+    entry = next(
+        e for e in MANIFEST_ENTRIES
+        if e["method"] == "GET" and "{job_id}" in e["path"]
+    )
+    assert "topics_preserved" in entry["returns"]
+    assert "topics_tail_stripped" in entry["returns"]
+    assert "null=平台正文没能回读" in entry["notes"]
+    assert "topic_preserve_lost_on_platform" in entry["notes"]
+
+
+async def test_content_with_tail_topics_lands_in_payload_verbatim(tmp_path, monkeypatch):
+    """尾部话题标记**原样进 payload**:剥离是浏览器层的事,REST 不替调用方改请求。
+
+    分层不是洁癖:剥离要跟"替换前正文里有哪些实体"并集才有意义,而那份实体只有打开编辑页
+    才读得到 —— REST 手里没有它,提前剥就等于把一半信息扔了。台账里存请求原文,事后翻
+    "当时到底发了什么"也才对得上。
+    """
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("尾标记落库号", "uEdTail", _COOKIES)
+        await _seed_note(acc)
+        raw = "新正文正文正文 #失眠[话题]# #焦虑[话题]#"
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": _NOTE, "content": raw},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 202, r.text
+
+        payload = await _payload_of(r.json()["job_id"])
+        assert payload["content"] == raw
