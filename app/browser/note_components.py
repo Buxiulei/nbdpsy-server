@@ -2907,12 +2907,17 @@ def _run_edit_steps(
     # "这次编辑会让笔记真丢话题",与删错图同族,必须整单弃提交。
     preserve: List[str] = []
     preserve_outcome: Optional[Dict[str, Any]] = None
+    # 「不变长」上限直接取正文步算好的那个值,**编排层绝不重算** —— 重算一遍就是两把尺子
+    preserve_limit: Optional[int] = None
     if outcomes.get("content", {}).get("status") == "done":
         # 旧实体在前、尾部剥下来的在后,``normalize_topic_names`` 去重保序
         preserve = normalize_topic_names(list(topics_dropped or []) + list(tail_topics or []))
+        preserve_limit = outcomes["content"].get("length_limit")
     if preserve:
         try:
-            preserve_outcome = apply_topic_preserve(page, human, preserve)
+            preserve_outcome = apply_topic_preserve(
+                page, human, preserve, effective_limit=preserve_limit,
+            )
         except Exception as exc:  # noqa: BLE001 — 异常同样收敛成"这步失败 → 弃提交"
             logger.exception("[note_components] 保留话题重挂异常")
             preserve_outcome = {

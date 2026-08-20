@@ -1146,3 +1146,90 @@ def test_preserve_dedups_and_keeps_old_entities_first():
     assert out["requested"] == ["失眠", "焦虑", "热线"]
     assert out["in_editor_added"] == ["失眠", "焦虑", "热线"]
     assert out["status"] == "done"
+
+
+# ---------- 「编辑不许变长」在保留步的精确恢复(0.24.14 收紧,lead 裁决) ----------
+#
+# 0.23.2 文档化的不变量:编辑只许把笔记改短、不许改长。正文步的闸量的是**剥完尾部标记的
+# 正文**,重挂回去的实体不在它账里 —— 不在保留步补这一判,最终正文就能比上限长出"被保留
+# 话题的总字数"。L0 本来就含着这些实体的字数,所以放回去**恰好**装得下:判据是精确的,
+# 不是保守估计,下面三条钉的就是"精确"这两个字。
+
+
+def test_preserve_exactly_at_no_growth_limit_passes():
+    """剥后正文 + 保留实体投影**恰好等于** max(900, L0) → 放行(精确,不留保守余量)。
+
+    这是最要紧的一条:判据要是保守一格,存量长笔记的旧话题就永远挂不回去,
+    而"挂不回去"= 整单弃提交 = 这篇笔记从此改不动了。
+    """
+    # " #失眠[话题]#" = 9 字(名字 2 + 7)
+    body = "字" * 951
+    page = _TopicPage(body=body, available={"失眠"})
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, ["失眠"], effective_limit=960)
+
+    assert out["status"] == "done", out.get("reason")
+    assert out["in_editor_added"] == ["失眠"]
+
+
+def test_preserve_one_char_over_no_growth_limit_is_rejected():
+    """超出 max(900, L0) **一个字**就拒,且点名撞的是「不变长」上限而不是平台硬顶。"""
+    body = "字" * 952                      # 952 + 9 = 961 > 960
+    page = _TopicPage(body=body, available={"失眠"})
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, ["失眠"], effective_limit=960)
+
+    assert out["status"] == "error"
+    assert out["reason"].startswith("topic_preserve_body_limit_exceeded:")
+    # 两支处置不同,回执必须分得开(撞不变长 = 新正文再改短;撞平台硬顶 = 老口径)
+    assert "不变长" in out["reason"]
+    assert "平台硬天花板" not in out["reason"]
+    assert out["over_limit"][0]["limit"] == 960
+    assert out["over_limit"][0]["projected_length"] == 961
+    assert human.typed == [] and human.clicks == [], "判败路径一个字都不许打"
+
+
+def test_preserve_short_note_limit_floors_at_900():
+    """L0 < 900 时闸按 900 走(下界不塌):短笔记的旧话题照样挂得回去。"""
+    # L0 只有 20 字的短笔记 → effective_limit = max(900, 20) = 900
+    body = "字" * 300
+    page = _TopicPage(body=body, available={"失眠"})
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, ["失眠"], effective_limit=900)
+
+    assert out["status"] == "done", out.get("reason")
+    assert out["in_editor_added"] == ["失眠"]
+
+    # 同一条闸在 900 边界上照样有牙:892 + 9 = 901 > 900
+    page2 = _TopicPage(body="字" * 892, available={"失眠"})
+    out2 = ne.apply_topic_preserve(page2, _Human(page2), ["失眠"], effective_limit=900)
+    assert out2["status"] == "error"
+    assert "不变长" in out2["reason"]
+
+
+def test_preserve_platform_hard_cap_still_binds_above_the_note_limit():
+    """存量超长笔记(L0 > 1000)→ 闸口回落平台硬顶,文案走老口径不提"不变长"。"""
+    page = _TopicPage(body="字" * 995, available={"失眠"})
+    human = _Human(page)
+
+    # 这篇的不变长上限 1200 比平台硬顶 1000 还松 → 闸口该取小者 1000
+    out = ne.apply_topic_preserve(page, human, ["失眠"], effective_limit=1200)
+
+    assert out["status"] == "error"
+    assert out["reason"].startswith("topic_preserve_body_limit_exceeded:")
+    assert "平台硬天花板" in out["reason"] and "不变长" not in out["reason"]
+    assert out["over_limit"][0]["limit"] == ne.XHS_ABS_BODY_LIMIT
+
+
+def test_preserve_without_limit_only_checks_platform_cap():
+    """不给 effective_limit(老调用方直接调本函数)→ 只判平台硬顶,行为不变。"""
+    page = _TopicPage(body="字" * 500, available={"失眠"})
+    human = _Human(page)
+
+    out = ne.apply_topic_preserve(page, human, ["失眠"])
+
+    # 500 字远超 max(900,…) 之外的任何"不变长"想象,但没给尺子就不判它
+    assert out["status"] == "done"

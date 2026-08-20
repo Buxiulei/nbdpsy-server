@@ -645,7 +645,12 @@ def apply_content_edit(page, human, new_content: str) -> dict:
 
     Returns:
         ``{"status": "done"|"error", "reason"?: str, "body_before": str|None,
-        "topics_dropped": list[str], "body_read_back": str|None}``。
+        "topics_dropped": list[str], "body_read_back": str|None,
+        "length_limit": int}``。
+
+    ``length_limit`` = ``max(XHS_MAX_BODY_LENGTH, L0)``,即**这篇的「不变长」上限**。它随
+    每一条 return 带出去,是给紧随其后的 ``apply_topic_preserve`` 用的:保留话题要挂回去多少
+    字,得跟正文步用**同一把尺**去量,编排层重算一遍就是两把尺子(0.24.14)。
 
     ``topics_dropped`` 取自**替换前**的旧正文:正文整体替换会把既有话题实体一并冲掉,
     **本函数自己不重建**(设计 1.2),只如实上报丢了哪些(设计 3.2)。0.24.14 起重建由
@@ -664,6 +669,13 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     """
     body_before = read_body_value(page)
     topics_dropped = extract_topics(body_before)
+
+    # 归一+清洗**两道都过**再量(0.24.12 审查):新正文侧是先归一话题分隔再清洗才量的,
+    # 原文侧少归一这半道,chip 间分隔空格就会白送等量额度,「编辑不许变长」被超出 s 字。
+    # 算在这里(所有 return 之前)是 0.24.14 的要求:``length_limit`` 要**随每一条 return
+    # 带出去**给保留步当同一把尺子(见下方 Returns),放在长度闸旁边就有两条 return 带不上。
+    original_length = len(sanitize_typing_text(normalize_topic_separators(body_before or "")))
+    length_limit = max(XHS_MAX_BODY_LENGTH, original_length)
 
     # 话题 chip 空格分隔 → 连写归一,**注入前**做(纯字符串变换,见 ``normalize_topic_separators``)。
     # 调用方常直接拿台账 content_text(话题空格分隔)当新正文回写,不归一编辑器认不出 chip 会
@@ -691,6 +703,7 @@ def apply_content_edit(page, human, new_content: str) -> dict:
             "body_before": body_before,
             "topics_dropped": topics_dropped,
             "body_read_back": None,
+            "length_limit": length_limit,
         }
 
     # 长度闸,**动手之前判**(判据先于破坏):不合格就零点击、零清空,笔记原样未动。
@@ -711,10 +724,6 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     # 两边两把尺子 —— 平台现读里那 50 个 CRLF 会白送 50 字额度。清洗只减不增,所以这只会
     # 让闸更严不会更松;代价是**存量笔记里控制字符越多、可写回的余量越小**(下界 900 仍在,
     # 900 字以内的编辑不受影响)。
-    # 归一+清洗**两道都过**再量(0.24.12 审查):新正文侧是先归一话题分隔再清洗才量的,
-    # 原文侧少归一这半道,chip 间分隔空格就会白送等量额度,「编辑不许变长」被超出 s 字
-    original_length = len(sanitize_typing_text(normalize_topic_separators(body_before or "")))
-    length_limit = max(XHS_MAX_BODY_LENGTH, original_length)
     if len(new_content) > length_limit:
         return {
             "status": "error",
@@ -725,6 +734,7 @@ def apply_content_edit(page, human, new_content: str) -> dict:
             "body_before": body_before,
             "topics_dropped": topics_dropped,
             "body_read_back": None,
+            "length_limit": length_limit,
         }
 
     box = _scroll_into_view(page, human, [_BODY_EDITOR], intent="正文框")
@@ -735,6 +745,7 @@ def apply_content_edit(page, human, new_content: str) -> dict:
             "body_before": body_before,
             "topics_dropped": topics_dropped,
             "body_read_back": None,
+            "length_limit": length_limit,
         }
 
     ok, err = _type_into(
@@ -751,6 +762,7 @@ def apply_content_edit(page, human, new_content: str) -> dict:
             "body_before": body_before,
             "topics_dropped": topics_dropped,
             "body_read_back": read_body_value(page),
+            "length_limit": length_limit,
         }
 
     human.wait(0.3, 0.8, context="等正文渲染稳定")
@@ -775,12 +787,14 @@ def apply_content_edit(page, human, new_content: str) -> dict:
             "body_before": body_before,
             "topics_dropped": topics_dropped,
             "body_read_back": read_back,
+            "length_limit": length_limit,
         }
     return {
         "status": "done",
         "body_before": body_before,
         "topics_dropped": topics_dropped,
         "body_read_back": read_back,
+        "length_limit": length_limit,
     }
 
 
@@ -1453,7 +1467,9 @@ def append_topics(page, human, to_add: list[str]) -> dict:
     return {"status": status, "in_editor_added": added, "failed": failed}
 
 
-def apply_topic_preserve(page, human, preserve: list[str] | None) -> dict:
+def apply_topic_preserve(
+    page, human, preserve: list[str] | None, *, effective_limit: int | None = None,
+) -> dict:
     """正文整体替换之后,在**同一编辑器会话**里把该保留的话题实体重新挂回去(0.24.14)。
 
     DEBT #52 的修向。``apply_content_edit`` 的"整体替换冲掉既有话题实体"是设计内行为,
@@ -1486,12 +1502,21 @@ def apply_topic_preserve(page, human, preserve: list[str] | None) -> dict:
     读不出正文时一律 ``error`` 且理由写明**是"读不出"不是"没有"** —— 提交是全量覆盖语义,
     确认不了就不提交(fail-closed;弃提交的代价只是重来一次,提交错的代价是覆盖真笔记)。
 
-    ⚠️ 与"编辑不许变长"那条闸的关系(如实记一笔):``apply_content_edit`` 的
-    ``max(XHS_MAX_BODY_LENGTH, 原文长度)`` 闸量的是**剥完尾部标记的正文**,重挂回去的话题
-    实体不在它的账里,所以最终正文可以比那条闸的上限长出"被保留话题的总字数"。这是**有意
-    放过的**:那些字数本来就在这篇笔记里(``原文长度`` 里已经含着它们),把它们放回去不叫
-    "把笔记撑长"。真正会出事的那条线 —— 平台静默剪尾巴的硬天花板 ``XHS_ABS_BODY_LIMIT``
-    —— 由本函数上面那道计划态闸守住,超了当场判败弃提交,不交给平台去剪。
+    **两条上限都在计划态闸里,一次判完**(``effective_limit``,0.24.14 收紧):
+
+    - ``effective_limit`` = ``max(XHS_MAX_BODY_LENGTH, L0)``,**这篇的「不变长」上限**,由
+      ``apply_content_edit`` 算好随结果带过来(0.23.2 文档化的不变量:编辑只许把笔记改短、
+      不许改长)。它在这里必须再判一次 —— 正文步的闸量的是**剥完尾部标记的正文**,重挂回去
+      的实体不在它账里,不补这一判,最终正文就能比上限长出"被保留话题的总字数"。L0 本来就
+      含着这些实体的字数,所以把它们放回去**恰好**能装下,判据因此是精确的、不是保守估计;
+    - ``XHS_ABS_BODY_LIMIT``:平台静默剪尾巴的硬顶,永远判。
+
+    实际闸口取两者的**小者**,回执里点名撞的是哪一条 —— 两种处置不同(撞不变长上限 =
+    新正文还得再短些;撞平台硬顶 = 同发布链那条老口径)。``effective_limit=None`` 时只判
+    硬顶,老调用方(直接调本函数、没有正文步给尺子的)行为不变。
+
+    ``body_len`` 也按"归一 + 清洗"量,与正文步那条闸**同一个表达式** —— 两边少一道就是拿
+    两把尺子,chip 间的分隔空格会白送等量额度。
 
     Returns:
         ``{"status": "done"|"skipped"|"error", "reason"?: str, "requested": [...规整后的
@@ -1514,13 +1539,27 @@ def apply_topic_preserve(page, human, preserve: list[str] | None) -> dict:
             "requested": names, "in_editor_added": [], "missing": None, "failed": [],
         }
 
-    plan = plan_topic_appends(extract_topics(body), names, body_len=len(body))
+    # 与正文步那条闸同一个表达式量长度(见 docstring):少一道就是两把尺子
+    body_len = len(sanitize_typing_text(normalize_topic_separators(body)))
+    # 闸口取两条上限的小者:平台硬顶永远判,这篇的「不变长」上限在调用方给了尺子时一起判
+    binding_limit = XHS_ABS_BODY_LIMIT
+    if effective_limit is not None:
+        binding_limit = min(binding_limit, effective_limit)
+    plan = plan_topic_appends(
+        extract_topics(body), names, body_len=body_len, limit=binding_limit,
+    )
     over_limit_tags = [d["tag"] for d in plan["over_limit"]]
     if over_limit_tags or plan["truncated"]:
         # 挂不回去的保留话题 = 这次编辑会让笔记真丢话题。判据先于破坏:一个字都不打,
         # 由编排层整单弃提交。两支成因分开报,不把可能性之一写成主叙述。
         if over_limit_tags:
             reason = (
+                f"topic_preserve_body_limit_exceeded: 保留话题 {over_limit_tags} 挂回去会让"
+                f"正文超过**这篇的「不变长」上限** {binding_limit} 字"
+                f"(= max({XHS_MAX_BODY_LENGTH}, 原文长度);话题实体的字数计入正文)——"
+                f"编辑只许把笔记改短、不许改长;一个字都没打,整单弃提交。"
+                f"处置:把新正文再改短些,给旧话题的实体字数腾出位置"
+                if binding_limit < XHS_ABS_BODY_LIMIT else
                 f"topic_preserve_body_limit_exceeded: 保留话题 {over_limit_tags} 挂回去会让"
                 f"正文超过平台硬天花板 {XHS_ABS_BODY_LIMIT} 字(话题实体的字数计入正文),"
                 f"挂上去平台会静默剪尾巴;一个字都没打,整单弃提交。处置:把新正文改短再发"

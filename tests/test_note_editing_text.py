@@ -598,6 +598,8 @@ def test_apply_content_edit_success_shape_and_topics_dropped():
         "body_before": old,
         "topics_dropped": ["身边的心理学", "情绪管理"],
         "body_read_back": "新的正文内容",
+        # 这篇的「不变长」上限,随结果带给保留步当同一把尺(0.24.14):旧正文 23 字 < 900
+        "length_limit": ne.XHS_MAX_BODY_LENGTH,
     }
 
 
@@ -897,10 +899,13 @@ def test_content_result_keys_are_stable(status_case):
     result = ne.apply_content_edit(FakePage(boxes=[_box()], bodies=bodies), FakeHuman(), "新正文")
 
     assert result["status"] == status_case
+    # length_limit 在**每一条** return 上都必须有(0.24.14):保留步靠它拿到与正文步同一把
+    # 尺子,少一条 return 带不上,那条路径下的保留步就会退回"只判平台硬顶",不变长闸静默失效
     assert set(result) == (
-        {"status", "body_before", "topics_dropped", "body_read_back"}
+        {"status", "body_before", "topics_dropped", "body_read_back", "length_limit"}
         if status_case == "done"
-        else {"status", "reason", "body_before", "topics_dropped", "body_read_back"}
+        else {"status", "reason", "body_before", "topics_dropped", "body_read_back",
+              "length_limit"}
     )
 
 

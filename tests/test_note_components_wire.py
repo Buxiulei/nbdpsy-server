@@ -37,6 +37,8 @@ _DEFAULT_STEPS = {
         "body_before": "旧正文 #身边的心理学[话题]#",
         "topics_dropped": ["身边的心理学"],
         "body_read_back": "新正文",
+        # 这篇的「不变长」上限 max(900, L0):保留步的字数闸靠它,编排层**不许重算**
+        "length_limit": 900,
     },
     # 保留话题重挂(0.24.14):正文替换冲掉的 #身边的心理学 在同一会话里挂了回去,
     # ``body_read_back`` 是重挂之后的正文(编排层拿它当"活动注入了什么"的差值基线)
@@ -94,7 +96,7 @@ class _Human:
 # 保留重挂一次都不该触发,整条链的行为与 0.24.14 接线之前逐字节一致(旧行为兼容)。
 _CONTENT_NO_TOPICS = {
     "status": "done", "body_before": "旧正文", "topics_dropped": [],
-    "body_read_back": "新正文",
+    "body_read_back": "新正文", "length_limit": 900,
 }
 
 
@@ -156,7 +158,15 @@ def _wire(
     monkeypatch.setattr(bnc, "add_images_step", _step("image_add", "paths"))
     monkeypatch.setattr(bnc, "apply_title_edit", _step("title", "title"))
     monkeypatch.setattr(bnc, "apply_content_edit", _step("content", "content"))
-    monkeypatch.setattr(bnc, "apply_topic_preserve", _step("topic_preserve", "preserve"))
+    def run_preserve(_page, _human, preserve, *, effective_limit=None):
+        # 单独一个 stub 而不是复用 _step:保留步多吃一个 effective_limit(这篇的「不变长」
+        # 上限),把它也记进 calls —— "尺子是从正文步传下来的、不是编排层重算的"要有牙
+        calls.append("topic_preserve")
+        calls.append(("preserve", list(preserve)))
+        calls.append(("preserve_limit", effective_limit))
+        return steps["topic_preserve"]
+
+    monkeypatch.setattr(bnc, "apply_topic_preserve", run_preserve)
 
     def fake_apply_components(_page, _human, _responses, *, collection_id=None,
                               collection_name=None, remove_collection_id=None,
@@ -226,6 +236,8 @@ def test_edit_steps_run_in_designed_order(monkeypatch):
     assert ("title", "新标题") in calls and ("content", "新正文") in calls
     # 要保留的名单 = 正文步报的 topics_dropped(替换前的既有实体)
     assert ("preserve", ["身边的心理学"]) in calls
+    # 「不变长」上限**原样取自正文步**的 length_limit,编排层不重算(重算就是两把尺子)
+    assert ("preserve_limit", _DEFAULT_STEPS["content"]["length_limit"]) in calls
     assert result["aborted_before_submit"] is False
 
 
