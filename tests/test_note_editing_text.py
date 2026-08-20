@@ -901,6 +901,41 @@ def test_unreadable_body_before_twice_aborts_instead_of_reporting_no_topics():
 
 
 @pytest.mark.unit
+def test_empty_body_before_retries_then_keeps_the_topics_it_finds():
+    """首读**空串**、二读拿到带话题的正文 → 名单不空(tiptap hydrate 竞态,审查裁决 1)。
+
+    ``read_body_value`` 只在"选择器没命中/读抛异常"时回 None;**正文框已挂上但 tiptap
+    还没 hydrate** 时回的是空串——``extract_topics("") == []`` 照样让 topics_dropped 静默
+    为空、保留步整个跳过,与 None 那道门同一个失败形态,只是走另一个返回值。
+    """
+    page = FakePage(boxes=[_box()],
+                    bodies=["", "旧正文 #失眠[话题]# #焦虑[话题]#", "", "新正文"])
+    human = FakeHuman()
+
+    result = ne.apply_content_edit(page, human, "新正文")
+
+    assert result["status"] == "done"
+    assert result["topics_dropped"] == ["失眠", "焦虑"], "二读拿到的名单不能被首读的空覆盖"
+
+
+@pytest.mark.unit
+def test_genuinely_empty_body_is_allowed_through_after_the_retry():
+    """二读仍是空串 → **按真空正文放行**(fail-open),行为与接线之前逐字节一致。
+
+    只有标题和图、正文真空的笔记是合法存在的;一律拒会让那类笔记从此改不动 ——
+    与 None 的 fail-closed **刻意分开处置**(审查裁决 1)。
+    """
+    page = FakePage(boxes=[_box()], bodies=["", "", "", "新正文"])
+    human = FakeHuman()
+
+    result = ne.apply_content_edit(page, human, "新正文")
+
+    assert result["status"] == "done"
+    assert result["body_before"] == ""
+    assert result["topics_dropped"] == []      # 真空正文就是没有话题,空列表是诚实的
+
+
+@pytest.mark.unit
 def test_unreadable_baseline_gate_fires_before_the_length_gate():
     """基线闸排在长度闸**之前**:读不出旧正文时不许拿"退到 900"那条兜底把请求放进来。
 

@@ -1281,3 +1281,99 @@ def test_aborted_submit_marks_requested_topics_as_not_executed(monkeypatch):
     assert "skipped_due_to_abort" in result["components"]["topics"]["reason"]
     reasons = {f["component"]: f["reason"] for f in result["failed"]}
     assert "skipped_due_to_abort" in reasons["topics"]
+
+
+# ---------------- 同一份回执一把尺子:补话题的三条提交路(审查裁决 2) ----------------
+#
+# 修 topics_preserved 的超时语义之后,如果 topics_added / applied.topics 还按
+# topic_plan["existing"](**编辑器提交前**状态)回填,同一份超时回执里就成了两把尺子 ——
+# 一个按平台实况判、一个按提交前状态判。收窄修只动 submit_confirmed=null 那条路,
+# true / false 两条的既有行为一字不动。下面三条把三条路各钉一遍。
+
+
+def _topics_wire(monkeypatch, calls, seen, **kw):
+    """content 已改 + 显式 topics 的标准接线(保留步用默认 stub 成功)。"""
+    _wire(monkeypatch, calls, **kw)
+    _stub_append_topics(monkeypatch, seen)
+
+
+def test_topics_true_path_judges_by_platform_truth_unchanged(monkeypatch):
+    """submit_confirmed=true(收到响应)→ 按平台实况判,既有行为一字未动。"""
+    calls, seen = [], {}
+    _topics_wire(
+        monkeypatch, calls, seen,
+        body_texts=("旧正文 #身边的心理学[话题]#",
+                    "新正文 #身边的心理学[话题]#",
+                    "新正文 #身边的心理学[话题]# #热线[话题]#"),
+        body_read="新正文 #身边的心理学[话题]# #热线[话题]#",
+    )
+
+    result = _run(content="新正文", topics=["热线"])
+
+    assert result["submit_confirmed"] is True
+    assert result["topics_added"] == ["热线"]
+    assert set(result["applied"]["topics"]) == {"身边的心理学", "热线"}
+
+
+def test_topics_timeout_path_judges_by_platform_truth_not_editor_state(monkeypatch):
+    """submit_confirmed=null(超时)→ 与 preserve **同一策略**:平台实况读得出就按实况。
+
+    此前这里回填 topic_plan["existing"](编辑器提交前状态),于是同一份回执里
+    topics_preserved 按实况、topics_added 按提交前状态 —— 两把尺子。
+    """
+    calls, seen = [], {}
+    _topics_wire(
+        monkeypatch, calls, seen,
+        submit_response=None,                      # 点了发布,没等到响应
+        body_texts=("旧正文 #身边的心理学[话题]#",
+                    "新正文 #身边的心理学[话题]#",
+                    # 平台实况:提交其实成了,热线也挂上了
+                    "新正文 #身边的心理学[话题]# #热线[话题]#"),
+        body_read="新正文 #身边的心理学[话题]# #热线[话题]#",
+    )
+
+    result = _run(content="新正文", topics=["热线"])
+
+    assert result["submit_confirmed"] is None
+    # 按实况:热线确实挂上了 —— 回填提交前状态会把它误报成"没挂上"
+    assert result["topics_added"] == ["热线"]
+    assert set(result["applied"]["topics"]) == {"身边的心理学", "热线"}
+    # 同一份回执一把尺子:preserve 与 topics 判据一致
+    assert result["topics_preserved"] == ["身边的心理学"]
+
+
+def test_topics_timeout_with_unreadable_platform_body_is_null_not_empty(monkeypatch):
+    """超时 + 平台正文读不出 → applied.topics=null(不知道),不是空列表也不是提交前状态。"""
+    calls, seen = [], {}
+    _topics_wire(
+        monkeypatch, calls, seen,
+        submit_response=None,
+        body_texts=("旧正文 #身边的心理学[话题]#",
+                    "新正文 #身边的心理学[话题]#",
+                    ""),                            # read_body_text 读不出回空串
+        body_read="新正文 #身边的心理学[话题]#",
+    )
+
+    result = _run(content="新正文", topics=["热线"])
+
+    assert result["submit_confirmed"] is None
+    assert result["applied"]["topics"] is None, "读不出是「不知道」,不是「一个都没有」"
+    assert result["topics_preserved"] is None      # 两边同一把尺子
+
+
+def test_topics_false_path_keeps_editor_state_unchanged(monkeypatch):
+    """submit_confirmed=false(一次发布都没点,幂等零提交)→ 既有行为一字未动。
+
+    这条路没提交过,平台实况就是编辑器现有话题,回填 plan['existing'] 是对的。
+    """
+    calls, seen = [], {}
+    _wire(monkeypatch, calls,
+          body_texts=("正文 #复杂性创伤[话题]#", "正文 #复杂性创伤[话题]#"))
+    _stub_append_topics(monkeypatch, seen)
+
+    result = _run(topics=["复杂性创伤"])          # 请求的全已挂 → 差集空,零点击零提交
+
+    assert "publish" not in calls
+    assert result["submit_confirmed"] is False
+    assert result["applied"]["topics"] == ["复杂性创伤"]
+    assert result["topics_added"] == []

@@ -3545,8 +3545,17 @@ def set_note_components(
             edits.get("topics_preserve_requested"))
         platform_body = read_body_text(page) if needs_platform_topics else None
         if topic_plan is not None:
-            topics_after = extract_topics(platform_body) if submitted is not None \
-                else topic_plan["existing"]
+            if submitted is not None:
+                # submit_confirmed=true:收到提交响应,按平台实况判(既有行为,一字未动)
+                topics_after = extract_topics(platform_body)
+            else:
+                # submit_confirmed=null(点了发布、25s 没等到响应):与 preserve **同一策略**
+                # ——实况读得出就按实况,读不出给 None(不知道)。收窄修在这一条分支上
+                # (0.24.14 审查 P1 的收口):此前这里回填的是 topic_plan["existing"],那是
+                # **编辑器提交前**的状态,于是同一份超时回执里 topics_preserved 按平台实况判、
+                # topics_added / applied.topics 按提交前状态判 —— 同一份回执两把尺子。
+                # 超时永不当终态(DEBT #50 族),更不该拿一个猜的状态去回填。
+                topics_after = extract_topics(platform_body) if platform_body else None
             _finalize_topics(result, topic_plan, topic_step, topics_after)
         if content is not None:
             # ``read_body_text`` 读不出时回的是**空串**,与"正文真的空"不可分 —— 而我们刚刚
