@@ -124,6 +124,7 @@ def _wire(
                 "新正文 #身边的心理学[话题]# #心理学小课堂[话题]#"),
     activity_linked=True,
     permission="公开可见",
+    submit_response={"success": True},
 ):
     """把编排层之外的一切换成可编程 stub,并把调用序列记进 ``calls``。
 
@@ -186,7 +187,8 @@ def _wire(
     monkeypatch.setattr(
         bnc, "click_publish", lambda *_a, **_kw: calls.append("publish")
     )
-    monkeypatch.setattr(bnc, "_wait_submitted", lambda *_a, **_kw: {"success": True})
+    # submit_response=None 复刻**提交响应 25s 超时**:发布点了,就是没等到 note/update 响应
+    monkeypatch.setattr(bnc, "_wait_submitted", lambda *_a, **_kw: submit_response)
 
     # 提交后回读:标题/正文/活动各自的只读取证
     monkeypatch.setattr(bnc, "read_title_value", lambda _page: title_read)
@@ -1188,3 +1190,94 @@ def test_explicit_topics_failure_does_not_abort_when_preserve_succeeded(monkeypa
     # 显式那个没挂上,只进 topics_failed,不连坐保留、不连坐正文
     assert [f["component"] for f in result["topics_failed"]] == ["topic:热线"]
     assert result["applied"]["content"] is True
+
+
+# ---------------- 提交三态:超时不是"没提交"(0.24.14 审查 P1) ----------------
+#
+# _wait_submitted 25s 超时时 submitted 是 None —— 发布**点过了**,只是没等到响应。旧写法
+# 把它和"一次都没点"压成同一个 submitted=False,于是 topics_preserved 被置 [](契约是
+# 「弃提交没发生」),平台实况比对整个不跑:一次"改没改成未知"的编辑被谎报成"一次都没提交"。
+# 超时永不当终态(DEBT #50 族),而 _verify_after_submit 反正刚重进过页面,照实况判就是了。
+
+
+def test_submit_timeout_still_judges_preserved_by_platform_truth(monkeypatch):
+    """提交响应超时 → topics_preserved 照**平台实况**给名单,不是 []。"""
+    _wire(
+        monkeypatch, [],
+        submit_response=None,                    # 点了发布,没等到响应
+        body_texts=("旧正文 #身边的心理学[话题]#",
+                    "新正文 #身边的心理学[话题]# #心理学小课堂[话题]#",
+                    # 重进页面读到的平台实况:保留话题确实在
+                    "新正文 #身边的心理学[话题]# #心理学小课堂[话题]#"),
+    )
+
+    result = _run(activity_id="43561", **_FULL_EDIT)
+
+    assert result["topics_preserved"] == ["身边的心理学"], "超时不该把实况判弃掉"
+    assert result["topics_preserved"] != []
+    # 三态:点了但没等到确认 = null(不知道),不是 false(确认没提交)
+    assert result["submit_confirmed"] is None
+    assert result["submitted"] is False, "老键语义与类型不变(向后兼容)"
+
+
+def test_submit_timeout_reports_lost_topics_instead_of_hiding_them(monkeypatch):
+    """超时 + 平台实况里保留话题真没了 → 照样如实报丢,不因"没等到响应"就闭嘴。"""
+    _wire(
+        monkeypatch, [],
+        submit_response=None,
+        body_texts=("旧正文 #身边的心理学[话题]#",
+                    "新正文 #身边的心理学[话题]# #心理学小课堂[话题]#",
+                    "新正文 #心理学小课堂[话题]#"),      # 保留的那个平台上没有
+    )
+
+    result = _run(activity_id="43561", **_FULL_EDIT)
+
+    assert result["topics_preserved"] == []
+    lost = [f for f in result["failed"] if f["component"] == "topic_preserve"]
+    assert len(lost) == 1 and lost[0]["lost_topics"] == ["身边的心理学"]
+    assert result["submit_confirmed"] is None
+
+
+def test_submit_confirmed_three_states(monkeypatch):
+    """三态各就各位:确认提交=true / 一次都没点=false / 点了没等到响应=null。"""
+    # ① 收到响应
+    _wire(monkeypatch, [])
+    assert _run(activity_id="43561", **_FULL_EDIT)["submit_confirmed"] is True
+
+    # ② 弃提交:一次发布都没点 —— false(确认没提交,笔记原样未动可安全重试)
+    calls = _wire(monkeypatch, [],
+                  steps={"topic_preserve": {
+                      "status": "error",
+                      "reason": "topic_preserve_not_remounted: 没挂回来",
+                      "requested": ["身边的心理学"], "in_editor_added": [],
+                      "missing": ["身边的心理学"], "failed": []}})
+    aborted = _run(activity_id="43561", **_FULL_EDIT)
+    assert "publish" not in calls, "false 这一态的前提就是一次发布都没点"
+    assert aborted["submit_confirmed"] is False
+    assert aborted["aborted_before_submit"] is True
+
+    # ③ 超时 —— null
+    _wire(monkeypatch, [], submit_response=None)
+    assert _run(activity_id="43561", **_FULL_EDIT)["submit_confirmed"] is None
+
+
+def test_aborted_submit_marks_requested_topics_as_not_executed(monkeypatch):
+    """弃提交时**显式请求过的 topics** 也要如实记「因前序失败未执行」(审查 P2)。
+
+    补话题步排在组件步之后、更加没跑过;而这条路径下 _finalize_topics 压根不会被调用 ——
+    不记这一笔,请求里给了 topics 的调用方在回执里一个字都看不到它们的下落。
+    """
+    calls = _wire(monkeypatch, [],
+                  steps={"topic_preserve": {
+                      "status": "error",
+                      "reason": "topic_preserve_not_remounted: 没挂回来",
+                      "requested": ["身边的心理学"], "in_editor_added": [],
+                      "missing": ["身边的心理学"], "failed": []}})
+
+    result = _run(topics=["热线", "心理科普"], **_FULL_EDIT)
+
+    assert "publish" not in calls
+    assert result["aborted_before_submit"] is True
+    assert "skipped_due_to_abort" in result["components"]["topics"]["reason"]
+    reasons = {f["component"]: f["reason"] for f in result["failed"]}
+    assert "skipped_due_to_abort" in reasons["topics"]

@@ -163,7 +163,11 @@ MANIFEST_ENTRIES = [
                        f"既有实体并集,在同一次编辑里重新挂成真实体再提交;挂不回去就**整单"
                        f"弃提交**(aborted_before_submit=true,笔记原样未动,可安全重试)。"
                        f"回执 topics_tail_stripped / topics_preserved / topics_dropped 分别是"
-                       f"「从正文尾剥了谁 / 最后保住了谁 / 替换前有谁」;"
+                       f"「从正文尾剥了谁 / 最后保住了谁 / 替换前有谁」。"
+                       f"⚠️ **判据边界**:只有**尾部连排**的标记会被剥离重挂;写在**正文中段**的 "
+                       f"#xx[话题]# 是死文字(不会变实体),而且服务端读回正文时认的是文本形态、"
+                       f"分不出真 chip 与字面文本,于是会把它计为「已经在正文里」从而**不再重挂**"
+                       f"——想让哪个话题成为真实体,就把它写进正文末尾那一串;"
                        f"≤{XHS_MAX_BODY_LENGTH} 字(编辑既存超 {XHS_MAX_BODY_LENGTH} 字笔记时"
                        f"放宽至 max({XHS_MAX_BODY_LENGTH}, 原文长度),**绝不允许变得比原来更长**;"
                        f"硬天花板 {XHS_ABS_BODY_LIMIT});**不支持清空**,空串 422)",
@@ -355,7 +359,8 @@ MANIFEST_ENTRIES = [
         "returns": "{status, result_status?, applied?:{collection/collection_remove/quote/"
                    "activity/original_declaration/cover/title/content/image_add/image_remove: "
                    "true|false|null, **topics: [平台实况话题名] | null**}, "
-                   "failed?:[{component,reason}], submitted?, permission_before?, "
+                   "failed?:[{component,reason}], submitted?, submit_confirmed?, "
+                   "permission_before?, "
                    "permission_after?, permission_preserved?, permission_restored?, "
                    "body_appended?, topics_injected?, topics_dropped?, "
                    "topics_tail_stripped?, topics_preserved?, "
@@ -385,7 +390,12 @@ MANIFEST_ENTRIES = [
                  "封面真的换了再放量**;components.cover.reason / observed 给出当场取证"
                  "(封面区状态、弹窗开没开、file input 挂没挂、封面区 outerHTML)。"
                  "一项都没生效时整体落 error(reason 里带 note_components_all_failed)。"
-                 "submitted=有没有观察到那次提交请求的响应;"
+                 "submitted=有没有观察到那次提交请求的响应(**老键,语义不变**);"
+                 "**submit_confirmed 是提交的三态**(0.24.14 新增,submitted 把两种处境压成了"
+                 "同一个 false):true=点了发布且收到响应;false=**一次发布都没点**(弃提交/"
+                 "幂等零点击,笔记原样未动可安全重试);**null=点了发布但 25s 内没等到响应 ——"
+                 "改没改成未知,别当成没提交**,必须人工核对笔记当前状态(超时永不是终态)。"
+                 "此时回读到的 applied / topics_preserved 仍是**页面实况**,照它判;"
                  "permission_preserved=false 表示可见性档位被这次提交改动了(严重),"
                  "permission_restored 给自动改回的结果,ok=false 时**必须人工处理**;"
                  "topics_injected 是关联活动往正文追加的话题名(可能与活动名不同)。"
@@ -407,9 +417,13 @@ MANIFEST_ENTRIES = [
                  "一半」完全不同,别按同一套处理。"
                  "── 编辑内保留(0.24.14 / 只在请求了 content 时出现)的键:"
                  "topics_tail_stripped=从请求 content **尾部**剥下来的话题标记名(中段的不剥);"
-                 "topics_preserved=**提交后回读平台实况**确认真挂回去的旧话题 —— "
+                 "topics_preserved=**提交后回读平台实况**确认真挂回去的保留话题 —— "
                  "**null=平台正文没能回读、不知道**(不是「一个都没保住」),"
-                 "**弃提交时恒为 []**(一次提交都没发生,笔记连同原话题原样未动)。"
+                 "**[] 只出现在真弃提交时**(一次发布都没点,笔记连同原话题原样未动;"
+                 "提交响应超时**不算**,那种情况照平台实况给名单)。"
+                 "⚠️ 「保留名单」= 替换前正文里的既有实体 **∪** 从请求 content 尾部剥下来的标记,"
+                 "所以它**可以含这篇笔记上从来没有过的话题**(你在新正文末尾新写的那些)——"
+                 "它不是「原有话题」的同义词,别拿它跟 topics_dropped 做差集当「新增了什么」。"
                  "保留话题在平台实况里少了 → failed 里出现 component=`topic_preserve`、"
                  "reason=`topic_preserve_lost_on_platform`(带 lost_topics),整体 status 从 "
                  "done 降为 partially_applied:提交已经发生收不回来,但绝不谎报全绿。"
@@ -1017,6 +1031,9 @@ async def get_note_components_endpoint(job_id: str) -> dict:
             # image_add / image_remove 走上面 applied 那一项原样透传,不必单列。
             "topics_dropped", "images_before", "images_after", "ledger_synced",
             "aborted_before_submit",
+            # 提交三态(0.24.14):老 submitted 把"没点"与"点了没等到响应"压成同一个 false,
+            # 两者处置相反,不透传新键调用方就分不开
+            "submit_confirmed",
             # 正文/图片改过时的"当场可判定"回读摘要(2026-08-09 内容运营取证):零成本从
             # read_back / images_after 切出,调用方据此当场判生效内容,不必拿公开页即时值验收。
             "readback_summary",

@@ -3028,6 +3028,10 @@ def test_topics_appended_keeps_existing_and_reads_back_all(monkeypatch, wired):
     assert out["topics_existing"] == ["过度寻求保证"]
     assert out["topics_truncated"] == []
     assert out["topics_failed"] == []
+    # 纯 topics 请求(没动 content)→ 编辑内保留那两个键一个都不该冒出来:老调用方
+    # 读的是同一份 JSON,凭空多键就是契约漂移(0.24.14 审查 P2)
+    assert "topics_preserved" not in out
+    assert "topics_tail_stripped" not in out
 
 
 def test_topics_readback_reflects_platform_truth_not_optimistic(monkeypatch, wired):

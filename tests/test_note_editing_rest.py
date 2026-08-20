@@ -793,3 +793,29 @@ async def test_content_with_tail_topics_lands_in_payload_verbatim(tmp_path, monk
 
         payload = await _payload_of(r.json()["job_id"])
         assert payload["content"] == raw
+
+
+def test_manifest_notes_first_bullet_is_0_24_14_semantics():
+    """notes ① 必须是 0.24.14 语义,两条作废的旧指引不许以「可照做的指令」形态留着。
+
+    这一段被改过三轮(本期不做重建 → 与 content 同传 topics → 编辑内保留),每一轮的
+    文案在下一轮都成了错误指引。skill 线是**照 manifest 建客户端**的,留一句旧指令
+    就会有人照着继续手工抄话题 —— DEBT #52 那 ≈23 篇正是这么丢的。
+    """
+    from app.http.note_components_rest import MANIFEST_ENTRIES
+
+    entry = next(
+        e for e in MANIFEST_ENTRIES
+        if e["method"] == "POST" and e["path"].endswith("/note-components")
+    )
+    notes = entry["notes"]
+    # 新语义在,且两条判据边界都写了
+    assert "0.24.14" in notes and "topics_preserved" in notes
+    assert "尾部连排" in notes and "中段" in notes
+    assert "整单弃提交" in notes
+    # 正面钉死 topics 参数的现职责——写清了它只管新增,就不可能被读成"必须同传才保得住"
+    assert "topics 参数只管**新增**的话题" in notes
+    # 三轮里每一条作废的**指令原文**都不许还在(作废的历史交代可以留,指令不行)
+    assert "本期**不做重建**" not in notes
+    assert "要保话题只能自己在新 content 里重新安排" not in notes
+    assert "**要保话题,与 content 同传 topics**" not in notes

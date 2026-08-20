@@ -2950,10 +2950,15 @@ def _skipped_components(
     remove_collection_id: Optional[str] = None,
     set_original_declaration: bool = False,
     cover_path: Optional[str] = None,
+    topics: Optional[List[str]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """弃提交时组件步一步都没走:请求过的组件如实记「因前序失败未执行」。
 
     不记的话,``failed`` 里就只剩编辑步,调用方会以为组件已经设上了(其实连弹层都没开)。
+
+    ``topics``(显式请求的补挂话题)同理(0.24.14 审查 P2):弃提交时补话题步排在组件步
+    之后、更加没跑过,而 ``_finalize_topics`` 这条路径下压根不会被调用 —— 不记这一笔,
+    请求里给了 topics 的调用方在回执里**一个字都看不到它们的下落**。
     """
     return {
         key: {"status": "error", "reason": _SKIPPED_REASON}
@@ -2964,6 +2969,7 @@ def _skipped_components(
             ("activity", activity_id),
             ("original_declaration", set_original_declaration),
             ("cover", cover_path),
+            ("topics", topics),
         ) if value
     }
 
@@ -3077,7 +3083,7 @@ def _attach_preserve_fields(
     tail_topics: Optional[List[str]],
     platform_topics: Optional[List[str]],
     *,
-    submitted: bool,
+    publish_clicked: bool,
 ) -> Dict[str, Any]:
     """挂上「编辑内保留」的回执字段;保留话题没落到平台上时把整体 status 降级(0.24.14)。
 
@@ -3085,8 +3091,15 @@ def _attach_preserve_fields(
 
     - ``topics_tail_stripped``:从请求 ``content`` **尾部**剥掉的话题标记(剥了才谈得上重挂);
     - ``topics_preserved``:**提交后回读平台实况**确认真挂回去的保留话题。``None`` = 平台正文
-      没能回读、**不知道**(不是"一个都没保住");弃提交时恒为 ``[]`` —— 一次提交都没发生,
-      笔记连同它原来的话题原样未动,谈不上"保住了几个";
+      没能回读、**不知道**(不是"一个都没保住");``[]`` **只留给真弃提交**(一次发布都没点,
+      笔记连同它原来的话题原样未动,谈不上"保住了几个");
+
+      判"点没点发布"用 ``publish_clicked``,**不是**"有没有收到提交响应"(0.24.14 审查 P1)。
+      提交响应 25s 超时(``submitted is None``)时旧写法把 ``topics_preserved`` 置 ``[]``,
+      而 ``[]`` 的契约是「弃提交没发生」—— 于是一次"点了发布、改没改成未知"的编辑被谎报成
+      "一次都没提交",连带平台实况比对整个不跑。超时**永不当终态**(DEBT #50 族):
+      ``_verify_after_submit`` 反正刚重进过页面,照常读平台实况按真相判,平台也读不出才给
+      ``None``;
     - ``topics_dropped``(既有键,语义不变):替换前正文里的既有实体名单。
 
     降级规则:保留话题在平台实况里少了任何一个,就往 ``failed`` 记一笔并把 ``done`` 降成
@@ -3098,7 +3111,7 @@ def _attach_preserve_fields(
     if not preserve:
         result["topics_preserved"] = []
         return result
-    if not submitted:
+    if not publish_clicked:
         result["topics_preserved"] = []
         if step.get("status") == "error":
             result["failed"].append({
@@ -3310,7 +3323,7 @@ def set_note_components(
                 note_id,
                 _skipped_components(collection_id, quoted_note_id, activity_id,
                                     remove_collection_id, set_original_declaration,
-                                    cover_path),
+                                    cover_path, topics),
                 {}, submitted=False,
                 permission_before=permission_before, permission_after=permission_before,
                 body_before=body_before, body_after=body_before,
@@ -3319,7 +3332,9 @@ def set_note_components(
                 aborted_before_submit=True, abort_reason=edits["abort_reason"],
             )
             if content is not None:
-                _attach_preserve_fields(result, edits, tail_topics, None, submitted=False)
+                _attach_preserve_fields(
+                    result, edits, tail_topics, None, publish_clicked=False,
+                )
             return result
 
         # ⑤ 三组件逐项设置(单项失败不阻断其余项 —— 与破坏性编辑步的语义差异见 4.4)
@@ -3502,6 +3517,7 @@ def set_note_components(
 
         result = _compose(
             note_id, outcomes, verified, submitted=submitted is not None,
+            publish_clicked=True,
             permission_before=permission_before, permission_after=permission_after,
             body_before=diff_baseline, body_after=body_after,
             edit_outcomes=edits["outcomes"], images_before=images_before,
@@ -3521,11 +3537,13 @@ def set_note_components(
         # ⑨bis 补话题回读:_verify_after_submit 已重进更新页,此刻读正文里的话题实体就是
         # **平台实况**(不是"点了就算")。读不出正文 → None(applied.topics=None,未确认)。
         # 平台实况正文**只读一次**,补话题步与保留话题共用(两边各读一次会给出两个真值);
-        # 两者都没请求就压根不读 —— 纯组件/纯图片请求的页面动作数不因本特性变化
+        # 两者都没请求就压根不读 —— 纯组件/纯图片请求的页面动作数不因本特性变化。
+        # **不再拿 submitted 当读不读的门**(0.24.14 审查 P1):走到这里发布已经点过、
+        # _verify_after_submit 也刚重进过页面,提交响应超时只说明"没等到确认",不说明
+        # "页面上没有真相可读"——超时恰恰最需要读一眼实况,而不是拿一个猜的状态回填。
         needs_platform_topics = topic_plan is not None or bool(
             edits.get("topics_preserve_requested"))
-        platform_body = (read_body_text(page)
-                         if submitted is not None and needs_platform_topics else None)
+        platform_body = read_body_text(page) if needs_platform_topics else None
         if topic_plan is not None:
             topics_after = extract_topics(platform_body) if submitted is not None \
                 else topic_plan["existing"]
@@ -3537,7 +3555,7 @@ def set_note_components(
             _attach_preserve_fields(
                 result, edits, tail_topics,
                 extract_topics(platform_body) if platform_body else None,
-                submitted=submitted is not None,
+                publish_clicked=True,
             )
         # ⑩ 权限被改动:大声告警 + 尝试改回(只有实测支持的两档能改回)
         if permission_after is not None and permission_after != permission_before:
@@ -3758,6 +3776,7 @@ def _compose(
     permission_after: Optional[str],
     body_before: str,
     body_after: str,
+    publish_clicked: bool = False,
     edit_outcomes: Optional[Dict[str, Dict[str, Any]]] = None,
     images_before: Optional[int] = None,
     images_after: Optional[int] = None,
@@ -3769,6 +3788,10 @@ def _compose(
 
     ``applied[k]`` 三态:``True``=回读确认生效;``False``=回读确认没生效;``None``=没能
     回读(未确认)。**只有 True 才算数** —— 这条产品线的失败是静默的,"没报错"不是凭据。
+
+    ``submit_confirmed`` 是提交的三态(0.24.14):老键 ``submitted`` 把"没点"与"点了没等到
+    响应"压成同一个 ``False``,而这两种处境的处置相反。新键在**所有**结果里都给值,老键原样
+    保留、语义与类型不变。
 
     编辑相关的键**按请求出现**(``topics_dropped`` / ``images_before`` / ``images_after``):
     纯组件请求的结果与接线之前逐字节一致,老调用方不会凭空多出看不懂的键。唯一的例外是
@@ -3806,6 +3829,15 @@ def _compose(
         "body_appended": appended,
         "topics_injected": extract_topics(appended),
         "aborted_before_submit": aborted_before_submit,
+        # 提交的**三态**(0.24.14 审查 P1)。``submitted``(bool)是老契约,语义与类型一字不改
+        # ——"有没有观察到那次提交请求的响应";它把两种处境压成了同一个 False:
+        # 「压根没点发布」和「点了但 25s 内没等到响应」。前者笔记原样未动可安全重试,后者
+        # **改没改成完全未知**(超时永不当终态,DEBT #50 族),两者处置相反。
+        # 新键按本仓既有三态口径(true=确认是 / false=确认否 / null=不知道)分开它们:
+        #   true  = 点了发布且收到了 note/update 响应
+        #   false = **一次发布都没点**(弃提交 / 幂等零点击)
+        #   null  = 点了发布但没等到响应 —— 不知道提交发生没有,**别当成没提交**
+        "submit_confirmed": (True if submitted else (None if publish_clicked else False)),
     }
     if topics_dropped is not None:
         result["topics_dropped"] = topics_dropped
