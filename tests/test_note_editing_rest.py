@@ -814,7 +814,7 @@ def test_manifest_notes_first_bullet_is_0_24_14_semantics():
     assert "尾部连排" in notes and "中段" in notes
     assert "整单弃提交" in notes
     # 正面钉死 topics 参数的现职责——写清了它只管新增,就不可能被读成"必须同传才保得住"
-    assert "topics 参数只管**新增**的话题" in notes
+    assert "**topics 参数只管「新增」的话题**" in notes
     # 三轮里每一条作废的**指令原文**都不许还在(作废的历史交代可以留,指令不行)
     assert "本期**不做重建**" not in notes
     assert "要保话题只能自己在新 content 里重新安排" not in notes
