@@ -2992,7 +2992,8 @@ def _finalize_topics(
 
     - ``applied.topics`` = 回读到的平台实况**全量**话题列表(``None``=没能回读)——验收
       「补 4 个后结果 5 个、原 1 个保留」看的就是它;
-    - ``topics_added`` = ``to_add`` 里回读确认真挂上的;``topics_truncated`` = 因超 10 上限
+    - ``topics_added`` = ``to_add`` 里回读确认真挂上的;**平台实况读不出时同样是 ``None``**
+      (不知道),不拿空列表冒充"确认 0 个";``topics_truncated`` = 因超 10 上限
       没补的;``topics_failed`` = 逐个失败原因(下拉没中 / 回读没确认 / 超话题数上限截断 /
       超正文字数天花板),**不连坐**其余话题也不连坐其余组件;
     - status 折算:每个 ``to_add`` 是一个单元(回读确认才 True),``truncated`` 与
@@ -3004,8 +3005,12 @@ def _finalize_topics(
     over_limit = plan.get("over_limit") or []
     step_failed = {f["tag"]: f for f in (step or {}).get("failed", [])}
     if topics_after is None:
+        # 平台实况读不出:``confirmed`` / ``added`` 都是**不知道**,不用空列表冒充"确认 0 个"
+        # (审查终裁)。``missing`` 仍列全 ``to_add`` —— 它喂的是 failed 明细,语义是"这几个
+        # 没拿到确认",与"确认没挂上"由 reason 文案区分(topic_not_confirmed_on_readback)。
+        # 下面 status 折算读的是 ``confirmed_set`` 不是 ``added``,故折算口径不受影响。
         confirmed: Optional[List[str]] = None
-        added: List[str] = []
+        added: Optional[List[str]] = None
         missing = list(to_add)
     else:
         confirmed = list(topics_after)
@@ -3545,17 +3550,21 @@ def set_note_components(
             edits.get("topics_preserve_requested"))
         platform_body = read_body_text(page) if needs_platform_topics else None
         if topic_plan is not None:
-            if submitted is not None:
-                # submit_confirmed=true:收到提交响应,按平台实况判(既有行为,一字未动)
-                topics_after = extract_topics(platform_body)
-            else:
-                # submit_confirmed=null(点了发布、25s 没等到响应):与 preserve **同一策略**
-                # ——实况读得出就按实况,读不出给 None(不知道)。收窄修在这一条分支上
-                # (0.24.14 审查 P1 的收口):此前这里回填的是 topic_plan["existing"],那是
-                # **编辑器提交前**的状态,于是同一份超时回执里 topics_preserved 按平台实况判、
-                # topics_added / applied.topics 按提交前状态判 —— 同一份回执两把尺子。
-                # 超时永不当终态(DEBT #50 族),更不该拿一个猜的状态去回填。
-                topics_after = extract_topics(platform_body) if platform_body else None
+            # **点过发布的两条路(submit_confirmed=true / null)统一判据**:平台正文非空就按
+            # 实况判,空或读不出一律 None(不知道)——与 preserve 同一把尺子(审查终裁)。
+            #
+            # 空串为什么只可能是"读失败"而不是"平台确认正文为空":正文被编辑过的请求有
+            # ``content_sanitized_to_empty`` 守卫兜着(清空整篇不是本端点支持的意图),提交出去
+            # 的正文一定非空;此时把 "" 读成"平台上一个话题都没有"就是把**不知道**写成
+            # **确认没有**。纯 topics 请求打在真空正文的笔记上确实可能读到空,那时报"不知道"
+            # 也只是让调用方去核对一眼,方向是安全的。
+            #
+            # 两条路曾各判各的:true 用 ``extract_topics(platform_body)``(空→[]),null 更早
+            # 还回填 ``topic_plan["existing"]``(**编辑器提交前**状态)。于是同一份回执里
+            # topics_preserved 报"不知道"、topics_added 报"确认没有"——同一份回执两把尺子。
+            # 没提交过的那条路(submit_confirmed=false)不走这里,它在上面两处早返回里用
+            # ``plan["existing"]``,那是对的:一次都没点,编辑器现状就是平台现状。
+            topics_after = extract_topics(platform_body) if platform_body else None
             _finalize_topics(result, topic_plan, topic_step, topics_after)
         if content is not None:
             # ``read_body_text`` 读不出时回的是**空串**,与"正文真的空"不可分 —— 而我们刚刚

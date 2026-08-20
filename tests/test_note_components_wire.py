@@ -1377,3 +1377,31 @@ def test_topics_false_path_keeps_editor_state_unchanged(monkeypatch):
     assert result["submit_confirmed"] is False
     assert result["applied"]["topics"] == ["复杂性创伤"]
     assert result["topics_added"] == []
+
+
+def test_topics_true_path_with_empty_readback_is_null_not_empty(monkeypatch):
+    """submit_confirmed=**true** + 平台正文读回空串 → 也判「不知道」,不判「确认没有」。
+
+    这是审查终裁修掉的最后一格残留:此前 true 路用的是 `extract_topics(platform_body)`,
+    空串会算成 [] —— 而**空串在这里只可能是读失败**:正文被编辑过的请求有
+    content_sanitized_to_empty 守着,提交出去的正文一定非空。于是同一份回执里
+    topics_preserved 报 null(不知道)、topics_added 报 [](确认没有),两把尺子。
+    """
+    calls, seen = [], {}
+    _topics_wire(
+        monkeypatch, calls, seen,
+        body_texts=("旧正文 #身边的心理学[话题]#",
+                    "新正文 #身边的心理学[话题]#",
+                    ""),                      # 收到了提交响应,但重进页面正文读不出
+        body_read="新正文 #身边的心理学[话题]#",
+    )
+
+    result = _run(content="新正文", topics=["热线"])
+
+    assert result["submit_confirmed"] is True          # 响应是收到了的
+    assert result["applied"]["topics"] is None, "读不出是「不知道」,不是「一个都没有」"
+    assert result["topics_added"] is None, "同理,不拿空列表冒充「确认 0 个」"
+    # 同一份回执一把尺子:preserve 侧也报「不知道」
+    assert result["topics_preserved"] is None
+    # 没拿到确认的那个如实进 failed(不是silently当成挂上了)
+    assert [f["component"] for f in result["topics_failed"]] == ["topic:热线"]
