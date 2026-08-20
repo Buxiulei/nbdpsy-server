@@ -866,34 +866,45 @@ def _stub_append_topics(monkeypatch, seen):
 
 
 def test_topics_replanned_after_content_replacement_wiped_them(monkeypatch):
-    """正文替换冲掉话题 → 差集按**替换后**的正文算,请求的话题全部重挂上,只提交一次。"""
+    """正文替换冲掉话题 → 保留步先挂回旧的,补挂差集里只剩**真正新增**的那个,只提交一次。
+
+    0.24.14 之前这里补的是"旧话题 + 新话题"一整批(调用方得自己把旧话题抄进 topics);
+    现在旧的由保留步在同一次编辑里挂回,补挂步只处理请求里真新增的。差集仍然按**替换后**
+    (且保留重挂后)的正文算 —— 按替换前算会把已经挂回去的旧话题再补一遍,重复挂会白占
+    10 个名额;而"同一话题两种来源都占的按保留档算"正是靠这条差集自然达成的。
+    """
     calls, seen = [], {}
     _wire(
         monkeypatch, calls,
         steps={"content": {"status": "done",
                            "body_before": "旧正文 #失眠[话题]# #焦虑[话题]#",
                            "topics_dropped": ["失眠", "焦虑"],
-                           "body_read_back": "新正文(热线已更正)"}},
-        # 留底(含旧话题) / 编辑后(话题已被冲掉) / 提交后回读(话题已重挂)
+                           "body_read_back": "新正文(热线已更正)"},
+               "topic_preserve": {
+                   "status": "done", "requested": ["失眠", "焦虑"],
+                   "in_editor_added": ["失眠", "焦虑"], "missing": [], "failed": [],
+                   "body_read_back": "新正文(热线已更正) #失眠[话题]# #焦虑[话题]#"}},
+        # 留底(含旧话题) / 保留重挂之后 / 提交后回读(新增的也挂上了)
         body_texts=("旧正文 #失眠[话题]# #焦虑[话题]#",
-                    "新正文(热线已更正)",
-                    "新正文(热线已更正) #失眠[话题]# #焦虑[话题]#"),
-        body_read="新正文(热线已更正) #失眠[话题]# #焦虑[话题]#",
+                    "新正文(热线已更正) #失眠[话题]# #焦虑[话题]#",
+                    "新正文(热线已更正) #失眠[话题]# #焦虑[话题]# #热线[话题]#"),
+        body_read="新正文(热线已更正) #失眠[话题]# #焦虑[话题]# #热线[话题]#",
     )
     _stub_append_topics(monkeypatch, seen)
 
-    result = _run(content="新正文(热线已更正)", topics=["失眠", "焦虑"])
+    result = _run(content="新正文(热线已更正)", topics=["失眠", "焦虑", "热线"])
 
-    # 差集按替换后的正文算:两个都要补(按替换前算会一个都不补且静默)
-    assert seen["to_add"] == ["失眠", "焦虑"]
-    assert result["topics_existing"] == []
-    assert calls.count("publish") == 1                 # 正文+话题共用一次全量覆盖提交
+    # 旧的两个已被保留步挂回 → 补挂步只补真正新增的那个
+    assert seen["to_add"] == ["热线"]
+    assert result["topics_existing"] == ["失眠", "焦虑"]
+    assert calls.count("publish") == 1                 # 正文+保留+补话题共用一次全量覆盖提交
     assert result["status"] == "done"
-    assert set(result["applied"]["topics"]) == {"失眠", "焦虑"}
-    assert set(result["topics_added"]) == {"失眠", "焦虑"}
+    assert set(result["applied"]["topics"]) == {"失眠", "焦虑", "热线"}
+    assert result["topics_added"] == ["热线"]
     assert result["topics_failed"] == []
-    # 替换冲掉了哪些话题仍如实上报(与"补回来了"是两件事,别互相掩盖)
+    # 替换冲掉了哪些话题仍如实上报(与"保住了"是两件事,别互相掩盖)
     assert result["topics_dropped"] == ["失眠", "焦虑"]
+    assert result["topics_preserved"] == ["失眠", "焦虑"]
 
 
 def test_topics_run_after_content_edit_never_before(monkeypatch):
@@ -905,7 +916,7 @@ def test_topics_run_after_content_edit_never_before(monkeypatch):
         seen["to_add"] = list(to_add)
         return {"status": "done", "in_editor_added": list(to_add), "failed": []}
 
-    _wire(monkeypatch, calls,
+    _wire(monkeypatch, calls, steps={"content": _CONTENT_NO_TOPICS},
           body_texts=("旧正文", "新正文", "新正文 #失眠[话题]#"),
           body_read="新正文 #失眠[话题]#")
     monkeypatch.setattr(bnc, "append_topics", fake_append)
