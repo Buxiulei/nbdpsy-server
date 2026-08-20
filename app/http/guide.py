@@ -265,6 +265,39 @@ CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 
 CHANGELOG_ENTRIES = [
     {
+        "date": "2026-08-20",
+        "title": "改正文不再丢话题:编辑内自动保留(不用再同传 topics)",
+        "kind": "feature",
+        "summary": "**改 content 现在会把这篇原有的话题实体自动挂回去**,漏传 topics 也不会"
+                   "再丢——此前正文整体替换会把 #xx[话题]# 实体全部冲掉,08-17 起有 ≈23 篇"
+                   "笔记因此话题清零。**修复批不用改姿势**:照常只发 content 即可,想额外新增"
+                   "话题再传 topics(它现在**只管新增**)。"
+                   "保留名单 = 替换前正文里的实体 ∪ 你在**新 content 尾部连排**写的 "
+                   "#xx[话题]# 标记(会被剥离并重挂成真实体);⚠️ 写在**正文中段**的同款文本"
+                   "仍是死文字、且会被算作「已经在正文里」而不再重挂——想让哪个话题成为真实体,"
+                   "就写进正文末尾那一串。"
+                   "**失败语义分两档,别按同一套处理**:保留的话题只要有一个挂不回去,"
+                   "**整单弃提交**(aborted_before_submit=true,一次发布都没点、笔记原样未动,"
+                   "可直接安全重试);topics 里新增的话题挂不上只进 topics_failed,不连坐。"
+                   "新回执键:topics_tail_stripped(从正文尾剥了谁)、topics_preserved"
+                   "(平台实况确认保住了谁;**null=平台正文没能回读、不知道**,不是「一个都"
+                   "没保住」;**[] 只出现在真弃提交时**)。"
+                   "新错误码族 topic_preserve_*:body_limit_exceeded / over_cap 是**改请求**"
+                   "(新正文再写短些、少写几个话题标记给旧实体腾字数和名额,原样重发只会再被"
+                   "闸一次);not_remounted / *_unreadable 是可重试(笔记原样未动);"
+                   "lost_on_platform 是**提交已发生**必须先人工核对再决定。"
+                   "另:content 编辑时旧正文连读两次都读不出会整单判败"
+                   "(content_baseline_unreadable,可重试)——读不出不等于这篇没有话题,"
+                   "宁可这次不做也不放行一次会真丢话题的编辑。"
+                   "还有 submit_confirmed 三态(true 点了且收到响应 / false 一次都没点 / "
+                   "**null 点了但没等到响应——改没改成未知,别当成没提交**),老键 submitted "
+                   "语义不变。",
+        "endpoints": [
+            "/api/accounts/{account_id}/note-components",
+            "/api/note-components/{job_id}",
+        ],
+    },
+    {
         "date": "2026-08-19",
         "title": "视频笔记开放标题/正文编辑;台账已删笔记在入口一律拒",
         "kind": "feature",
