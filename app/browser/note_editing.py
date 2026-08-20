@@ -648,7 +648,9 @@ def apply_content_edit(page, human, new_content: str) -> dict:
         "topics_dropped": list[str], "body_read_back": str|None}``。
 
     ``topics_dropped`` 取自**替换前**的旧正文:正文整体替换会把既有话题实体一并冲掉,
-    本期明确不重建(设计 1.2),只如实上报丢了哪些(设计 3.2)。
+    **本函数自己不重建**(设计 1.2),只如实上报丢了哪些(设计 3.2)。0.24.14 起重建由
+    紧随其后的独立一步 ``apply_topic_preserve`` 做(DEBT #52),``topics_dropped`` 正是
+    它的名单来源之一 —— 所以这个键的语义没变,变的是编排层拿它去做了什么。
 
     **判据是编辑器内全等,不是 ``content_prefix_ok``**,两条别混用:
 
@@ -1483,6 +1485,13 @@ def apply_topic_preserve(page, human, preserve: list[str] | None) -> dict:
 
     读不出正文时一律 ``error`` 且理由写明**是"读不出"不是"没有"** —— 提交是全量覆盖语义,
     确认不了就不提交(fail-closed;弃提交的代价只是重来一次,提交错的代价是覆盖真笔记)。
+
+    ⚠️ 与"编辑不许变长"那条闸的关系(如实记一笔):``apply_content_edit`` 的
+    ``max(XHS_MAX_BODY_LENGTH, 原文长度)`` 闸量的是**剥完尾部标记的正文**,重挂回去的话题
+    实体不在它的账里,所以最终正文可以比那条闸的上限长出"被保留话题的总字数"。这是**有意
+    放过的**:那些字数本来就在这篇笔记里(``原文长度`` 里已经含着它们),把它们放回去不叫
+    "把笔记撑长"。真正会出事的那条线 —— 平台静默剪尾巴的硬天花板 ``XHS_ABS_BODY_LIMIT``
+    —— 由本函数上面那道计划态闸守住,超了当场判败弃提交,不交给平台去剪。
 
     Returns:
         ``{"status": "done"|"skipped"|"error", "reason"?: str, "requested": [...规整后的
