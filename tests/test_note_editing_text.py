@@ -863,16 +863,57 @@ def test_content_and_topics_go_through_the_same_focus_entry(monkeypatch):
 
 
 @pytest.mark.unit
-def test_apply_content_edit_tolerates_unreadable_body_before():
-    """读不到旧正文(None):``topics_dropped`` 给空列表,不炸。"""
-    page = FakePage(boxes=[_box()], bodies=[None, "", "新正文"])
+def test_unreadable_body_before_retries_once_then_proceeds():
+    """旧正文第一次读不出、重读拿到了 → 照常往下走,名单按重读到的算(0.24.14 审查 P1)。
+
+    渲染/时序抖动占多数,一次重读就能拿到;不为一次抖动把整单判败。
+    """
+    page = FakePage(boxes=[_box()],
+                    bodies=[None, "旧正文 #失眠[话题]#", "", "新正文"])
     human = FakeHuman()
 
     result = ne.apply_content_edit(page, human, "新正文")
 
     assert result["status"] == "done"
+    assert result["body_before"] == "旧正文 #失眠[话题]#"
+    assert result["topics_dropped"] == ["失眠"], "名单必须来自重读到的那份,不能是空"
+
+
+@pytest.mark.unit
+def test_unreadable_body_before_twice_aborts_instead_of_reporting_no_topics():
+    """连读两次都读不出 → **整单判败零点击**,绝不把"读不出"当成"这篇没有话题"。
+
+    这是 0.24.14 审查抓到的 P1:此前靠 ``extract_topics(None) == []`` 一路往下走,
+    topics_dropped 静默为空 → 保留步整个跳过 → 正文被替换、旧实体一个不剩,而回执全绿
+    (空名单看着就像"这篇本来就没话题")—— DEBT #52 那起事故在源头原样复发。
+    """
+    page = FakePage(boxes=[_box()], bodies=[None, None, "", "新正文"])
+    human = FakeHuman()
+
+    result = ne.apply_content_edit(page, human, "新正文")
+
+    assert result["status"] == "error"
+    assert result["reason"].startswith("content_baseline_unreadable:")
+    assert "读不出不等于没有" in result["reason"]
     assert result["body_before"] is None
-    assert result["topics_dropped"] == []
+    # 判据先于破坏:一次点击、一次清空、一次打字都不许发生
+    assert human.calls == []
+
+
+@pytest.mark.unit
+def test_unreadable_baseline_gate_fires_before_the_length_gate():
+    """基线闸排在长度闸**之前**:读不出旧正文时不许拿"退到 900"那条兜底把请求放进来。
+
+    两处都叫"读不出",但安全的默认方向相反 —— 退 900 是往收紧方向兜底(宁可拒收),
+    把名单当空是往放松方向兜底(放行一次真丢数据的编辑)。
+    """
+    page = FakePage(boxes=[_box()], bodies=[None, None, "", "短正文"])
+
+    result = ne.apply_content_edit(page, FakeHuman(), "短正文")
+
+    # 200 字的正文远在 900 之内,长度闸根本不会拦它;拦下它的必须是基线闸
+    assert result["reason"].startswith("content_baseline_unreadable:")
+    assert "content_too_long_for_note" not in result["reason"]
 
 
 # ---------------- 返回形状(T6 按此接线) ----------------
@@ -1133,19 +1174,21 @@ def test_content_edit_rejects_growing_beyond_original_with_zero_action():
 
 
 @pytest.mark.unit
-def test_content_edit_length_gate_fails_closed_when_before_unreadable():
-    """``body_before`` 读不回(None)→ L0 记 0、闸退到 900 **fail-closed**:901 字被拒。
+def test_content_edit_fails_closed_when_before_unreadable():
+    """``body_before`` 读不回(连读两次都 None)→ 整单判败零点击,**理由是基线不是长度**。
 
-    读不到原文就没有放宽依据,宁可拒收让上层重试,也不拿猜的上限做全量覆盖提交。
+    0.24.14 之前这里走的是"L0 记 0 → 闸退到 900"那条兜底,靠长度闸把 901 字拦下来;
+    现在基线闸排在更前面、拦得更彻底(不管正文多长都拒),那条 L0=0 的兜底因此不再可达。
+    读不到原文就没有放宽依据这条精神没变,只是从"退到一个保守上限继续跑"升级成"根本不跑"
+    —— 因为真正的危险不是长度算错,是**话题名单被当成空的**(审查 P1)。
     """
-    page = FakePage(boxes=[_box()], bodies=[None])
+    page = FakePage(boxes=[_box()], bodies=[None, None])
     human = FakeHuman()
 
     result = ne.apply_content_edit(page, human, "字" * 901)
 
     assert result["status"] == "error"
-    assert result["reason"].startswith("content_too_long_for_note")
-    assert "原 0 字" in result["reason"]
+    assert result["reason"].startswith("content_baseline_unreadable:")
     assert human.calls == []
 
 

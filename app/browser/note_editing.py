@@ -668,6 +668,31 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     全等失败 → error → 编排层弃提交,残缺态不会被发出去。
     """
     body_before = read_body_value(page)
+    if body_before is None:
+        # 读不出旧正文 = **算不出要保留哪些话题**(0.24.14 审查 P1)。此前这里靠
+        # ``extract_topics(None) == []`` 一路往下走:topics_dropped 静默为空 → 保留步
+        # 整个跳过 → 正文被替换、旧实体一个不剩 —— 正是本车要堵的那起事故在源头复发,
+        # 而且回执全绿(topics_dropped=[] 看着就像"这篇本来就没话题")。
+        #
+        # **缺席不是证据**:读不出只说明我们没看到,不说明正文里没有。先重读一次(渲染/
+        # 时序抖动占多数),仍读不出就整单判败,一个字都不打、笔记原样未动。
+        #
+        # 与下面长度闸那条"读不出就退到 900 继续跑"**性质不同,不要照抄**:退 900 是往
+        # **收紧**方向兜底(宁可拒收合法请求),而把名单当空是往**放松**方向兜底(放行一次
+        # 会真丢数据的编辑)。同样是"读不出",安全的默认方向相反。
+        human.wait(0.4, 0.9, context="正文读不出,重读一次")
+        body_before = read_body_value(page)
+    if body_before is None:
+        return {
+            "status": "error",
+            "reason": "content_baseline_unreadable: 旧正文连读两次都读不出,算不出这篇原有哪些"
+                      "话题实体(**读不出不等于没有**);正文整体替换会把它们冲掉,基线不可确认"
+                      "就不动手 —— 一个字都没打,笔记原样未动",
+            "body_before": None,
+            "topics_dropped": [],
+            "body_read_back": None,
+            "length_limit": XHS_MAX_BODY_LENGTH,
+        }
     topics_dropped = extract_topics(body_before)
 
     # 归一+清洗**两道都过**再量(0.24.12 审查):新正文侧是先归一话题分隔再清洗才量的,
@@ -717,8 +742,9 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     #   拒,调价被整个卡死;
     # - 上界仍是 L0 而不是无限:编辑只允许**不变长**,不许借编辑把笔记撑得比原来更长。
     #
-    # ``body_before`` 读不回来(None)时 L0 记 0 → 闸退到 900,**fail-closed**:读不到原文
-    # 就没有放宽的依据,宁可拒收让调用方重试,也不拿一个猜的上限去做全量覆盖提交。
+    # ``body_before`` 读不回来的分支已在函数开头被 ``content_baseline_unreadable`` 拦死
+    # (0.24.14 审查 P1),走到这里它一定非 None;``or ""`` 只是留给静态检查看的。原先那条
+    # "L0 记 0 → 闸退到 900" 的 fail-closed 兜底因此不再可达 —— 拒得更早、更彻底了。
     #
     # L0 也按**清洗后**算(2026-08-17):新正文已经清洗过,拿"带制表符的原文"当上界就是
     # 两边两把尺子 —— 平台现读里那 50 个 CRLF 会白送 50 字额度。清洗只减不增,所以这只会
