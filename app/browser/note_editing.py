@@ -708,7 +708,27 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     # 原文侧少归一这半道,chip 间分隔空格就会白送等量额度,「编辑不许变长」被超出 s 字。
     # 算在这里(所有 return 之前)是 0.24.14 的要求:``length_limit`` 要**随每一条 return
     # 带出去**给保留步当同一把尺子(见下方 Returns),放在长度闸旁边就有两条 return 带不上。
-    original_length = len(sanitize_typing_text(normalize_topic_separators(body_before or "")))
+    #
+    # **基线按「剥尾 + 投影」算,与保留步同构**(0.24.15 热修,生产首咬):0.24.14 这里量的是
+    # 旧正文**字面长度**——尾部话题在里面是 ``#名[话题]#`` = 名+6;而保留步重挂时按
+    # ``topic_entity_text`` 投影 = ``" #名[话题]#"`` = 名+7(多一个分隔空格)。**两侧差一把尺**,
+    # 每个尾部话题净差 1 字;L0>900 的篇上限恰是 L0 精确值、零余量,于是**同内容原样回写必被拒**
+    # (号6 6a69df0a:926 字带 6 个尾部话题,投影到第 6 个 932>926,整单弃提交)。
+    #
+    # 现在两侧逐项同构:正文侧量剥尾之后的文本,话题侧一律走投影尺。于是同内容回写两边逐项
+    # 相等 → **必过**;真把正文写长一个字 → 仍拒。
+    #
+    # ⚠️ 投影只算**会被重挂的那些**(尾部、且不在剥尾后正文里),不是旧正文全部实体:
+    # **中段**的 ``#x[话题]#`` 剥不掉、原样留在 head 里当字面文本,保留步读它时算 ``existing``
+    # → 进 ``already`` → 一个字都不重打。把中段也投影一遍就是同一段字数算两次,等于白送
+    # ``Σ(名+7)`` 的额度,「不变长」在带中段标记的笔记上就松了。
+    base_head, base_tail = split_tail_topics(body_before)
+    base_head_length = len(sanitize_typing_text(normalize_topic_separators(base_head)))
+    base_already = set(extract_topics(base_head))
+    base_remount = [n for n in normalize_topic_names(base_tail) if n not in base_already]
+    original_length = base_head_length + sum(
+        len(topic_entity_text(name)) for name in base_remount
+    )
     length_limit = max(XHS_MAX_BODY_LENGTH, original_length)
 
     # 话题 chip 空格分隔 → 连写归一,**注入前**做(纯字符串变换,见 ``normalize_topic_separators``)。
@@ -764,7 +784,9 @@ def apply_content_edit(page, human, new_content: str) -> dict:
             "status": "error",
             "reason": (
                 f"content_too_long_for_note: 新正文 {len(new_content)} 字超过该笔记允许上限 "
-                f"max({XHS_MAX_BODY_LENGTH}, 原 {original_length} 字)"
+                f"max({XHS_MAX_BODY_LENGTH}, 原文投影 {original_length} 字)。"
+                f"「原文投影」= 旧正文剥掉尾部话题标记后的长度 + 这些话题按实体投影的字数"
+                f"(与重挂时同一把尺),所以**同内容原样回写必过**;这里被拒说明新正文真的更长"
             ),
             "body_before": body_before,
             "topics_dropped": topics_dropped,
@@ -1591,7 +1613,8 @@ def apply_topic_preserve(
             reason = (
                 f"topic_preserve_body_limit_exceeded: 保留话题 {over_limit_tags} 挂回去会让"
                 f"正文超过**这篇的「不变长」上限** {binding_limit} 字"
-                f"(= max({XHS_MAX_BODY_LENGTH}, 原文长度);话题实体的字数计入正文)——"
+                f"(= max({XHS_MAX_BODY_LENGTH}, 原文投影长度);两侧同一把投影尺,"
+                f"**同内容原样回写必过**,撞上说明新正文真的更长)——"
                 f"编辑只许把笔记改短、不许改长;一个字都没打,整单弃提交。"
                 f"处置:把新正文再改短些,给旧话题的实体字数腾出位置"
                 if binding_limit < XHS_ABS_BODY_LIMIT else

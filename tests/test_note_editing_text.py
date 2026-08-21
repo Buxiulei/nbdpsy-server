@@ -459,22 +459,33 @@ def test_content_of_single_tab_is_rejected_not_executed_as_clear():
 
 @pytest.mark.unit
 def test_length_limit_normalizes_chip_separators_on_both_sides():
-    """长度闸两侧同一把尺(0.24.12 审查):原文侧也过话题分隔归一,chip 间空格不白送额度。
+    """长度闸两侧同一把尺:原文里 chip 间的分隔空格**不白送额度**(0.24.12 立,0.24.15 加强)。
 
-    原文侧只清洗不归一的话,原文里每个话题分隔空格都会白送一字额度 ——「编辑不许变长」
-    可被超出 s 字(s=chip 分隔空白数)。
+    0.24.12 靠"原文侧也过一遍 normalize_topic_separators"来治(只清洗不归一的话,每个分隔
+    空格白送一字)。0.24.15 基线改成「剥尾 + 投影」之后这条性质**由构造保证**:尾部标记段
+    连同它自带的分隔空白一起被剥掉,压根不进基线,所以空格分隔与连写两种写法给出**完全
+    相同**的上限 —— 直接断言这个相等,比断言某个具体数字更贴性质。
     """
-    body_before = ("字" * 990) + " #A[话题]# #B[话题]# #C[话题]#"
-    expected = len(ne.sanitize_typing_text(ne.normalize_topic_separators(body_before)))
-    too_long = "新" * (expected + 1)
-    page = FakePage(boxes=[_box()], bodies=[body_before])
-    human = FakeHuman()
+    spaced = ("字" * 990) + " #A[话题]# #B[话题]# #C[话题]#"
+    joined = ("字" * 990) + "#A[话题]##B[话题]##C[话题]#"
 
-    result = ne.apply_content_edit(page, human, too_long)
+    def limit_of(body_before):
+        page = FakePage(boxes=[_box()], bodies=[body_before])
+        return ne.apply_content_edit(page, FakeHuman(), "新" * 10000)["reason"]
+
+    # 两种写法的上限必须一致(reason 里带着上限数值,直接比整串)
+    assert limit_of(spaced) == limit_of(joined), "分隔空格白送了额度"
+
+    # 且上限就是「剥尾后正文 + 尾部话题投影」,不含任何分隔空白
+    head, tail = ne.split_tail_topics(spaced)
+    expected = len(head) + sum(len(ne.topic_entity_text(n)) for n in tail)
+    page = FakePage(boxes=[_box()], bodies=[spaced])
+    result = ne.apply_content_edit(page, FakeHuman(), "新" * (expected + 1))
 
     assert result["status"] == "error"
     assert result["reason"].startswith("content_too_long_for_note")
-    assert f"原 {expected} 字" in result["reason"], "上限必须按归一+清洗后的原文长度报"
+    assert result["length_limit"] == expected
+    assert f"原文投影 {expected} 字" in result["reason"], "上限口径要按投影尺报"
 
 
 @pytest.mark.unit
@@ -1303,3 +1314,94 @@ def test_content_edit_real_body_mismatch_still_errors():
     assert result["status"] == "error"
     assert result["reason"].startswith("content_readback_mismatch")
     assert result["body_read_back"] == real_diff_read_back
+
+
+# ==================== 0.24.15:「不变长」基线与保留步同一把投影尺 ====================
+#
+# 生产首咬(号6 6a69df0a,job 76c18265):0.24.14 的基线量旧正文**字面长度**——尾部话题在
+# 里面是 `#名[话题]#`=名+6;而保留步重挂按 `topic_entity_text` 投影=`" #名[话题]#"`=名+7。
+# 两侧差一把尺,每个尾部话题净差 1 字;L0>900 的篇上限恰是 L0 精确值、零余量,于是**同内容
+# 原样回写必被拒**(926 字带 6 个尾部话题 → 投影到第 6 个 932>926 整单弃提交)。
+# 修复批 20 篇里 ≥800 字的 9 篇全属此类,是确定性误拦不是概率事件。
+
+
+def _tail_body(head_len, names):
+    """构造「正文 + 尾部连排话题」的旧正文,总长恰为 head_len + 标记段长。"""
+    tail = "".join(f"#{n}[话题]#" for n in names)
+    return "字" * head_len + tail
+
+
+@pytest.mark.unit
+def test_same_content_rewrite_of_long_note_is_exactly_neutral():
+    """**生产复现例**:926 字、尾部 6 话题的笔记,同内容原样回写 → 过(旧闸必红)。
+
+    同内容修复在语义上是恒等变换,被拒就是闸算错了。这条钉的是"精确中性"——
+    不是给一点余量蒙混过去,是两侧逐项相等。
+    """
+    names = ["心理咨询", "情绪疗愈", "亲密关系", "职场压力", "留学生心理", "粤语"]
+    tail_len = sum(len(f"#{n}[话题]#") for n in names)
+    old_body = _tail_body(926 - tail_len, names)
+    assert len(old_body) == 926
+
+    head, _tail = ne.split_tail_topics(old_body)
+    # 同内容修复:REST 收到的 content 就是旧正文原样,剥尾后打进去的是 head
+    page = FakePage(boxes=[_box()], bodies=[old_body, "", head])
+    result = ne.apply_content_edit(page, FakeHuman(), head)
+
+    assert result["status"] == "done", result.get("reason")
+    # 闸口必须**装得下重挂回去的全部 6 个话题**,否则保留步照样整单弃提交
+    projected = len(head) + sum(len(ne.topic_entity_text(n)) for n in names)
+    assert result["length_limit"] >= projected, (
+        f"上限 {result['length_limit']} 装不下同内容重挂的投影 {projected} —— 生产误拦复发"
+    )
+
+
+@pytest.mark.unit
+def test_one_extra_char_in_body_is_still_rejected():
+    """反向:同一篇正文多写**一个字** → 仍拒。放宽不是把闸拆了。"""
+    names = ["心理咨询", "情绪疗愈", "亲密关系", "职场压力", "留学生心理", "粤语"]
+    tail_len = sum(len(f"#{n}[话题]#") for n in names)
+    old_body = _tail_body(926 - tail_len, names)
+    head, _tail = ne.split_tail_topics(old_body)
+
+    # 上限由旧正文定;新正文在 head 基础上多一个字 + 把 6 个话题的投影也占满
+    limit = len(head) + sum(len(ne.topic_entity_text(n)) for n in names)
+    too_long = "字" * (limit + 1)
+    page = FakePage(boxes=[_box()], bodies=[old_body])
+    result = ne.apply_content_edit(page, FakeHuman(), too_long)
+
+    assert result["status"] == "error"
+    assert result["reason"].startswith("content_too_long_for_note:")
+    assert "原文投影" in result["reason"], "文案口径要说清是投影尺,不是字面长度"
+
+
+@pytest.mark.unit
+def test_short_note_limit_still_floors_at_900():
+    """L0 ≤ 900 的篇:上限仍是 900,行为与 0.24.14 逐字节一致(下界没被动)。"""
+    old_body = _tail_body(100, ["失眠"])
+    page = FakePage(boxes=[_box()], bodies=[old_body, "", "新正文"])
+
+    result = ne.apply_content_edit(page, FakeHuman(), "新正文")
+
+    assert result["status"] == "done"
+    assert result["length_limit"] == ne.XHS_MAX_BODY_LENGTH
+
+
+@pytest.mark.unit
+def test_mid_body_entity_is_counted_once_not_twice():
+    """**中段**实体只算一次(它留在 head 里当字面文本,重挂时进 already 不打字)。
+
+    把中段也投影一遍就是同一段字数算两次 = 白送 Σ(名+7) 额度,「不变长」在带中段标记的
+    笔记上就松了。这条钉死基线只投影**真会被重挂的那些**(尾部、且不在剥尾后正文里)。
+    """
+    old_body = "字" * 880 + "#中段话题[话题]#" + "字" * 10 + "#尾A[话题]##尾B[话题]#"
+    head, tail = ne.split_tail_topics(old_body)
+    assert ne.extract_topics(head) == ["中段话题"], "中段实体应原样留在剥尾后的正文里"
+
+    page = FakePage(boxes=[_box()], bodies=[old_body, "", head])
+    result = ne.apply_content_edit(page, FakeHuman(), head)
+
+    exact = len(head) + sum(len(ne.topic_entity_text(n)) for n in tail)   # 只投影尾部
+    inflated = exact + len(ne.topic_entity_text("中段话题"))              # 中段也投影 = 多算
+    assert result["length_limit"] == exact
+    assert result["length_limit"] < inflated, "中段实体被投影了两次 → 白送额度"
