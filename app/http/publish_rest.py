@@ -366,8 +366,8 @@ MANIFEST_ENTRIES = [
                     "retries, schedule_time, next_retry_at, created_at, "
                     "applied?:{topics_requested, topics_applied, topics_failed, "
                     "mentions_requested, mentions_applied, mentions_failed, "
-                    "components:{collection?/quote?/activity?/original_declaration: "
-                    "{status, ...}}}}",
+                    "components:{collection?/quote?/activity?/original_declaration/"
+                    "cover?/podcast_collection?: {status, ...}}}}",
         "errors": "403=无该账号 access;404=job 不存在",
         "notes": "status 枚举五态:pending(排队中,含定时未到期/失败等待重试)、publishing"
                  "(发布中,常态 1-3 分钟)、published(成功,保证有 note_url,note_id 可能为空)、"

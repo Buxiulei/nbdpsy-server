@@ -634,6 +634,27 @@ def test_cover_exception_aborts_publish_too(patched_sync_client, monkeypatch):
     assert "step7" not in holder["atomic"].calls
 
 
+def test_cover_exception_text_is_truncated(patched_sync_client, monkeypatch):
+    """异常原文按硬上限截断:playwright 的 TimeoutError 自带几 KB call log。
+
+    这条 reason 会内插进 publish_job.error **长期躺在库里**。认出异常类型与首行现场
+    400 字够了,全文在 worker 日志里 —— 取证不该变成永久债。
+    """
+    sc, _holder = patched_sync_client
+    fake, _seen = _cover_spy(raises=RuntimeError("Timeout 30000ms exceeded.\n" + "call log " * 900))
+    monkeypatch.setattr(sc, "apply_cover_change", fake)
+
+    client = sc.SyncClient(account_id=1, cookies=[])
+    r = client.publish_note("标题", "正文", [], None, None,
+                            video_path="/data/a.mp4", cover_path="/data/cover.jpg")
+
+    assert r["success"] is False
+    assert "cover_exception: Timeout 30000ms exceeded." in r["error"], "截断把异常类型也切没了"
+    # 头部保留、尾部切掉:整条 error 里 call log 的出现次数远小于原文的 900 次
+    assert r["error"].count("call log") < 60, f"异常原文没截断,error 长 {len(r['error'])}"
+    assert len(r["error"]) < 1500
+
+
 def test_only_done_passes_the_cover_gate(patched_sync_client, monkeypatch):
     """**只有 done 才放行**:``skipped`` 这种"看着不像失败"的状态一样弃发。
 

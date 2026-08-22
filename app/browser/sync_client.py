@@ -132,6 +132,9 @@ class PublishResult:
     applied: Optional[Dict[str, Any]] = None
 
 
+# 封面步异常原文的硬上限:playwright TimeoutError 自带几 KB call log,而这段要内插进
+# publish_job.error 长期落库。认出异常类型与首行现场 400 字够了,全文在 worker 日志里。
+_COVER_EXCEPTION_CHARS = 400
 # 封面步弃发时,回执里那段现场证据的 HTML 硬上限。它比 _cover_probe 自己的 2000 字更狠:
 # 这段要**内插进 publish_job.error** 长期躺在库里,而那一列同时还要装内层码与现场文案。
 _COVER_ABORT_HTML_CHARS = 800
@@ -830,7 +833,13 @@ class SyncClient:
                         context="publish",
                     )
                 except Exception as exc:  # noqa: BLE001 — 转成回执,由下面那道闸统一弃发
-                    cover_result = {"status": "error", "reason": f"cover_exception: {exc}"}
+                    # 异常原文截断:playwright 的 TimeoutError 自带**几 KB 的 call log**,
+                    # 而这条 reason 会被内插进 publish_job.error 长期躺在库里。头 400 字
+                    # 足够认出异常类型与首行现场,剩下的在 worker 日志里(下面那行 logger)。
+                    cover_result = {
+                        "status": "error",
+                        "reason": f"cover_exception: {str(exc)[:_COVER_EXCEPTION_CHARS]}",
+                    }
                 if cover_result.get("status") != "done":
                     logger.error(
                         f"[SyncClient] 封面没设上,整单弃发(没点发布,笔记未发出): "
