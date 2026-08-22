@@ -512,3 +512,25 @@ async def test_lifespan_skips_sentinel_when_interval_zero(tmp_path, monkeypatch)
     async with rest_client(tmp_path, monkeypatch) as client:
         assert (await client.get("/healthz")).status_code == 200
     assert started == []
+
+
+async def test_long_field_degrades_to_count_not_truncated_name(db_factory, notifier):
+    """20 字格装不下就报个数,不报半个名字。
+
+    "NBDpsy-亲密关…" 既认不出是谁,又让人以为只有它一个 —— 截断在这里会把信息变成误导。
+    """
+    await _add(
+        db_factory,
+        _account(1, "NBDpsy-亲密关系"), _account(2, "NBDpsy-我们都有病"),
+        _queued(job_id="a", account_id=1, minutes_ago=30, operator_id=0),
+        _queued(job_id="b", account_id=2, minutes_ago=30, kind="note_purpose_backfill",
+                operator_id=0),
+    )
+    s = _sentinel(db_factory, notifier, stall_after=600)
+
+    await s.check_queue_stall()
+
+    fields = notifier.alerts[0]["fields"]
+    assert fields["keyword3"] == "涉及:2 个号"
+    assert fields["keyword4"] == "类型:2 类"      # 两个 kind 名字拼起来远超 20 字
+    assert len(fields["keyword3"]) <= 20 and len(fields["keyword4"]) <= 20

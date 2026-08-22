@@ -61,14 +61,15 @@ def _loads(raw) -> dict:
         return {}
 
 
-def _names_line(names: list[str], prefix: str) -> str:
-    """账号名拼一行,装不下就降级成计数。
+def _fit_line(items: list[str], prefix: str, unit: str) -> str:
+    """一串名字拼成一行,20 字格装不下就降级成计数("涉及:3 个号")。
 
-    ⛔ 一律写账号名称不写编号(老板明确要求:他脑子里只有名字)。
+    宁可给个数也不给半个名字:被截断的名字("NBDpsy-亲密关…")既认不出是谁,又让人
+    以为只有它一个。⛔ 账号一律写名称不写编号(老板明确要求:他脑子里只有名字)。
     """
-    line = prefix + "、".join(names)
+    line = prefix + "、".join(items)
     if len(line) > _ops_notify.FIELD_MAX:
-        return f"{prefix}{len(names)} 个号"
+        return f"{prefix}{len(items)} {unit}"
     return line
 
 
@@ -212,7 +213,7 @@ class QueueSentinel:
                 ) or 0
                 stalled = await self._unexplained(session, rows, op_running, now)
                 names = await self._account_names(
-                    session, [s["account_id"] for s in stalled]
+                    session, [row["account_id"] for row in stalled]
                 )
         except Exception as exc:  # noqa: BLE001 — A 族:读挂了 ≠ 零在跑,本轮弃权
             logger.warning(f"[queue_sentinel] 队列检查读库失败,本轮不判定(不误报): {exc}")
@@ -273,7 +274,10 @@ class QueueSentinel:
         longest = max(s["waited"] for s in stalled)
         kinds = sorted({s["kind"] for s in stalled})
         accounts = sorted({s["account_id"] for s in stalled if s["account_id"] is not None})
-        account_line = _names_line([names.get(a, f"号{a}") for a in accounts], "涉及:") if accounts else "无账号任务"
+        account_line = (
+            _fit_line([names.get(a, f"号{a}") for a in accounts], "涉及:", "个号")
+            if accounts else "无账号任务"
+        )
         logger.error(
             f"[queue_sentinel] ⚠️ 队列疑似僵死:{len(stalled)} 单 queued 无人认领,"
             f"最久等待 {int(longest // 60)} 分钟,类型 {kinds},涉及账号 {accounts}。"
@@ -287,7 +291,7 @@ class QueueSentinel:
                 "keyword1": f"积压 {len(stalled)} 单",
                 "keyword2": f"最久等 {int(longest // 60)} 分钟",
                 "keyword3": account_line,
-                "keyword4": f"类型:{'、'.join(kinds)}",
+                "keyword4": _fit_line(kinds, "类型:", "类"),
                 # 判据纪律:原因未知就写未知,绝不在告警里替人押一个单一可能性
                 "remark": "原因未知,先查 worker 活没活",
             },
@@ -491,7 +495,7 @@ class QueueSentinel:
             f"{EVENT_BARE_COVER}:batch:{int(now.replace(tzinfo=timezone.utc).timestamp())}",
             {
                 "first": f"视频笔记没封面 {len(new_bare)} 篇",
-                "keyword1": _names_line(accounts, "涉及:"),
+                "keyword1": _fit_line(accounts, "涉及:", "个号"),
                 "keyword2": f"最早 {_bj(earliest)}",
                 "keyword3": "逐篇见事故台账",
                 "keyword4": "疑发布侧封面回归",
@@ -569,9 +573,6 @@ class QueueSentinel:
             )
         except Exception:  # noqa: BLE001
             logger.exception("[queue_sentinel] 告警双写异常(已吞,不影响巡检)")
-
-    def _is_stopping(self) -> bool:
-        return self._stop_event is not None and self._stop_event.is_set()
 
     async def _sleep(self, timeout: float) -> None:
         """可被 stop() 立即打断的休眠;未 start 时退化为普通 sleep(便于直接调 check_once 测试)。"""
