@@ -9,7 +9,8 @@ api 进程是天然人选:它秒级起停、不碰浏览器、不吃账号会话
 
 - ``check_queue_stall``:queued 行等太久 + 该号没有任何在跑任务 → 判派发侧僵死;
 - ``check_bare_cover``:已发布的带封面视频笔记,过了阈值仍拿不出"封面真挂上"的凭据
-  → 判素脸(2026-08 实测发布链封面 43/43 全 error,只能靠事后补救单救回)。
+  → 判素脸(2026-08-22 实测:历史带封面视频发布 43 篇,发布侧回执 43/43 全 error,
+  近 7 天 18 篇全靠事后补救单救回 —— 封面此刻完全悬在补救那条路上)。
 
 三条自律(哨兵绝不能变成新的脆弱层):
 
@@ -32,7 +33,8 @@ from app.models.browser_job import BrowserJob
 from app.models.publish_job import PublishJob
 from app.models.xhs_account import XhsAccount
 from app.services import ops_notify as _ops_notify
-from app.services.queue_status import busy_accounts, not_before_of
+from app.services import queue_status
+from app.services.queue_status import not_before_of
 
 # 事件族(dedupe_key 前缀同名;recovered 用同一 event_type + 不同 key,见 _push 注释)
 EVENT_QUEUE_STALL = "xhs.queue_stall"
@@ -165,17 +167,24 @@ class QueueSentinel:
     # ---------------- 检查一:队列僵死(整改 D)----------------
 
     async def check_queue_stall(self) -> dict:
-        """queued 行等超阈值、且所属账号无任何在跑任务 → 判派发侧僵死。
+        """queued 行等超阈值、且**派发层自己解释不了这次等待** → 判派发侧僵死。
 
-        三种**不算僵死**的正常排队,逐条排掉:
+        判据的核心是那句"解释不了":排队本身不是故障,**没有理由的排队**才是。所以逐条去问
+        ``queue_status``(派发判据的唯一真源)——它给得出 ``blocked_by`` 就是正常等待:
 
-        1. 排期未到(payload 里的 ``not_before``)—— 派发层这一轮压根看不见它,等待时长
-           从到点时刻起算,不从建单时刻起算(``_warn_publish_backlog`` 同款教训:把定时
-           稿当僵尸任务,差点做出"pending 超 30 分钟置 failed"这种会杀死定时发布的处置);
-        2. 该号有任务在跑 —— 同号严格串行,后面的本来就该等(判据取自 ``queue_status``,
-           与派发层同一份);
-        3. 无账号的 ``op_images`` 由 supervisor 进程内直接执行,只要还有 op_images 在跑
-           就说明那条路活着。
+        - ``account_busy``:该号有任务在跑,同号严格串行,后面的本来就该等;
+        - ``session_cap``:同号一小时会话总闸满帽,系统自发任务延后派发。**这条最像僵死**
+          ——满帽时 running=0、队列一动不动,单条能排 40 分钟以上。2026-08-07 生产上真出过
+          这个局面(9 个号全满帽、11 条排队、running=0,见 ``queue_status`` 模块 docstring),
+          签名与真僵死一模一样;不排掉它,这个哨兵迟早喊狼来了;
+        - ``global_concurrency``:全局子进程封顶,余下账号排队等下轮。
+
+        另两种也不算僵死:
+
+        - 排期未到(payload 的 ``not_before``)—— 派发层这一轮压根看不见它;等待时长从
+          **到点时刻**起算不从建单时刻起算(``_warn_publish_backlog`` 同款教训:把定时稿
+          当僵尸任务,差点做出"pending 超 30 分钟置 failed"这种杀死定时发布的处置);
+        - 无账号的 ``op_images`` 由 supervisor 进程内直接执行,还有同类在跑就说明那条路活着。
 
         DB 读失败**不判定**(返回 ``checked=False``):读不到不等于"没有在跑的任务"。
         """
@@ -190,10 +199,10 @@ class QueueSentinel:
                             BrowserJob.kind,
                             BrowserJob.created_at,
                             BrowserJob.payload,
+                            BrowserJob.operator_id,
                         ).where(BrowserJob.status == "queued")
                     )
                 ).all()
-                busy = await busy_accounts(session)
                 op_running = (
                     await session.scalar(
                         select(func.count())
@@ -201,34 +210,53 @@ class QueueSentinel:
                         .where(BrowserJob.kind == "op_images", BrowserJob.status == "running")
                     )
                 ) or 0
+                stalled = await self._unexplained(session, rows, op_running, now)
                 names = await self._account_names(
-                    session, [r[1] for r in rows if r[1] is not None]
+                    session, [s["account_id"] for s in stalled]
                 )
         except Exception as exc:  # noqa: BLE001 — A 族:读挂了 ≠ 零在跑,本轮弃权
             logger.warning(f"[queue_sentinel] 队列检查读库失败,本轮不判定(不误报): {exc}")
             return {"checked": False, "error": str(exc)}
 
+        if stalled:
+            return await self._on_stall(stalled, names, now)
+        return await self._on_stall_clear(now)
+
+    async def _unexplained(self, session, rows, op_running: int, now: datetime) -> list[dict]:
+        """从 queued 行里挑出"等太久且派发层解释不了"的那些(判据见 check_queue_stall)。"""
         stalled: list[dict] = []
-        for job_id, account_id, kind, created_at, payload in rows:
-            not_before = not_before_of(_loads(payload), job_id)
+        for job_id, account_id, kind, created_at, payload, operator_id in rows:
+            payload_dict = _loads(payload)
+            not_before = not_before_of(payload_dict, job_id)
             if not_before is not None and not_before > now:
-                continue  # 排期未到,派发层看不见它
+                continue  # 排期未到,派发层这一轮看不见它
             since = max(created_at, not_before) if not_before else created_at
             waited = (now - since).total_seconds()
             if waited < self._stall_after:
                 continue
             if account_id is None:
+                # op_images 无账号、不进账号队列,queue_status 给不出结论,单独判:
+                # 还有同类在跑 = supervisor 进程内那条执行路还活着
                 if op_running:
-                    continue  # op_images 那条路还有人在跑
-            elif account_id in busy:
-                continue  # 该号正忙,这是正常排队
+                    continue
+            else:
+                queue = await queue_status.for_browser_job(
+                    {
+                        "id": job_id,
+                        "status": "queued",
+                        "account_id": account_id,
+                        "operator_id": operator_id,
+                        "created_at": created_at,
+                        "payload": payload_dict,
+                    },
+                    session,
+                )
+                if queue is None or queue.get("blocked_by"):
+                    continue  # 派发层解释得了这次等待(号忙 / 会话闸 / 全局并发满)
             stalled.append(
                 {"id": job_id, "account_id": account_id, "kind": kind, "waited": waited}
             )
-
-        if stalled:
-            return await self._on_stall(stalled, names, now)
-        return await self._on_stall_clear(now)
+        return stalled
 
     async def _on_stall(self, stalled: list[dict], names: dict[int, str], now: datetime) -> dict:
         """有僵死行:首检出一次声,持续期间冻结同 key(别每 2 分钟喊一遍)。"""
@@ -339,7 +367,7 @@ class QueueSentinel:
                 ).all()
                 if not rows:
                     return await self._settle_bare([], [], now)
-                remediated = await self._remediated_note_ids(session)
+                remediated = await self._remediated_note_ids(session, floor)
                 names = await self._account_names(session, [r[1] for r in rows])
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[queue_sentinel] 素脸检查读库失败,本轮不判定(不误报): {exc}")
@@ -366,12 +394,18 @@ class QueueSentinel:
             })
         return await self._settle_bare(bare, healthy_keys, now)
 
-    async def _remediated_note_ids(self, session) -> set[str]:
-        """补救单里**封面真挂上了**的 note_id 集合(动作完成 ≠ 效果达成,只认回读为真的)。"""
+    async def _remediated_note_ids(self, session, floor: datetime) -> set[str]:
+        """补救单里**封面真挂上了**的 note_id 集合(动作完成 ≠ 效果达成,只认回读为真的)。
+
+        只扫 ``floor`` 之后建的补救单:补救必然发生在发布之后,而候选笔记全在回看窗口内,
+        所以窗口外的补救单不可能对应任何候选 —— 台账逐月长大,这道过滤让开销不跟着长。
+        """
         rows = (
             await session.execute(
                 select(BrowserJob.payload, BrowserJob.result).where(
-                    BrowserJob.kind == "note_components", BrowserJob.status == "done"
+                    BrowserJob.kind == "note_components",
+                    BrowserJob.status == "done",
+                    BrowserJob.created_at >= floor,
                 )
             )
         ).all()

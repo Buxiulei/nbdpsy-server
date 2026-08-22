@@ -52,9 +52,10 @@ def _account(account_id=1, name="NBDpsy聊心理"):
     return XhsAccount(id=account_id, name=name)
 
 
-def _queued(job_id="j1", account_id=1, minutes_ago=30, kind="note_components", payload="{}"):
+def _queued(job_id="j1", account_id=1, minutes_ago=30, kind="note_components", payload="{}",
+            operator_id=1):
     return BrowserJob(
-        id=job_id, kind=kind, account_id=account_id, operator_id=1, payload=payload,
+        id=job_id, kind=kind, account_id=account_id, operator_id=operator_id, payload=payload,
         status="queued",
         created_at=datetime.utcnow() - timedelta(minutes=minutes_ago),
         updated_at=datetime.utcnow() - timedelta(minutes=minutes_ago),
@@ -139,6 +140,57 @@ async def test_publishing_job_on_same_account_is_not_stall(db_factory, notifier)
 
     assert (await s.check_queue_stall())["stalled"] == 0
     assert not notifier.alerts
+
+
+async def test_session_cap_backlog_is_not_stall(db_factory, notifier, monkeypatch):
+    """同号会话总闸满帽导致的排队**不是僵死** —— 这条最像僵死,也最容易喊狼来了。
+
+    满帽时 running=0、队列一动不动、单条能排 40 分钟以上,签名与真僵死一模一样
+    (2026-08-07 生产真出过:9 个号全满帽、11 条排队、running=0)。判据交给
+    queue_status —— 它给得出 blocked_by 就是正常等待,不是僵死。
+    """
+    from app.core import config as config_module
+
+    monkeypatch.setattr(config_module.settings, "ACCOUNT_HOURLY_SESSION_CAP", 2)
+    objs = [_account()]
+    # 该号一小时内已有 2 次终态会话 = 系统层满帽
+    for i in range(2):
+        done = _queued(job_id=f"done{i}", minutes_ago=10)
+        done.status = "done"
+        done.updated_at = datetime.utcnow() - timedelta(minutes=10)
+        objs.append(done)
+    # 等着的这条是**系统自发**(operator_id=0),守严帽那一层
+    objs.append(_queued(job_id="waiting", minutes_ago=40, operator_id=0))
+    await _add(db_factory, *objs)
+    s = _sentinel(db_factory, notifier, stall_after=600)
+
+    res = await s.check_queue_stall()
+
+    assert res["stalled"] == 0, "满帽排队被误报成僵死"
+    assert not notifier.alerts
+
+
+async def test_operator_triggered_job_over_system_cap_still_stalls(db_factory, notifier, monkeypatch):
+    """同样满了系统帽,**运营触发**的那条守的是宽帽 —— 它还在等就是真等不到人。
+
+    与上一条配对:两层帽的存在意味着"满帽"不是一个全局状态,判据必须按行的触发方问,
+    不能按账号一刀切(一刀切会把运营任务的真僵死一并吞掉)。
+    """
+    from app.core import config as config_module
+
+    monkeypatch.setattr(config_module.settings, "ACCOUNT_HOURLY_SESSION_CAP", 2)
+    monkeypatch.setattr(config_module.settings, "ACCOUNT_HOURLY_OPERATOR_SESSION_CAP", 12)
+    objs = [_account()]
+    for i in range(2):
+        done = _queued(job_id=f"done{i}", minutes_ago=10)
+        done.status = "done"
+        done.updated_at = datetime.utcnow() - timedelta(minutes=10)
+        objs.append(done)
+    objs.append(_queued(job_id="waiting", minutes_ago=40, operator_id=7))
+    await _add(db_factory, *objs)
+    s = _sentinel(db_factory, notifier, stall_after=600)
+
+    assert (await s.check_queue_stall())["stalled"] == 1
 
 
 async def test_scheduled_job_not_yet_due_is_not_stall(db_factory, notifier):
