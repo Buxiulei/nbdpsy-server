@@ -276,7 +276,7 @@ CHANGELOG_ENTRIES = [
                    "(note-components 带 cover)后**需人工转回公开**,恢复告警里会提醒;"
                    "②note-visibility-changes 台账里会出现 operator_id=0 的系统行,别当"
                    "成人工操作;③总开关 AUTO_PRIVATE_ON_BARE_COVER,停手找运维不用发版。"
-                   "告警推送侧同版修了微信模板槽契约(keyword3=时间槽),对调用方无感。",
+                   "告警推送侧同版按微信模板槽契约重写文案面(可见信息=两个 20 字槽+时间),对调用方无感。",
     },
     {
         "date": "2026-08-22",
