@@ -3241,9 +3241,10 @@ def set_note_components(
             **内部**,所以编辑链共用它就自动覆盖了同一个修复,不会重蹈 08-05~08-07 的覆辙。
             幂等:进页面先读当前态,已是开态 → ``skipped`` 且**零点击**。
         cover_path: 给这篇换**自定义封面**的本地图片路径(只对视频笔记有效 —— 图文笔记的
-            封面就是第一张图,更新页上根本没有封面区)。走更新页「设置封面」弹窗
-            (``apply_cover_change``),与发布页那条内联链是两个操作面。幂等:已经是
-            自定义封面 → ``skipped`` 且**零点击**;失败**不阻断**其余组件。
+            封面就是第一张图,更新页上根本没有封面区)。走「设置封面」弹窗
+            (``apply_cover_change(context="update")``,发布路径 0.24.16 起共用同一条链)。
+            幂等:已经是自定义封面 → ``skipped`` 且**零点击**;失败**不阻断**其余组件
+            (原封面无损)—— 与发布路径"设不上就整单弃发"的处置相反,别照抄。
         topics: 给这篇**补挂话题**(2026-08-08,存量视频笔记话题空置的补救)。语义是
             **追加**不是替换 —— 先读现有话题算差集(``plan_topic_appends``),只补差集、
             去重、总数 >10 截断(全量替换在已有话题的笔记上太危险)。话题输入走发布链同一套
@@ -3972,68 +3973,50 @@ def read_catalog(page, account_id: int, note_id: str) -> Dict[str, Any]:
         responses.detach()
 
 
-# ---------------- 视频笔记封面(结构已由真号探针证实为**内联**,非弹窗) ----------------
+# ---------------- 视频笔记封面:发布页与更新页共用「设置封面」弹窗链 ----------------
 #
-# 真号探针 + 截图实证(account9,2026-08-07,data/scene_captures/video_cover/):
-# 封面区是**内联**的,点「设置封面」**不弹任何弹窗** —— 探针报 warning_no_modal 的原因是
-# 它点的是**区标题**「设置封面」(那是文案不是按钮)。截图里的真实结构是:
-#   .publish-page-content-cover
-#     ├─ 「设置封面」标题 + 「默认截取第一帧作为封面…」说明 + 「优质封面示例」链接
-#     ├─ 右上「PK封面」开关(**绝不碰**)
-#     ├─ 左侧一块灰色方块(≈112×150)  ← 本地上传入口
-#     └─ 「智能推荐封面」+ 3 张平台推荐图(**绝不碰**,点了就是选平台的图不是你的)
+# **一条链两个语境**(0.24.16):发布页与更新页是同一个 SPA、同一个封面组件(两边的区
+# 选择器都是 ``.publish-page-content-cover``),故 ``apply_cover_change`` 用 ``context``
+# 参数同时服务两处,**绝不再养第二份实现** —— 两份迟早漂移,而漂移的那份恰恰是没人盯着的
+# 发布路径。
 #
-# 因此正确形状是「往封面区里的隐藏 file input 直接 set_input_files」,与视频/图片上传同源
-# (绝不点上传按钮 —— 真桌面上会弹原生 GTK 文件框卡死整条流程)。
+# **为什么废掉发布页原来那条内联链**(``apply_video_cover``,已删):它的交互模型是「往
+# 封面区里的隐藏 file input 直接 set_input_files」,依据是 2026-08-07 那三轮探针 —— 探针
+# 点「设置封面」没弹出任何弹窗,于是判定发布页封面区是内联的。**生产数据把这个判定推翻了**:
+# 上线 30 天 43 次调用 43 次 error,成功率 0%,而失败被设计成不阻断发布,于是白封面笔记
+# 照常上线。探针那个"没有弹窗"的结论**不成立的方式已经清楚**:它点的是**区标题**
+# 「设置封面」(那是文案不是按钮),而真正的入口**悬停缩略图才渲染出来**(``.operator``
+# 浮层里的「修改封面」)—— 没悬停过缩略图,浮层压根不存在,自然点不出弹窗。
 #
-# ⚠️ 三轮探针共 4 种策略都**没能触发出任何弹窗**,这个"没有弹窗"的结论别再花成本重验。
-# 后续接手的人请先读完这段:
-#   - 触发点疑似 `.publish-page-content-cover .cover .upload-cover` 那个 tile
-#     (文案「设置封面 遇到问题?」),但它是**瞬时态**:平台自动生成 3 张候选帧之后
-#     它疑似被替换/改名,存在**竞态窗口** —— 也就是说"进编辑器就去点"和"等候选帧出来再点"
-#     看到的 DOM 可能不是一个东西;
-#   - 第一轮的启发式定位还误点过页面**底部无关的 activity-cover 横幅**(同名 cover 咬人,
-#     与活动区/话题区那个「更多」同型),所以任何封面定位都必须收口在
-#     `.publish-page-content-cover` 容器内,绝不全页找 `[class*='cover']`。
+# ⚠️ **发布页这一侧仍未取证**:上面那段是对旧证据的重新解释,不是新观测。发布页的封面区
+# 究竟长什么样(有没有 ``.cover .default.column`` 缩略图、``.operator`` 带不带 noCover)
+# 在停发窗口里无法取证,首验留给恢复发布后的第一天。发布语境因此**全程 fail-loud**:
+# 读不出现状、现状与"新笔记必是平台首帧"矛盾、链路任何一步失败 —— 一律带当场取证报错,
+# 由调用方**整单弃发**(老板 08-21 裁定:宁可不发,不发素脸)。
 #
-# 2026-08-07 真号 e2e(账号11)实测把上面的"疑似"钉成了事实:
-#   observed = {cover_section_present: true, imgs_in_cover: 3, file_inputs_in_cover: 0}
-# 即**候选帧已生成**的那个时刻,封面区里既没有 file input,`.cover-upload` /
-# `[class*='upload']` 也都不在了 → 上传位确实改了名或换了形。据此这一轮做三件事:
-#   1. 上传位候选扩成三层:class → 文案(「本地上传」「上传封面」「遇到问题」)→
-#      尺寸 tile 启发式(区内、≈112×150、不含推荐图),每一层都过红线过滤;
-#   2. **悬停优先于点击**:懒挂载常挂在 hover 上,而点上传位有弹**原生 GTK 文件框**
-#      卡死整条流程的历史前科(Playwright 拦不住,见 atomic_tasks §2.4),所以顺序是
-#      悬停 → 页面级唯一图片 input → 最后才点(且**只点一次**);
-#   3. 失败时把封面区 **outerHTML** 一起交出去 —— 只报"选择器全未命中"等于什么都没说,
-#      上一轮就卡在这里,拿不到真实 class 名。
+# 两条从旧链继承下来、与实现无关的红线(踩出来的,别丢):
+#   - 任何封面定位都必须收口在 ``.publish-page-content-cover`` 容器内,**绝不全页找**
+#     ``[class*='cover']`` —— 第一轮探针就误点过页面底部无关的 activity-cover 横幅
+#     (同名 cover 咬人,与活动区/话题区那个「更多」同型);
+#   - **绝不点**任何"上传图片"按钮,灌文件一律走 ``set_input_files`` —— 真桌面上原生 GTK
+#     文件框会卡死整条流程(Playwright 拦不住,见 atomic_tasks §2.4)。
 _COVER_SECTION = ".publish-page-content-cover"
-# 封面区内的隐藏 file input(候选;首选按 accept 收口避开视频那个)
-_COVER_INPUT_CANDIDATES = (
-    ".publish-page-content-cover input[type='file'][accept*='image']",
-    ".publish-page-content-cover input[type='file']",
-)
-# 灰色上传位(候选;截图确认它在推荐图**左侧**、是封面区里第一个方块)
-_COVER_ENTRY_CANDIDATES = (
-    ".publish-page-content-cover .upload-cover",
-    ".publish-page-content-cover .cover-upload",
-    ".publish-page-content-cover [class*='upload']",
-)
-# 上传位的文案特征(截图实拍 tile 文案是「设置封面 遇到问题?」;「设置封面」单独出现是
-# **区标题**不是按钮,所以只认「遇到问题」这类区分度够的词)
-_COVER_ENTRY_TEXTS = ("本地上传", "上传封面", "遇到问题")
-# 尺寸 tile 启发式的边界(截图实测灰色方块 ≈112×150)
-_COVER_TILE_W = (60.0, 240.0)
-_COVER_TILE_H = (80.0, 300.0)
+# 封面区内的 file input:**只给取证用**(灌文件走的是弹窗里那个 ``input.upload-input``,
+# 不从区里找)。区内 0 而页面级 >0 = 控件挂在 body 级 portal 里,是排查平台改版的关键一格。
+_COVER_FILE_INPUT_IN_SECTION = f"{_COVER_SECTION} input[type='file']"
 # 平台推荐封面/PK 封面:**绝不碰**。点推荐图 = 选了平台的图而不是运营给的封面,
 # 是"看起来成功了其实换错图"的静默错误,比失败更难发现。
 _COVER_FORBIDDEN = ("智能推荐封面", "PK封面", "优质封面示例")
-# 灌图后等封面预览渲染的窗口(秒)
-_COVER_APPLY_TIMEOUT_S = 30.0
-# 悬停后等 input 挂载的窗口(秒);悬停零风险但也别干等太久
-_COVER_HOVER_TIMEOUT_S = 4.0
 # 失败取证里封面区 outerHTML 的截断长度
 _COVER_HTML_DUMP_CHARS = 2000
+# 两个语境的页面名与"封面区不在"时的语境提示。键就是 ``apply_cover_change(context=...)``
+# 的合法取值,拼错即 KeyError —— **不设默认回落**:悄悄退回"更新页"的文案会把发布路径的
+# 失败伪装成编辑路径的失败,而这两条路径的处置完全不同。
+_COVER_CONTEXTS = {
+    "update": ("更新页", "这篇多半不是视频笔记,或平台改版了"),
+    "publish": ("发布页", "本步只在视频任务上跑,「不是视频笔记」这条解释不适用;"
+                          "剩下的可能是平台改版,也可能是这一刻封面区还没渲染出来"),
+}
 
 
 def _cover_probe(page, *, with_html: bool = False) -> Dict[str, Any]:
@@ -4058,7 +4041,7 @@ def _cover_probe(page, *, with_html: bool = False) -> Dict[str, Any]:
         except Exception:  # noqa: BLE001
             html = ""
         evidence["cover_section_html"] = (html or "")[:_COVER_HTML_DUMP_CHARS]
-    for key, selector in (("file_inputs_in_cover", _COVER_INPUT_CANDIDATES[1]),
+    for key, selector in (("file_inputs_in_cover", _COVER_FILE_INPUT_IN_SECTION),
                           ("imgs_in_cover", ".publish-page-content-cover img"),
                           # 区内 0 而页面级 >0 = 上传控件挂在 body 级 portal 里
                           ("file_inputs_in_page", "input[type='file']"),
@@ -4068,91 +4051,6 @@ def _cover_probe(page, *, with_html: bool = False) -> Dict[str, Any]:
         except Exception:  # noqa: BLE001
             evidence[key] = 0
     return evidence
-
-
-def _cover_entry_is_safe(element) -> bool:
-    """上传位候选的红线过滤:文案沾到推荐封面/PK封面/区标题的一律否掉。
-
-    这条同时兼作**范围闸** —— 命中整个封面区的宽泛选择器(拿到的元素文案会把红线词
-    一起带上)会在这里被否掉,不至于点到区标题上。
-    """
-    try:
-        text = _norm(element.inner_text())
-    except Exception:  # noqa: BLE001 — 读不到文案就不敢用
-        return False
-    return all(kw not in text for kw in _COVER_FORBIDDEN)
-
-
-def _find_cover_entry(page):
-    """在封面区**内**找本地上传位 → ``(element, 说明)``;找不到返回 ``(None, "")``。
-
-    三层递进,每层都过 :func:`_cover_entry_is_safe`:class 选择器 → 文案 → 尺寸 tile。
-    绝不全页找 ``[class*='cover']``(会咬到页面底部的 activity-cover 横幅)。
-    """
-    element, selector = _first_match(page, _COVER_ENTRY_CANDIDATES)
-    if element is not None and _cover_entry_is_safe(element):
-        return element, f"class 候选 {selector}"
-
-    try:
-        section = page.query_selector(_COVER_SECTION)
-        tiles = section.query_selector_all("div, button, a, label") if section else []
-    except Exception:  # noqa: BLE001
-        tiles = []
-
-    for tile in tiles:
-        try:
-            text = _norm(tile.inner_text())
-        except Exception:  # noqa: BLE001
-            continue
-        # 红线过滤在这里同时兼作范围闸:包住整个封面区的外层容器会把红线词一起带上,
-        # 于是自动出局,不至于把上传位定位到区标题/推荐图的公共祖先上。
-        if (any(kw in text for kw in _COVER_ENTRY_TEXTS)
-                and all(kw not in text for kw in _COVER_FORBIDDEN)):
-            return tile, f"文案候选「{text[:20]}」"
-
-    # 最后一层:区内尺寸对得上的方块,且**不含 img**(含 img 的是那 3 张推荐帧)
-    for tile in tiles:
-        if not _cover_entry_is_safe(tile):
-            continue
-        try:
-            if tile.query_selector("img") is not None:
-                continue
-            box = tile.bounding_box() or {}
-        except Exception:  # noqa: BLE001
-            continue
-        w, h = box.get("width", 0), box.get("height", 0)
-        if _COVER_TILE_W[0] <= w <= _COVER_TILE_W[1] and _COVER_TILE_H[0] <= h <= _COVER_TILE_H[1]:
-            return tile, f"尺寸 tile 候选({w:.0f}×{h:.0f})"
-    return None, ""
-
-
-def _poll_cover_input(page, timeout_s: float):
-    """在窗口内轮询封面区的 file input(懒挂载:触发之后才出现)。"""
-    deadline = time.monotonic() + timeout_s
-    while True:
-        upload, used = _first_match(page, _COVER_INPUT_CANDIDATES)
-        if upload is not None:
-            return upload, used
-        if time.monotonic() >= deadline:
-            return None, None
-        page.wait_for_timeout(400)
-
-
-def _lone_page_image_input(page):
-    """页面级**唯一**一个图片 file input → 拿它;不唯一就宁可不猜。
-
-    上传控件挂 body 级 portal(不在封面区 DOM 里)是常见形状,能这样拿到就不用点 ——
-    点上传位有原生文件框卡死的风险。"唯一"是安全边界;即便拿错了,后面"封面区图片数
-    必须变多"的回读闸也会把它判成 error,不会静默换错图。
-    """
-    selector = "input[type='file'][accept*='image']"
-    try:
-        found = page.query_selector_all(selector)
-    except Exception:  # noqa: BLE001
-        return None, None
-    if len(found) != 1:
-        return None, None
-    return found[0], f"页面级唯一 {selector}"
 
 
 def _first_match(page, selectors):
@@ -4167,88 +4065,12 @@ def _first_match(page, selectors):
     return None, None
 
 
-def apply_video_cover(page, human: SyncHumanActions, cover_path: str) -> Dict[str, Any]:
-    """给视频笔记设自定义封面 → ``{"status": "done"|"error", ...}``。
-
-    形状已由真号截图证实是**内联**(不是弹窗,见本段顶部)。做法与视频/图片上传同源:
-    找封面区里的隐藏 ``input[type=file]`` 直接 ``set_input_files``,**绝不点上传按钮**
-    (真桌面上会弹原生 GTK 文件框卡死流程)。input 懒挂载时按"悬停 → 页面级唯一图片
-    input → 最后才点一次上传位"的顺序把它逼出来,能不点就不点。
-
-    **绝不碰**「智能推荐封面」的 3 张图与「PK封面」开关:点推荐图 = 换成平台的图而不是
-    运营给的封面,那是"看着成功其实换错图"的静默错误,比失败更难发现。
-
-    调用方(sync_client)对 error 的处理是**告警不阻断**:笔记照发,退回平台自动首帧。
-    """
-    if page.query_selector(_COVER_SECTION) is None:
-        return {"status": "error",
-                "reason": f"cover_section_not_found: 页面上没有封面区 {_COVER_SECTION}",
-                "observed": _cover_probe(page, with_html=True)}
-
-    upload, used = _first_match(page, _COVER_INPUT_CANDIDATES)
-    entry, entry_desc = (None, "")
-    if upload is None:
-        entry, entry_desc = _find_cover_entry(page)
-        if entry is not None:
-            # 先悬停:懒挂载常挂在 hover 上,而悬停不会触发任何文件框
-            try:
-                human.hover(entry, reason=f"悬停封面区的本地上传位({entry_desc})")
-            except Exception as exc:  # noqa: BLE001 — 悬停失败不致命,继续往下试
-                logger.info(f"[note_components] 悬停封面上传位失败({exc}),继续")
-            upload, used = _poll_cover_input(page, _COVER_HOVER_TIMEOUT_S)
-    if upload is None:
-        # 上传控件可能挂在 body 级 portal 里(不在封面区 DOM 内);拿得到就不用点
-        upload, used = _lone_page_image_input(page)
-    if upload is None:
-        if entry is None:
-            return {"status": "error",
-                    "reason": "cover_upload_entry_not_found: 封面区里既没有 file input,"
-                              "也没找到本地上传位(class/文案/尺寸三层候选全未命中,"
-                              "真实结构见 observed.cover_section_html)",
-                    "observed": _cover_probe(page, with_html=True)}
-        # 走到这里才点,且**只点一次**:点上传位有弹原生 GTK 文件框卡死整条流程的前科
-        # (Playwright 拦不住,见 atomic_tasks §2.4)。日志停在这句 = 就是那个卡死。
-        logger.warning(
-            f"[note_components] 悬停没挂出 input,即将点击封面上传位({entry_desc});"
-            "若日志到此为止,即原生文件框卡死"
-        )
-        human.click(entry, reason=f"点封面区的本地上传位({entry_desc})")
-        human.wait(0.6, 1.2, context="等封面上传入口挂载")
-        upload, used = _poll_cover_input(page, _COVER_APPLY_TIMEOUT_S)
-    if upload is None:
-        return {"status": "error",
-                "reason": f"cover_file_input_not_found: 点了上传位({entry_desc})仍没等到 file input",
-                "observed": _cover_probe(page, with_html=True)}
-
-    before = _cover_probe(page)
-    try:
-        upload.set_input_files([cover_path])
-    except Exception as exc:  # noqa: BLE001 — 灌文件失败如实报,不静默
-        return {"status": "error",
-                "reason": f"cover_set_input_failed: {exc}",
-                "observed": _cover_probe(page, with_html=True)}
-    human.wait(1.0, 2.0, context="等封面预览渲染")
-
-    # 回读:封面区里的图片数变多了才算真换上(与"点了就当成功"划清界限)。
-    deadline = time.monotonic() + _COVER_APPLY_TIMEOUT_S
-    after = before
-    while time.monotonic() < deadline:
-        after = _cover_probe(page)
-        if after.get("imgs_in_cover", 0) > before.get("imgs_in_cover", 0):
-            return {"status": "done", "cover_path": cover_path,
-                    "observed": {"input_selector": used, **after}}
-        page.wait_for_timeout(500)
-    return {"status": "error",
-            "reason": "cover_preview_unchanged: 灌了封面图但封面区预览没变化"
-                      f"(图片数 {before.get('imgs_in_cover')} → {after.get('imgs_in_cover')})",
-            "observed": {"input_selector": used, **_cover_probe(page, with_html=True)}}
-
-
-# ---------------- 已发布笔记改封面(更新页「设置封面」**弹窗**链) ----------------
+# ---------------- 「设置封面」**弹窗**链(发布页 / 更新页共用) ----------------
 #
-# ⚠️ 与上面那段**发布页**的内联封面链(``apply_video_cover``)是两条不同的操作面,别合并:
-# 发布页封面区是内联的(点不出弹窗,已三轮探针钉死),而**更新页**点「修改封面」会弹出
-# 一个 ``.d-modal`` —— 下面这条链走的是更新页那个弹窗。
+# 下面这一整条链(悬停缩略图 → 点「修改封面」→ 弹窗 → 切「上传封面」tab → 灌图 → 确定 →
+# 回读)由**更新页**的真号取证钉出来,0.24.16 起**发布页也走它**(见上一段:发布页原来
+# 那条内联链 43/43 全败已删)。取证等级两边不同,别混为一谈:更新页的每一条判据都有真号
+# 实证 + 连续生产绿单;**发布页只有"同一个 SPA 同一个组件"这一条推断**,首验未做。
 #
 # 真号取证(账号2 视频笔记 6a1e76f9…,2026-08-08,data/scene_captures/edit_cover/):
 #   .publish-page-content-cover
@@ -4505,22 +4327,38 @@ def _cover_error(page, human, reason: str, *, close_modal: bool = True,
     return {"status": "error", "reason": reason, "observed": observed}
 
 
-def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[str, Any]:
-    """在**更新页**给一篇已发布笔记换自定义封面 → ``{"status": "done"|"skipped"|"error"}``。
+def apply_cover_change(page, human: SyncHumanActions, cover_path: str,
+                       *, context: str = "update") -> Dict[str, Any]:
+    """走「设置封面」弹窗链给这条笔记换自定义封面 → ``{"status": "done"|"skipped"|"error"}``。
 
-    链路(每一步都由真号取证钉过,见本段顶部):悬停缩略图唤出浮层 → 按矩形中心点
+    链路(每一步都由更新页真号取证钉过,见本段顶部):悬停缩略图唤出浮层 → 按矩形中心点
     「修改封面」→ 弹窗里**先切「上传封面」tab** → 往 ``input.upload-input`` 灌文件 →
     等「确定」解禁 → 点确定 → 等弹窗关 → **回读封面区真变了才算成功**。
 
-    三条红线:
-    - **幂等**:``.operator`` 没有 ``noCover`` = 已经是自定义封面 → ``skipped`` 且**零点击**;
+    Args:
+        context: ``"update"``(默认,已发布笔记的更新页)或 ``"publish"``(发布页,笔记
+            还没发出去)。**链路一字不差**,只有开头那道现状判据的语义按语境分叉,以及
+            错误文案里点名的页面。取值见 ``_COVER_CONTEXTS``,写错即 KeyError。
+
+    两个语境的现状判据(``.operator`` 的 ``noCover`` = 当前用的还是平台自动首帧):
+
+    - ``update``:没有 ``noCover`` = 已经是自定义封面 → ``skipped`` 且**零点击**(幂等,
+      再换一次等于白覆盖);
+    - ``publish``:笔记还没发出去,**不可能**已有自定义封面。所以这里读出"已是自定义"
+      不是幂等命中,而是**判据在这个页面上不可信** → ``error`` 弃发。把它当 ``skipped``
+      放过去,调用方会以为封面已就位而照常发布 —— 那正是这次整改要消灭的白封面。
+
+    另两条红线(两个语境都一样):
+
     - **绝不碰**「智能推荐封面」「PK封面」「优质封面示例」「遇到问题?」,也**绝不点**
       「上传图片」按钮(原生文件框会卡死整条流程);
     - 判据是**封面区变了**,不是"点了就成功";任何一步失败都先把弹窗关掉再报。
 
-    与破坏性编辑步(标题/正文/图片)的语义不同:本步失败**不阻断**其余组件,由调用方
-    按组件语义汇总(见 ``set_note_components`` ⑤ter)。
+    调用方对失败的处置**按语境完全相反**,别照抄:更新页失败**不阻断**其余组件(原封面
+    无损,见 ``set_note_components`` ⑤ter);发布页失败**整单弃发不点发布**(见
+    ``sync_client.publish_note`` step6.4)。
     """
+    page_label, section_absent_hint = _COVER_CONTEXTS[context]
     before = _read_cover_state(page)
     if before is None:
         try:
@@ -4530,18 +4368,32 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[s
         if not section_present:
             return _cover_error(
                 page, human,
-                f"cover_section_not_found: 更新页上没有封面区 {_COVER_SECTION}"
-                "(这篇多半不是视频笔记,或平台改版了),一次点击都没发",
+                f"cover_section_not_found: {page_label}上没有封面区 {_COVER_SECTION}"
+                f"({section_absent_hint}),一次点击都没发",
                 close_modal=False,
             )
         return _cover_error(
             page, human,
-            "cover_state_unreadable: 封面区在,但读不出当前是不是平台首帧"
-            "(.operator 的 noCover 判据取不到);改封面是覆盖性动作,判不出现状就不动手,"
+            f"cover_state_unreadable: {page_label}的封面区在,但读不出当前是不是平台首帧"
+            "(.operator 的 noCover 判据取不到);设封面是覆盖性动作,判不出现状就不动手,"
             "一次点击都没发",
             close_modal=False,
         )
     if not before.get("no_cover"):
+        if context == "publish":
+            # 发布语境:这是一篇**还没发出去**的新笔记,不可能已经有自定义封面。读出
+            # "已是自定义"只说明这条判据在这个页面上不是我们以为的含义(或读到的根本不是
+            # 封面区那个 .operator)—— 两种解释与当场取证同等相容,判不出就不许乐观放行。
+            return _cover_error(
+                page, human,
+                "cover_state_unexpected_custom: 发布页读出「已是自定义封面」"
+                "(.operator 无 noCover),但这是一篇还没发出去的新笔记,不可能已有自定义封面"
+                "——要么 noCover 在发布页不是这个含义,要么读到的不是封面区那个 .operator,"
+                "两种解释与当场取证同等相容。判据在此语境下不可信,不敢把「跳过」当「已设好」,"
+                "一次点击都没发",
+                close_modal=False,
+                fingerprint_before=before.get("fingerprint"),
+            )
         logger.info("[note_components] 这篇已经是自定义封面(.operator 无 noCover),跳过改封面")
         return {"status": "skipped",
                 "reason": "cover_already_custom: 已经是自定义封面(不是平台自动首帧),"

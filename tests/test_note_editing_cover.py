@@ -334,9 +334,9 @@ def _fast_cover_windows(monkeypatch):
         monkeypatch.setattr(bnc, name, 0.4)
 
 
-def _apply(page, **_kw):
+def _apply(page, *, context="update", **_kw):
     human = _Human()
-    outcome = bnc.apply_cover_change(page, human, "/tmp/cover.png")
+    outcome = bnc.apply_cover_change(page, human, "/tmp/cover.png", context=context)
     return outcome, human
 
 
@@ -344,6 +344,98 @@ def _assert_no_forbidden_click(human):
     blob = " ".join(f"{r} {t}" for r, t in human.clicks)
     for word in _FORBIDDEN_TEXTS:
         assert word not in blob, f"点到了红线控件「{word}」:{human.clicks}"
+
+
+# ---------------- 发布语境(context="publish",0.24.16)----------------
+#
+# 同一条弹窗链,0.24.16 起发布页也走它(发布页原来那条内联链 30 天 43/43 全 error,
+# 白封面直接上线,已删)。**链路一字不差,只有开头那道现状判据的语义按语境分叉**:
+# 更新页的"已是自定义封面"是幂等命中(skipped 零点击),而发布页的笔记还没发出去,
+# 不可能已有自定义封面 —— 同一个读数在那里只说明判据不可信,必须 fail-loud。
+#
+# ⚠️ 本节全部是**离线假件**上的性质验证。发布页封面区的真实 DOM 在停发窗口取不到,
+# 假件复刻的是**更新页**的取证结构;发布页与它同构只是推断(同一个 SPA、同一个
+# .publish-page-content-cover 组件),首验留给恢复发布后的第一天。
+
+
+def test_publish_context_happy_path_is_the_same_chain():
+    """发布语境的成功路径与更新页**同一条链**:切 tab → 灌文件 → 确定 → 回读指纹。"""
+    page = CoverPage()
+    outcome, human = _apply(page, context="publish")
+
+    assert outcome["status"] == "done", outcome
+    assert page.chosen_files == ["/tmp/cover.png"]
+    assert page.upload_tab_active is True
+    assert page.modal_open is False
+    assert human.hovers, "没悬停缩略图,浮层根本不会出现"
+    _assert_no_forbidden_click(human)
+
+
+def test_publish_context_never_skips_on_already_custom():
+    """发布页读出「已是自定义封面」→ **error 弃发**,绝不是 skipped。
+
+    这是白封面事故的正面防线:新笔记不可能已有自定义封面,这个读数只说明 noCover 判据
+    在发布页不是我们以为的含义(或读到的不是那个 .operator)。判成 skipped 会让调用方
+    以为封面已就位而照常发布 —— 产出的正是素脸笔记。
+    """
+    page = CoverPage(no_cover=False, fingerprint="cdn/frame-0")
+    outcome, human = _apply(page, context="publish")
+
+    assert outcome["status"] == "error", outcome
+    assert "cover_state_unexpected_custom" in outcome["reason"]
+    assert human.clicks == [], "判不出就不动手,一次点击都不该发"
+    # 两种解释并列,不许把其中一种写成主叙述
+    assert "两种解释" in outcome["reason"]
+
+
+def test_update_context_still_skips_on_already_custom():
+    """同一读数在更新语境仍是幂等 skipped —— 语境分叉不许溢出到编辑路径。"""
+    page = CoverPage(no_cover=False, fingerprint="cdn/custom-0")
+    outcome, human = _apply(page, context="update")
+
+    assert outcome["status"] == "skipped", outcome
+    assert human.clicks == []
+
+
+def test_publish_context_unreadable_state_names_the_publish_page():
+    """发布语境读不出现状 → 仍是 cover_state_unreadable,但文案点名**发布页**。
+
+    页面名不是装饰:两条路径的处置完全相反(更新页失败不阻断其余组件,发布页失败整单
+    弃发),回执里点错页面会把排查引到另一条链上去。
+    """
+    page = CoverPage(state_unreadable=True)
+    outcome, human = _apply(page, context="publish")
+
+    assert outcome["status"] == "error"
+    assert "cover_state_unreadable" in outcome["reason"]
+    assert "发布页" in outcome["reason"] and "更新页" not in outcome["reason"]
+    assert human.clicks == []
+
+
+def test_publish_context_missing_section_hint_drops_the_image_note_guess():
+    """发布语境下封面区不在 → 提示里**不许**再猜"这篇多半不是视频笔记"。
+
+    本步只在视频任务上跑(调用方 sync_client 的 ``video_path and cover_path`` 闸),
+    那条解释在这里是不可能事件;照抄更新页的措辞等于把排查往一个已被排除的方向指。
+    """
+    page = CoverPage(section_absent=True)
+    outcome, _human = _apply(page, context="publish")
+
+    assert outcome["status"] == "error"
+    assert "cover_section_not_found" in outcome["reason"]
+    assert "发布页" in outcome["reason"]
+    assert "不是视频笔记」这条解释不适用" in outcome["reason"]
+
+
+def test_unknown_context_raises_instead_of_falling_back():
+    """context 写错 → **KeyError**,不许静默回落成"更新页"。
+
+    静默回落的代价是:发布路径拿到更新页的语义(已是自定义 → skipped 放行),白封面
+    原路复发,而回执一切正常。
+    """
+    page = CoverPage()
+    with pytest.raises(KeyError):
+        _apply(page, context="publlsh")
 
 
 # ---------------- 幂等:已有自定义封面 → skipped 零点击 ----------------

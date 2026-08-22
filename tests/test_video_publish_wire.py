@@ -445,19 +445,48 @@ def test_account_worker_video_job_passes_components(monkeypatch):
         "collection_id": "c1", "quoted_note_id": "n1", "activity_id": "a1"}
 
 
-# ---------------- 封面:路由与失败路径(骨架期,成功路径的选择器尚无 fixtures) ----------------
+# ---------------- 封面:原子化 + fail-loud(0.24.16)----------------
+#
+# 上线时的语义是"封面失败只告警、笔记照发退回平台首帧",配上一条从未成功过的内联链
+# (30 天 43/43 全 error),产出的是 43 篇白封面。老板 08-21 裁定「宁可不发,不发素脸」,
+# 故本节钉的是**相反**的性质:封面在场即原子 —— 设不上就一次发布都不点。
+#
+# 三条断言缺一不可:①弃发路径**真的**没到 step7(不是"少了一个回执字段"这种代理判据);
+# ②回执带得出内层码与现场取证(发布失败时 publish_once 不带 applied,这条 error 串是
+# 调用方唯一的现场);③**不传 cover 的发布一步都不多走**——整改不许溢出到它。
+
+
+def _cover_spy(result=None, *, raises=None):
+    """返回 (假件, 记录字典)。记 called/kwargs,供断言"调用真发生且带了 context"。
+
+    签名放宽收 ``**kw`` 与 ``_declaration_spy`` 同源:调用点带 ``context="publish"``,
+    锁死签名的假件会让 TypeError 被外层 except 吞成 status=error —— 那时用例照绿(它本来
+    就断言弃发),而封面步其实压根没跑,断言的性质与实现完全脱钩。
+    """
+    seen = {"called": False, "kwargs": None, "cover_path": None}
+
+    def _fake(page, human, cover_path, **kw):
+        seen["called"] = True
+        seen["cover_path"] = cover_path
+        seen["kwargs"] = kw
+        if raises is not None:
+            raise raises
+        return dict(result or {"status": "done", "cover_path": cover_path})
+
+    return _fake, seen
 
 
 def test_cover_step_runs_after_upload_and_before_components(monkeypatch):
-    """给了 cover:封面步骤跑在 step3v(转码完成)之后、三组件之前。
+    """给了 cover:封面步跑在 step3v(转码完成)之后、三组件之前,且**按发布语境**调用。
 
     时序不是随意的:封面 UI 在上传未完成时压根不可交互(与原创声明开关同源),
     而三组件之后紧接着就是发布门,封面必须赶在那之前设完。
+    ``context="publish"`` 是必须带的 —— 少了它,幂等判据会按更新页语义把"读出已是自定义
+    封面"判成 skipped 放行,那正是白封面的来路。
     """
     from app.browser import sync_client as sc
 
     holder = {}
-    seen = {}
 
     class _Fake(_FakeAtomicBase):
         def __init__(self, page, job_tag=None):
@@ -473,12 +502,13 @@ def test_cover_step_runs_after_upload_and_before_components(monkeypatch):
     monkeypatch.setattr(sc, "apply_components", lambda *a, **k: (
         holder["atomic"].calls.append("components"), {})[1])
 
-    def _fake_set_cover(page, human, cover_path):
-        seen["cover_path"] = cover_path
-        holder["atomic"].calls.append("cover")
-        return {"status": "done", "cover_path": cover_path}
+    fake, seen = _cover_spy()
 
-    monkeypatch.setattr(sc, "apply_video_cover", _fake_set_cover)
+    def _tracked(page, human, cover_path, **kw):
+        holder["atomic"].calls.append("cover")
+        return fake(page, human, cover_path, **kw)
+
+    monkeypatch.setattr(sc, "apply_cover_change", _tracked)
 
     client = sc.SyncClient(account_id=1, cookies=[])
     r = client.publish_note(
@@ -490,98 +520,138 @@ def test_cover_step_runs_after_upload_and_before_components(monkeypatch):
     calls = holder["atomic"].calls
     assert calls.index("step3v") < calls.index("cover") < calls.index("components")
     assert seen["cover_path"] == "/data/cover.jpg"
+    assert seen["kwargs"] == {"context": "publish"}, seen["kwargs"]
     assert r["components"]["cover"]["status"] == "done"
 
 
-def test_no_cover_means_cover_step_never_runs(monkeypatch):
-    """不传 cover:封面步骤一次都不碰(平台自动封面,行为与本功能上线前一致)。"""
-    from app.browser import sync_client as sc
+def test_no_cover_publish_is_unchanged_call_for_call(patched_sync_client, monkeypatch):
+    """不传 cover:封面步一次都不碰,**调用序与回执键集逐项钉死**(整改不许溢出到它)。
 
-    holder = {}
-
-    class _Fake(_FakeAtomicBase):
-        def __init__(self, page, job_tag=None):
-            super().__init__(page, job_tag)
-            holder["atomic"] = self
-
-    monkeypatch.setattr(sc, "XHSPublishAtomicTasks", _Fake)
-    monkeypatch.setattr(sc, "SyncHumanActions", lambda page, **k: object())
-    monkeypatch.setattr(sc, "apply_original_declaration",
-                        lambda page, human, **kw: {"status": "done"})
+    这条是本次整改的边界闸:白封面事故只发生在"传了 cover"的任务上,没传 cover 的发布
+    从来都是对的,一个字节都不该动。
+    """
+    sc, holder = patched_sync_client
 
     def _boom(*a, **k):
-        raise AssertionError("没传 cover 就不该碰封面步骤")
+        raise AssertionError("没传 cover 就不该碰封面步")
 
-    monkeypatch.setattr(sc, "apply_video_cover", _boom)
+    monkeypatch.setattr(sc, "apply_cover_change", _boom)
 
     client = sc.SyncClient(account_id=1, cookies=[])
-    r = client.publish_note("标题", "正文", [], None, None, video_path="/data/a.mp4")
+    r = client.publish_note("标题", "正文", [], ["#心理"], None, video_path="/data/a.mp4")
+
     assert r["success"] is True
-    assert "cover" not in r.get("components", {})
+    assert holder["atomic"].calls == [
+        "step1", "step2v:/data/a.mp4", "step3v", "interactable",
+        "step5", "step6", "submit_gate", "step7",
+    ]
+    assert set(r) == {
+        "success", "note_url", "note_id", "components",
+        "topics_applied", "topics_failed", "mentions_applied", "mentions_failed",
+    }
+    assert "cover" not in r["components"]
 
 
-def test_cover_failure_does_not_block_publish(monkeypatch):
-    """封面设置失败 → 照发不误,失败只回显(与三组件同语义,退回平台自动封面)。"""
-    from app.browser import sync_client as sc
+def test_cover_failure_aborts_the_whole_publish_without_clicking(patched_sync_client,
+                                                                 monkeypatch):
+    """封面步 error → **整单弃发**:step7 一次都没到,发布门也没走。
 
-    holder = {}
-
-    class _Fake(_FakeAtomicBase):
-        def __init__(self, page, job_tag=None):
-            super().__init__(page, job_tag)
-            holder["atomic"] = self
-
-    monkeypatch.setattr(sc, "XHSPublishAtomicTasks", _Fake)
-    monkeypatch.setattr(sc, "SyncHumanActions", lambda page, **k: object())
-    monkeypatch.setattr(sc, "apply_original_declaration",
-                        lambda page, human, **kw: {"status": "done"})
-    # 签名放宽同上:调用点包在 try/except 里,锁死签名的假件会把 TypeError 吞成
-    # status=error,用例照绿而封面步其实没跑。今天签名是对的,放宽是为了它以后长参数时
-    # 仍然会**红**而不是悄悄退化。
-    monkeypatch.setattr(sc, "apply_video_cover", lambda p, h, c, **k: {
+    断言直接钉"没点发布"这件事本身(``"step7" not in calls``),不拿"回执里没有 note_url"
+    这种代理判据代替 —— 代理判据在实现换个写法时会静默失真。
+    """
+    sc, holder = patched_sync_client
+    fake, seen = _cover_spy({
         "status": "error",
-        "reason": "cover_entry_not_found: 页面上没有「设置封面」入口",
-        "observed": {"cover_section_text": ""},
+        "reason": "cover_entry_not_found: 悬停缩略图后仍没找到「修改封面」",
+        "observed": {"cover_section_present": True, "imgs_in_cover": 3},
     })
+    monkeypatch.setattr(sc, "apply_cover_change", fake)
 
     client = sc.SyncClient(account_id=1, cookies=[])
     r = client.publish_note("标题", "正文", [], None, None,
                             video_path="/data/a.mp4", cover_path="/data/cover.jpg")
 
-    assert r["success"] is True, "封面失败绝不能阻断发布"
-    assert "step7" in holder["atomic"].calls
-    assert r["components"]["cover"]["status"] == "error"
-    assert "cover_entry_not_found" in r["components"]["cover"]["reason"]
+    assert seen["called"] is True, "封面步压根没跑,这条用例证明不了任何东西"
+    assert r["success"] is False
+    assert r["error"].startswith("cover_failed_publish_aborted: ")
+    calls = holder["atomic"].calls
+    assert "step7" not in calls, f"弃发路径居然点了发布: {calls}"
+    assert "submit_gate" not in calls, f"弃发路径还去走了发布门: {calls}"
 
 
-def test_cover_exception_is_contained(monkeypatch):
-    """封面步骤抛异常同样不阻断发布(辅助步的异常绝不掀翻整篇笔记)。"""
-    from app.browser import sync_client as sc
+def test_cover_abort_error_carries_inner_code_and_forensics(patched_sync_client,
+                                                            monkeypatch):
+    """弃发回执必须带**内层码 + 当场取证**:它是调用方唯一拿得到的现场。
 
-    holder = {}
-
-    class _Fake(_FakeAtomicBase):
-        def __init__(self, page, job_tag=None):
-            super().__init__(page, job_tag)
-            holder["atomic"] = self
-
-    monkeypatch.setattr(sc, "XHSPublishAtomicTasks", _Fake)
-    monkeypatch.setattr(sc, "SyncHumanActions", lambda page, **k: object())
-    monkeypatch.setattr(sc, "apply_original_declaration",
-                        lambda page, human, **kw: {"status": "done"})
-
-    def _raise(*a, **k):
-        raise RuntimeError("封面弹窗炸了")
-
-    monkeypatch.setattr(sc, "apply_video_cover", _raise)
+    发布失败时 ``publish_once`` 不带 applied(``applied=None if not success``),封面步的
+    observed 没有第二条出路。外层码只回答"笔记没发出去",**该怎么办由内层码决定**。
+    封面区 HTML 带上但按 ``_COVER_ABORT_HTML_CHARS`` 硬截断(它要长期躺在 job.error 里)。
+    """
+    sc, _holder = patched_sync_client
+    fake, _seen = _cover_spy({
+        "status": "error",
+        "reason": "cover_state_unreadable: 发布页的封面区在,但读不出当前是不是平台首帧",
+        "observed": {
+            "cover_section_present": True, "cover_section_text": "设置封面 PK封面",
+            "imgs_in_cover": 3, "file_inputs_in_cover": 0,
+            "file_inputs_in_page": 1, "image_inputs_in_page": 0,
+            "cover_section_html": "<div class='publish-page-content-cover'>" + "x" * 9000,
+        },
+    })
+    monkeypatch.setattr(sc, "apply_cover_change", fake)
 
     client = sc.SyncClient(account_id=1, cookies=[])
     r = client.publish_note("标题", "正文", [], None, None,
                             video_path="/data/a.mp4", cover_path="/data/cover.jpg")
 
-    assert r["success"] is True
-    assert r["components"]["cover"]["status"] == "error"
-    assert "封面弹窗炸了" in r["components"]["cover"]["reason"]
+    err = r["error"]
+    assert "cover_state_unreadable" in err, "内层码丢了,调用方只知道失败不知道该干什么"
+    assert "笔记没有发出去" in err
+    assert "'imgs_in_cover': 3" in err and "'file_inputs_in_cover': 0" in err
+    html = err.split("封面区 HTML(截断 ")[1]
+    assert html.startswith(f"{sc._COVER_ABORT_HTML_CHARS} 字):"
+                           "<div class='publish-page-content-cover'>")
+    assert len(err) < 2000, f"取证串失控到 {len(err)} 字,会把 job.error 撑爆"
+
+
+def test_cover_exception_aborts_publish_too(patched_sync_client, monkeypatch):
+    """封面步抛异常同样整单弃发,并把 ``cover_exception`` 原样带进回执。
+
+    异常与 error 在这里是**同一档**:两者都意味着封面没设上,而"没设上还照发"正是
+    被推翻的那条老语义。
+    """
+    sc, holder = patched_sync_client
+    fake, _seen = _cover_spy(raises=RuntimeError("封面弹窗炸了"))
+    monkeypatch.setattr(sc, "apply_cover_change", fake)
+
+    client = sc.SyncClient(account_id=1, cookies=[])
+    r = client.publish_note("标题", "正文", [], None, None,
+                            video_path="/data/a.mp4", cover_path="/data/cover.jpg")
+
+    assert r["success"] is False
+    assert r["error"].startswith("cover_failed_publish_aborted: ")
+    assert "cover_exception: 封面弹窗炸了" in r["error"]
+    assert "step7" not in holder["atomic"].calls
+
+
+def test_only_done_passes_the_cover_gate(patched_sync_client, monkeypatch):
+    """**只有 done 才放行**:``skipped`` 这种"看着不像失败"的状态一样弃发。
+
+    发布语境下 skipped 不该出现(新笔记不可能已有自定义封面,apply_cover_change 自己会
+    判成 error)。它真出现就说明判据在这个页面上不成立 —— 那更不能发。闸写成"!= done"
+    而不是"== error",差别正在这里:后者会把没见过的状态默认放行。
+    """
+    sc, holder = patched_sync_client
+    fake, _seen = _cover_spy({"status": "skipped", "reason": "cover_already_custom: …"})
+    monkeypatch.setattr(sc, "apply_cover_change", fake)
+
+    client = sc.SyncClient(account_id=1, cookies=[])
+    r = client.publish_note("标题", "正文", [], None, None,
+                            video_path="/data/a.mp4", cover_path="/data/cover.jpg")
+
+    assert r["success"] is False
+    assert "cover_already_custom" in r["error"]
+    assert "step7" not in holder["atomic"].calls
 
 
 def test_cover_path_threaded_from_both_execution_paths(monkeypatch):
