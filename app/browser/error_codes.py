@@ -152,19 +152,52 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     "quote_card_not_unique_by_title": _e("弹窗里同标题候选卡多张,按标题无法确定唯一目标"),
 
     # --- 封面(cover) -----------------------------------------------------------
+    "cover_failed_publish_aborted": _e(
+        "发布任务里封面没设上,整单弃发——**一次「发布」都没点,这篇笔记没有发出去**",
+        "investigating", "provisional",
+        note="0.24.16 新增(老板 08-21 裁定「宁可不发,不发素脸」)。**本码只回答一件事:"
+             "笔记没发出去**;该怎么办由 reason 里内插的**内层封面码**决定,拿那个码"
+             "(cover_entry_not_found / cover_state_unreadable / …)回本表再查一次。"
+             "⚠️ **别照着「失败就重发」的惯性无脑重发**:发布任务本身已按常规退避自动重试过"
+             "(约 2/10/30 分钟三次),你看到 failed 时重试额度已经用光,再发一遍就是又一轮"
+             "真号会话 + 视频重传。发布页的封面链**尚无真号实证**(0.24.16 首发,取证留给"
+             "恢复发布后第一天),所以本码的成因分布完全未知,先把回执里的 observed"
+             "(尤其 cover_section_html)反馈回来。"
+             "已知安全的绕行是两步:**先不带 cover 发**(不传 cover 的发布路径一步都没改),"
+             "笔记发出去之后再走 POST /api/accounts/{account_id}/note-components 的 cover "
+             "给它换封面——那条更新页链有连续生产绿单。代价是笔记会先以平台首帧公开一小会儿。",
+    ),
     "cover_exception": _e(
         "封面设置步抛异常中断",
-        "retry_via_update_page", "high",
-        note="发布路径上 3/3 失败,同一动作在更新页 3/3 成功(债务台账 #4)。"
-             "发布路径的根治没做,绕行是先发布再去更新页设封面。",
+        "investigating", "provisional",
+        note="⚠️ **0.24.16 起裁决从 retry_via_update_page/high 降为 investigating/provisional,"
+             "不是有人顺手改的**:旧裁决的依据是「发布路径 3/3 失败、同一动作在更新页 3/3 成功」"
+             "(债务台账 #4),而支撑那个分裂的**发布页内联链已在 0.24.16 删除**——两条路径现在"
+             "跑的是同一条弹窗链,「发布路径坏、更新页通」这个前提不再存在,旧证据不再描述任何"
+             "活着的代码。新前提下本码只说明弹窗链抛了异常,成因未知。"
+             "发射位置也变了:发布路径上它**不再单独出现**,会被包进 "
+             "cover_failed_publish_aborted 一起报(整单弃发);单独看到它 = 更新页编辑链的"
+             "封面那一格抛异常,失败只影响封面,笔记其余部分照常提交。",
     ),
     "cover_section_not_found": _e("页面上找不到封面区"),
-    "cover_upload_entry_not_found": _e("封面区里既没有 file input 也没有可点的上传位"),
     "cover_file_input_not_found": _e("点了上传位(或切到上传 tab)仍没等到 file input"),
     "cover_set_input_failed": _e("往封面 file input 灌图片文件失败"),
     "cover_preview_unchanged": _e("灌了封面图但封面区预览没有变化"),
     "cover_state_unreadable": _e("封面区在,但读不出当前封面是不是平台自动首帧"),
     "cover_already_custom": _e("当前已是自定义封面(不是平台自动首帧),不覆盖"),
+    "cover_state_unexpected_custom": _e(
+        "**发布页**读出「已是自定义封面」,但这是一篇还没发出去的新笔记,不可能已有自定义封面",
+        "investigating", "provisional",
+        note="0.24.16 新增,只在发布语境发射。它报的是**判据本身不可信**,不是笔记状态:"
+             "同一个读数在更新页是幂等命中(cover_already_custom,零点击跳过),在发布页"
+             "则说明 noCover 在这个页面上不是我们以为的含义,或者读到的根本不是封面区那个 "
+             ".operator。**刻意不判 skipped**:放行的话调用方会以为封面已就位而照常发布,"
+             "产出的正是这次整改要消灭的白封面。"
+             "两种解释——「发布页结构本就不同」与「某个瞬时态(如平台正在生成推荐封面)」"
+             "——目前**没有证据把它们分开**,所以既别据此判定发布页永远设不了封面,也别无界"
+             "重跑。撞到它请把回执 observed 里的 cover_section_html 反馈回来:发布页封面区的"
+             "真实结构至今没取证过,那段 HTML 就是钉死它的凭据。",
+    ),
     "cover_entry_not_found": _e("悬停缩略图后仍找不到封面编辑入口"),
     "cover_entry_unreadable": _e("读取封面编辑入口时抛异常"),
     "cover_entry_text_mismatch": _e("封面编辑入口的文案与预期不符,疑似认错了元素"),

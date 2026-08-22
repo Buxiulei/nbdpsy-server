@@ -344,7 +344,11 @@ def test_verdict_codes_carry_the_decisions():
         "quote_card_select_not_applied": ("investigating", "provisional"),
         "quote_candidates_unavailable": ("retry", "provisional"),
         "quoted_note_not_in_candidates_after_scroll": ("change_target", "high"),
-        "cover_exception": ("retry_via_update_page", "high"),
+        # cover_exception 原为 ("retry_via_update_page", "high"),0.24.16 降为保守回落:
+        # 那条裁决的依据是「发布路径坏、更新页通」,而支撑它的**发布页内联链已删**
+        # (两条路径改走同一条弹窗链),证据不再描述任何活着的代码。这一改是**跟着事实
+        # 走**,不是这条测试要防的"顺手优化"——真要防的是在没有新证据时把它调回 high。
+        "cover_exception": ("investigating", "provisional"),
         "ambiguous_title": ("manual", "high"),
         "profile_not_loaded": ("manual", "high"),
     }
