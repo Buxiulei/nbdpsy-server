@@ -403,6 +403,35 @@ class Settings(BaseSettings):
     # 51 次/时(红线 10 倍)。运营配额闸限的是并发未终态数,限不住速率,故加此帽。
     ACCOUNT_HOURLY_OPERATOR_SESSION_CAP: int = 12
 
+    # ── 运维告警出声(ops_notify + 哨兵)──
+    # 内部告警端点(主后端持有服务号 access_token,本服务只当哑管道,**绝不自建推送**)。
+    # 三键任一为空 = 推送关闭,哨兵只写 events.jsonl 与日志 —— 开发/测试环境本就不该外发。
+    NBDPSY_WECHAT_NOTIFY_URL: str = ""
+    NBDPSY_WECHAT_NOTIFY_SOURCE: str = ""
+    NBDPSY_WECHAT_NOTIFY_SECRET: str = ""
+    # 事故台账(NBDpsy 秘书状态层,只追加;跨仓绝对路径,写不进去只 warning 不影响主流程)
+    OPS_EVENTS_PATH: str = "/home/roots/NBDpsy/docs/secretary/state/events.jsonl"
+    # 哨兵巡检周期(秒,0=关闭)。**住 api 进程**:worker 是被监控者,自己证明不了自己活着。
+    # 它同时是「连续两轮才出声」的节拍:120s × 2 = 4 分钟确认期,真僵死等得起,
+    # 派发的秒级空窗撑不到第二轮。
+    QUEUE_SENTINEL_INTERVAL: int = 120
+    # 队列僵死阈值(秒):queued 行等待超过此值、且**派发层解释不了**这次等待 → 判僵死。
+    # 2026-08-22 事故里派发循环停了 56 分钟,20 单零认领;600s 足够躲开正常排队的抖动。
+    # ⚠️ 它管不了「worker 死后留下的僵尸在跑行永远提供解释」那一族 —— 那由哨兵的
+    # zombie_running 独立检查兜(判据取 browser_jobs 心跳与子进程寿命上界,不吃本字段)。
+    QUEUE_STALL_AFTER_S: int = 600
+    # 素脸阈值(秒):视频笔记发布完成超此时长仍无「封面真挂上」的凭据 → 判素脸。
+    # 给的是补救单跑完的余量(改封面走更新页,一次会话几分钟,再算上排队)。
+    BARE_COVER_AFTER_S: int = 1800
+    # 素脸回看窗口(秒):只查这段时间内发布的笔记。**不是省算力,是限噪音** —— 没人处理的
+    # 老素脸每次 api 重启都再喊一遍,喊到最后就没人听了(内存态去重活不过重启)。
+    BARE_COVER_LOOKBACK_S: int = 604800
+    # 单轮素脸推送条数上限:超过就合并成一条"素脸 N 篇"(events 仍逐篇留全量)。
+    # 实测依据(2026-08-22 一致快照):历史带封面视频发布 43 篇,**发布侧回执 43/43 全 error**,
+    # 近 7 天 18 篇候选全靠事后补救单救回 —— 也就是说封面此刻完全悬在补救那条路上。
+    # 它一断,同一周期内就是十几条同时炸;把老板微信刷屏的告警等于没有告警。
+    BARE_COVER_MAX_ALERTS_PER_CYCLE: int = 3
+
     # 发布笔记默认 @ 哪几个账号(逗号分隔昵称)。三薯是小红书官方运营号,@ 它们蹭官方流量
     # (老板直令:所有笔记默认带上)。调用方可在 POST /api/publish-jobs 用 mentions 覆盖,
     # 显式传 [] 则这篇不 @ 任何人。改这里只影响**之后**新建的任务:默认值在建 job 那一刻
