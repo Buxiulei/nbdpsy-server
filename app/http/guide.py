@@ -265,6 +265,20 @@ CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 
 CHANGELOG_ENTRIES = [
     {
+        "date": "2026-08-23",
+        "title": "素脸自动降级:确认素脸的视频笔记会被自动排队转仅自己可见",
+        "kind": "feature",
+        "endpoints": [],
+        "summary": "整改 F 上线。素脸哨兵确认某篇已发布视频笔记真素脸(30 分钟宽限后仍无"
+                   "封面凭据、note_id 可核对)时,除告警外**自动排队一条转仅自己可见**的"
+                   "可见性任务(走 note-visibility-changes 既有链路,回读确认)。对调用方"
+                   "的影响:①你们发布的笔记可能在素脸确认后被系统转私密——修好封面"
+                   "(note-components 带 cover)后**需人工转回公开**,恢复告警里会提醒;"
+                   "②note-visibility-changes 台账里会出现 operator_id=0 的系统行,别当"
+                   "成人工操作;③总开关 AUTO_PRIVATE_ON_BARE_COVER,停手找运维不用发版。"
+                   "告警推送侧同版修了微信模板槽契约(keyword3=时间槽),对调用方无感。",
+    },
+    {
         "date": "2026-08-22",
         "title": "队列僵死+素脸哨兵上线:服务端自己出声,调用方契约不变",
         "kind": "feature",
