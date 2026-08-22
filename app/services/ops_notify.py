@@ -21,6 +21,7 @@ journal 里一行痕迹都没有,靠发布失败才暴露;而 egress_guard 那�
 import hashlib
 import hmac
 import json
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +34,18 @@ from app.core.config import settings
 # 微信模板字段实测长度上限:keyword 每格 20 字,remark 30 字(超了端点不报错,是**静默截断**)
 FIELD_MAX = 20
 REMARK_MAX = 30
+# 模板的六个槽,**一个都不能少**:端点严格反序列化,缺一个直接 400
+# `missing field keywordN`(2026-08-22 真发单变量实测)。clamp_fields 只截长不补缺,
+# 所以"少给一个槽"这种错在发出去之前没有任何人拦得住 —— 故有下面那道 compose。
+FIELD_KEYS = ("first", "keyword1", "keyword2", "keyword3", "keyword4", "remark")
+# ⚠️ **keyword3 是时间槽**:端点把它映到微信模板的 time6,格式不对回 47003
+# "data.time6.value invalid" → 502 all_delivery_failed。同日三发实测:
+# "链路验收" 连败两发,"2026-08-22 17:10" 一发即 200 delivered=1。
+# 换句话说,往这个槽里放文案 = 那条告警的微信腿静默死(events 腿照常,更难发现)。
+TIME_SLOT_KEY = "keyword3"
+TIME_SLOT_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+# 槽缺值时的占位:空串没验过会不会也触发 47003/400,给个明确的字面值最稳
+_SLOT_PLACEHOLDER = "无"
 # 推送 HTTP 超时(秒):告警是旁路,不值得为它卡住哨兵循环
 _TIMEOUT_S = 10
 # events.jsonl 的 actor 标识(秘书状态层按它认哪条线写的)
@@ -49,6 +62,64 @@ def clamp(text, cap: int) -> str:
     """
     s = "" if text is None else str(text)
     return s if len(s) <= cap else s[: cap - 1] + "…"
+
+
+def slot_time(value: datetime | None = None) -> str:
+    """北京时间 ``YYYY-MM-DD HH:MM`` —— ``keyword3``(time6 槽)唯一合法的形状。
+
+    传 naive UTC 时刻(库里的时间都是这个口径)会被换算成北京时间;不传取此刻。
+    """
+    if value is None:
+        return datetime.now(_TZ_BEIJING).strftime("%Y-%m-%d %H:%M")
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(_TZ_BEIJING).strftime("%Y-%m-%d %H:%M")
+
+
+def compose_fields(
+    *, first: str, keyword1: str, keyword2: str, when, keyword4: str, remark: str
+) -> dict:
+    """构造六槽齐全、``keyword3`` 恒为时间的 fields。**所有告警路径只准走这里。**
+
+    存在的理由是把两类"发出去才知道"的错挡在编译期一侧:①少给一个槽 → 400;
+    ②``keyword3`` 放文案 → 47003 静默死。两者都不会在本地测出来,只会在真发时暴露,
+    而告警恰恰是那种"平时不发、要发的时候必须成"的东西。
+
+    ``when``:该告警的代表时刻(naive UTC 或 datetime;``None`` = 此刻)。语义由调用方
+    按告警类型定 —— 新事故给事发/首检时刻,恢复给恢复时刻,素脸给那篇的发布时刻。
+    """
+    return {
+        "first": first,
+        "keyword1": keyword1,
+        "keyword2": keyword2,
+        TIME_SLOT_KEY: slot_time(when),
+        "keyword4": keyword4,
+        "remark": remark,
+    }
+
+
+def _ensure_slots(fields: dict, event_type: str) -> dict:
+    """发送前最后一道:补齐缺的槽、修掉不合法的时间槽,**并大声记 ERROR**。
+
+    为什么是"修"不是"拒发":修完那条告警至少还能到人,拒发就只剩没人读的 events 腿
+    (DEBT #54 的老病)。**修本身是 bug 的证据**,所以日志按 ERROR 记、结构牙在 CI 里
+    盯着 —— 真出现"被修过"的告警,说明有条路径绕开了 compose_fields。
+    """
+    fixed = dict(fields or {})
+    missing = [k for k in FIELD_KEYS if not str(fixed.get(k) or "").strip()]
+    for key in missing:
+        fixed[key] = _SLOT_PLACEHOLDER
+    slot = str(fixed.get(TIME_SLOT_KEY) or "")
+    bad_slot = not TIME_SLOT_RE.match(slot)
+    if bad_slot:
+        fixed[TIME_SLOT_KEY] = slot_time()
+    if missing or bad_slot:
+        logger.error(
+            f"[ops_notify] 告警字段不合契约已就地修补(有路径绕开了 compose_fields):"
+            f"event_type={event_type} 缺槽={missing} 时间槽非法={bad_slot!r}"
+        )
+    # 槽是固定六个:多出来的键一律丢掉(端点严格反序列化,多一个也可能 400)
+    return {k: fixed[k] for k in FIELD_KEYS}
 
 
 def clamp_fields(fields: dict) -> dict:
@@ -118,7 +189,7 @@ def notify(event_type: str, dedupe_key: str, fields: dict) -> dict:
             "event_type": event_type,
             "audience": ["tag:ops_alerts"],
             "dedupe_key": dedupe_key,
-            "fields": clamp_fields(fields),
+            "fields": clamp_fields(_ensure_slots(fields, event_type)),
         },
         ensure_ascii=False,
     )

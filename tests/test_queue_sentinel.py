@@ -78,10 +78,13 @@ async def test_stalled_queue_triggers_one_alert(db_factory, notifier):
     a = notifier.alerts[0]
     assert a["event_type"] == "xhs.queue_stall"
     assert a["dedupe_key"].startswith("xhs.queue_stall:")
-    # ⛔ 告警里写账号名称不写编号
-    assert "NBDpsy聊心理" in a["fields"]["keyword3"]
+    # ⛔ 告警里写账号名称不写编号(账号行在 keyword4——keyword3 是端点的时间槽)
+    assert "NBDpsy聊心理" in a["fields"]["keyword4"]
     # 判据纪律:原因未知就写未知,不替人押一个可能性
     assert "未知" in a["fields"]["remark"]
+    # keyword3 恒为北京时间(端点映 time6,放文案会 47003 静默死)
+    import re as _re
+    assert _re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$", a["fields"]["keyword3"])
 
 
 async def test_persistent_stall_does_not_realert(db_factory, notifier):
@@ -538,9 +541,8 @@ async def test_long_field_degrades_to_count_not_truncated_name(db_factory, notif
     await s.check_queue_stall()
 
     fields = notifier.alerts[0]["fields"]
-    assert fields["keyword3"] == "涉及:2 个号"
-    assert fields["keyword4"] == "类型:2 类"      # 两个 kind 名字拼起来远超 20 字
-    assert len(fields["keyword3"]) <= 20 and len(fields["keyword4"]) <= 20
+    assert fields["keyword4"] == "涉及:2 个号"    # 账号行挪到 keyword4(keyword3 归时间槽)
+    assert len(fields["keyword4"]) <= 20
 
 
 # ---------------- P0:僵尸在跑行(worker 死了,而"解释"还活着)----------------
@@ -863,3 +865,299 @@ async def test_single_bare_alert_account_name_not_truncated(db_factory, notifier
     kw1 = notifier.alerts[0]["fields"]["keyword1"]
     assert "…" not in kw1 and not kw1.startswith("账号:NBDpsy-非常长")
     assert kw1 == "账号:1 个号"      # 名字本身也超格 → 只能降级成计数,但绝不给半个名字
+
+
+# ---------------- 修一:告警槽契约(结构牙,拦未来新增路径)----------------
+
+
+async def _drive_every_alert_path(db_factory) -> list[dict]:
+    """把**所有**告警路径各跑一遍,收集真实发出去的 fields。
+
+    结构牙的价值全在"遍历"这两个字:逐条硬编码会漏掉将来新加的路径,而漏掉的那条
+    恰恰是没人验过的那条。这里按事件族断言覆盖数,新增族不接进来就会被下面那条
+    覆盖断言逼着接。
+    """
+    from app.services import queue_sentinel as qs
+
+    notifier = FakeNotifier()
+    s = _sentinel(db_factory, notifier, stall_after=600, bare_cover_after=1800,
+                  max_alerts_per_cycle=3, auto_private=False)
+
+    # ① 队列僵死 + ② 恢复
+    await _add(db_factory, _account(), _queued(job_id="j1", minutes_ago=30, operator_id=0))
+    await s.check_queue_stall()
+    await s.check_queue_stall()
+    async with db_factory() as session:
+        job = await session.get(BrowserJob, "j1")
+        job.status = "running"
+        job.heartbeat_at = datetime.utcnow()
+        await session.commit()
+    await s.check_queue_stall()
+
+    # ③ 僵尸行 + ④ 恢复
+    await _add(db_factory, _running(job_id="z1", heartbeat_minutes_ago=30))
+    await s.check_zombie_running()
+    async with db_factory() as session:
+        job = await session.get(BrowserJob, "z1")
+        job.status = "queued"
+        await session.commit()
+    await s.check_zombie_running()
+
+    # ⑤ 素脸单篇 + ⑥ 恢复
+    await _add(db_factory, _video_job(job_id=1, note_id="note-1",
+                                      cover_receipt={"status": "error"}))
+    await s.check_bare_cover()
+    await _add(db_factory, _cover_fix(job_id="fix1", note_id="note-1", applied=True))
+    await s.check_bare_cover()
+
+    # ⑦ 素脸合并 + ⑧ 合并恢复(一轮五篇超上限 3)
+    objs = []
+    for i in range(2, 8):
+        objs.append(_video_job(job_id=i, note_id=f"note-{i}", cover_receipt={"status": "error"}))
+    await _add(db_factory, *objs)
+    await s.check_bare_cover()
+    fixes = [_cover_fix(job_id=f"fix{i}", note_id=f"note-{i}", applied=True) for i in range(2, 8)]
+    await _add(db_factory, *fixes)
+    await s.check_bare_cover()
+
+    # ⑨ 转私密失败
+    await _add(db_factory,
+               _video_job(job_id=99, note_id="note-99", cover_receipt={"status": "error"}),
+               _visibility_job(job_id="vis99", note_id="note-99", status="error"))
+    await s.check_bare_cover()
+
+    families = {a["event_type"] for a in notifier.alerts}
+    assert families == {qs.EVENT_QUEUE_STALL, qs.EVENT_ZOMBIE_RUNNING,
+                        qs.EVENT_BARE_COVER, qs.EVENT_AUTO_PRIVATE_FAILED}, (
+        f"有告警族没被这条结构牙覆盖到:{families}"
+    )
+    return [a["fields"] for a in notifier.alerts]
+
+
+async def test_every_alert_path_fills_all_six_slots(db_factory):
+    """**结构牙①**:每条告警路径都必须给满六个槽。
+
+    端点严格反序列化,缺一个直接 400 `missing field keywordN`,而 clamp_fields 只截长
+    不补缺 —— 少给一个槽这种错在本地一点征兆都没有,只会在真发那一刻炸。
+    """
+    from app.services.ops_notify import FIELD_KEYS
+
+    for fields in await _drive_every_alert_path(db_factory):
+        missing = [k for k in FIELD_KEYS if not str(fields.get(k) or "").strip()]
+        assert not missing, f"告警缺槽 {missing}: {fields}"
+        assert set(fields) == set(FIELD_KEYS), f"槽名不对: {sorted(fields)}"
+
+
+async def test_every_alert_path_puts_beijing_time_in_keyword3(db_factory):
+    """**结构牙②**:keyword3 恒为 `YYYY-MM-DD HH:MM`(端点映微信模板 time6)。
+
+    2026-08-22 真发实测:keyword3="链路验收" → 47003 data.time6.value invalid → 502
+    连败两发;换成 "2026-08-22 17:10" 一发 200。放文案进这个槽 = 那条告警的微信腿
+    静默死(events 腿照常写,所以更难发现)。
+    """
+    from app.services.ops_notify import TIME_SLOT_RE
+
+    for fields in await _drive_every_alert_path(db_factory):
+        assert TIME_SLOT_RE.match(fields["keyword3"]), f"keyword3 不是时间槽: {fields}"
+
+
+# ---------------- 修二:整改 F 自动转私密 ----------------
+
+
+def _visibility_job(job_id="vis1", note_id="note-abc", status="queued", target=1,
+                    minutes_ago=1):
+    """一条转私密任务台账行(幂等真源就是这张表)。"""
+    now = datetime.utcnow()
+    return BrowserJob(
+        id=job_id, kind="note_visibility", account_id=1, operator_id=0,
+        payload=json.dumps({"note_id": note_id, "target_privacy": target, "title": "t"}),
+        status=status, created_at=now - timedelta(minutes=minutes_ago),
+        updated_at=now - timedelta(minutes=minutes_ago),
+    )
+
+
+class _StarterSpy:
+    """假的 note_visibility.start_change(真件是同步 sqlite 写,单测绝不真调)。"""
+
+    def __init__(self, boom=False):
+        self.calls = []
+        self.boom = boom
+
+    def __call__(self, account_id, note_id, title, target_privacy, operator_id):
+        if self.boom:
+            raise RuntimeError("enqueue 挂了")
+        self.calls.append({"account_id": account_id, "note_id": note_id, "title": title,
+                           "target_privacy": target_privacy, "operator_id": operator_id})
+        return f"vis-{len(self.calls)}"
+
+
+async def test_confirmed_bare_cover_queues_auto_private(db_factory, notifier):
+    """**F 的牙**:确认真素脸 → 转私密任务入队 + 告警文案说「已排队转仅自己可见」。"""
+    starter = _StarterSpy()
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800,
+                  auto_private=True, visibility_starter=starter)
+
+    res = await s.check_bare_cover()
+
+    assert res["auto_privated"] == 1
+    assert len(starter.calls) == 1
+    call = starter.calls[0]
+    assert call["note_id"] == "note-abc" and call["target_privacy"] == 1
+    assert call["account_id"] == 1 and call["operator_id"] == 0
+    # 文案:说排队不说已转(这一刻任务还在队列里,说"已转"是把行动当效果宣布)
+    a = notifier.alerts[0]
+    assert a["fields"]["keyword2"] == "已排队转仅自己可见"
+    assert "人工转回公开" in a["fields"]["remark"]
+    assert "已自动排队转为仅自己可见" in a["subject"]
+
+
+async def test_auto_private_skipped_when_disabled(db_factory, notifier):
+    """开关关掉就只告警不动线上可见性(它会改内容可见性,要能不发版停手)。"""
+    starter = _StarterSpy()
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800,
+                  auto_private=False, visibility_starter=starter)
+
+    res = await s.check_bare_cover()
+
+    assert res["auto_privated"] == 0 and starter.calls == []
+    assert len(notifier.alerts) == 1                      # 告警照旧
+    assert notifier.alerts[0]["fields"]["remark"] == "去后台给这篇补封面"
+
+
+async def test_uncheckable_note_is_never_auto_privated(db_factory, notifier):
+    """note_id 缺失(无法核对)**绝不转私密**:转私密要 note_id,且查不到≠没封面。"""
+    starter = _StarterSpy()
+    await _add(db_factory, _account(), _video_job(job_id=57, note_id="", cover_receipt=None))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800,
+                  auto_private=True, visibility_starter=starter)
+
+    res = await s.check_bare_cover()
+
+    assert res["auto_privated"] == 0 and starter.calls == []
+    assert notifier.alerts[0]["fields"]["first"] == "笔记封面无法核对"
+
+
+async def test_auto_private_is_idempotent_across_restarts(db_factory, notifier):
+    """**幂等靠台账不靠内存**:已有转私密行的笔记不再入队——新建的哨兵(=重启)也不会。"""
+    starter = _StarterSpy()
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}),
+               _visibility_job(note_id="note-abc", status="queued"))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800,
+                  auto_private=True, visibility_starter=starter)
+
+    assert (await s.check_bare_cover())["auto_privated"] == 0
+
+    fresh = _sentinel(db_factory, FakeNotifier(), bare_cover_after=1800,
+                      auto_private=True, visibility_starter=starter)   # 模拟 api 重启
+    assert (await fresh.check_bare_cover())["auto_privated"] == 0
+    assert starter.calls == []
+
+
+async def test_already_private_note_is_not_requeued(db_factory, notifier):
+    """台账已标 permission_code=1 的笔记不重排:省一次 camoufox(风控红线 4 次/小时)。"""
+    from app.models.published_note import PublishedNote
+
+    starter = _StarterSpy()
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}),
+               PublishedNote(account_id=1, note_id="note-abc", title="t",
+                             published_at=datetime.utcnow(), permission_code=1))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800,
+                  auto_private=True, visibility_starter=starter)
+
+    assert (await s.check_bare_cover())["auto_privated"] == 0
+    assert starter.calls == []
+
+
+async def test_auto_private_respects_per_cycle_cap(db_factory, notifier):
+    """单轮转私密条数封顶:系统性误判时不许一口气把全矩阵转灭。"""
+    starter = _StarterSpy()
+    objs = [_account()]
+    for i in range(1, 7):
+        objs.append(_video_job(job_id=i, note_id=f"note-{i}", cover_receipt={"status": "error"}))
+    await _add(db_factory, *objs)
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800, max_alerts_per_cycle=2,
+                  auto_private=True, visibility_starter=starter)
+
+    res = await s.check_bare_cover()
+
+    assert res["auto_privated"] == 2 and len(starter.calls) == 2
+
+
+async def test_auto_private_failure_fires_its_own_alert(db_factory, notifier):
+    """**fail-loud 闭环**:转私密任务落 error → 再出一声;同一次失败只喊一遍。"""
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}),
+               _visibility_job(job_id="vis-x", note_id="note-abc", status="error"))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800,
+                  auto_private=True, visibility_starter=_StarterSpy())
+
+    res = await s.check_bare_cover()
+
+    assert res["auto_private_failed_alerts"] == 1
+    fail = [a for a in notifier.alerts if a["event_type"] == "xhs.auto_private_failed"]
+    assert len(fail) == 1
+    assert fail[0]["dedupe_key"] == "xhs.auto_private_failed:vis-x"
+    assert "仍公开" in fail[0]["fields"]["keyword4"]
+    assert "人工" in fail[0]["next_"]
+
+    assert (await s.check_bare_cover())["auto_private_failed_alerts"] == 0   # 不重复喊
+
+
+async def test_errored_visibility_job_is_not_auto_retried(db_factory, notifier):
+    """转私密失败后**不自动重排**:非幂等任务,重排可能把人工刚改回公开的笔记再藏一次。"""
+    starter = _StarterSpy()
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}),
+               _visibility_job(job_id="vis-x", note_id="note-abc", status="error"))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800,
+                  auto_private=True, visibility_starter=starter)
+
+    await s.check_bare_cover()
+
+    assert starter.calls == []
+
+
+async def test_enqueue_exception_does_not_break_the_round(db_factory, notifier):
+    """入队抛异常只记 warning,不打断巡检;下一轮台账里仍没这篇的行,自然重来。"""
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800,
+                  auto_private=True, visibility_starter=_StarterSpy(boom=True))
+
+    res = await s.check_bare_cover()          # 不应抛
+
+    assert res["auto_privated"] == 0 and res["bare"] == 1
+    assert len(notifier.alerts) == 1          # 素脸告警照常
+
+
+async def test_recovered_copy_says_note_is_still_private(db_factory, notifier):
+    """**语义边界的牙**:转过私密的笔记恢复时,必须说清「还是仅自己可见,要人工转回」。
+
+    转私密是止血不是修好。只说"封面已补上"会让人以为一切复原,而笔记还躺在只有自己
+    看得见的地方——这正是"故障让指标变漂亮"的同族陷阱。
+    """
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}),
+               _visibility_job(job_id="vis-ok", note_id="note-abc", status="done"))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800, auto_private=False)
+    await s.check_bare_cover()                       # 报一次素脸
+
+    await _add(db_factory, _cover_fix(note_id="note-abc", applied=True))
+    res = await s.check_bare_cover()                 # 封面补上 → 恢复
+
+    assert res["recovered"] == 1
+    rec = notifier.alerts[-1]["fields"]
+    assert rec["keyword2"] == "仍是仅自己可见"
+    assert "人工转回公开" in rec["remark"]
+    assert rec["keyword4"] == "待人工转公开"
+
+
+async def test_recovered_copy_normal_when_never_privated(db_factory, notifier):
+    """没转过私密的笔记恢复时仍是普通文案(别把提醒糊到所有恢复上)。"""
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800, auto_private=False)
+    await s.check_bare_cover()
+
+    await _add(db_factory, _cover_fix(note_id="note-abc", applied=True))
+    await s.check_bare_cover()
+
+    rec = notifier.alerts[-1]["fields"]
+    assert rec["keyword2"] == "已确认挂上" and rec["keyword4"] == "自动核销"

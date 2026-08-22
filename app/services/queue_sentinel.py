@@ -23,6 +23,21 @@ api 进程是天然人选:它秒级起停、不碰浏览器、不吃账号会话
 3. **不误报**:读失败 ≠ "零在跑"(A 族错误 —— 缺席当证据)。查询挂了就当本轮没看过,
    不是当作"没有在跑的任务"然后报僵死;文案也绝不写单一可能性,不知道就写不知道。
 
+**素脸确认后自动转私密(整改 F)与它的语义边界**:
+
+确认真素脸(能核对 + 过了宽限 + note_id 在手)时,除告警外还入队一条 ``note_visibility``
+转「仅自己可见」——降级必须自动,不依赖人。几条边界写在这里,免得日后被当成 bug 改掉:
+
+- **转私密是止血不是修好**。笔记转私密后**仍留在素脸扫描范围内**(照查 publish_jobs),
+  判据不受影响;封面真补上时 recovered 照常触发,但那条恢复文案会额外说明"笔记还是
+  仅自己可见,需人工转回公开"——只说"封面已补上"会让人以为一切复原;
+- **幂等靠台账不靠内存**:每篇只入队一次,依据是 ``note_visibility`` 台账里有没有该
+  note_id 的行。哨兵住 api、重启就忘,而"排没排过"必须跨重启成立,否则每次重启都给
+  同一篇再排一次,同号会话闸(4 次/小时的风控红线)很快被这种重复灌满;
+- **失败要再出一声**:转私密任务落 error = 笔记仍公开、素脸还挂着,而系统"以为"已经
+  降级过了。这种假安全感比不做降级更危险,故单开一族告警,下一步是人工
+  (非幂等任务不自动重排——重排可能把人工刚改回公开的笔记再藏一次)。
+
 **已知盲区(如实记,别让后来人以为这三项覆盖全了)**:
 
 - worker 死时若**恰好只有发布在飞**(没有任何 browser_jobs running 行),僵尸那项要等
@@ -44,6 +59,7 @@ from sqlalchemy import func, select
 from app.core.config import settings
 from app.models.browser_job import BrowserJob
 from app.models.publish_job import PublishJob
+from app.models.published_note import PublishedNote
 from app.models.xhs_account import XhsAccount
 from app.services import ops_notify as _ops_notify
 from app.services import queue_status
@@ -54,6 +70,12 @@ from app.services.queue_status import not_before_of
 EVENT_QUEUE_STALL = "xhs.queue_stall"
 EVENT_BARE_COVER = "xhs.bare_cover"
 EVENT_ZOMBIE_RUNNING = "xhs.zombie_running"
+EVENT_AUTO_PRIVATE_FAILED = "xhs.auto_private_failed"
+
+# 非请求上下文的进程内直调,台账 operator_id 约定用 0(见 BrowserJob.operator_id 注释)
+_SYSTEM_OPERATOR_ID = 0
+# 转私密的目标档位(note_visibility 本期只做 0=公开 / 1=仅自己可见)
+_PRIVACY_SELF_ONLY = 1
 
 # 北京时间(给人看的时刻一律 +8:老板不读 UTC)
 _TZ_BEIJING = timezone(timedelta(hours=8))
@@ -144,6 +166,8 @@ class QueueSentinel:
         max_alerts_per_cycle: int | None = None,
         notifier=None,
         events_path: str | None = None,
+        auto_private: bool | None = None,
+        visibility_starter=None,
     ) -> None:
         self._session_factory = session_factory
         self._interval = (
@@ -168,14 +192,26 @@ class QueueSentinel:
         )
         self._notifier = notifier if notifier is not None else _ops_notify
         self._events_path = events_path
+        self._auto_private_enabled = (
+            auto_private if auto_private is not None
+            else getattr(settings, "AUTO_PRIVATE_ON_BARE_COVER", True)
+        )
+        # 入队转私密的注入点:默认走 REST 同一入口(note_visibility.start_change)。
+        # 测试必须注入假件——它是**同步 sqlite 写**,真调会打到 db_module.engine 指的库,
+        # 而单测的隔离库是 db_factory 另建的,两者不是同一个。
         # 队列僵死事故的首检时刻(unix 秒);None = 当前无在办事故
         self._stall_since: int | None = None
         # 僵尸在跑行事故的首检时刻(同上,独立一族)
         self._zombie_since: int | None = None
         # 上一轮"派发层解释不了"的 job id:连续两轮命中才出声(躲瞬时空窗,见 check_queue_stall)
         self._unexplained_prev: set[str] = set()
+        self._start_visibility = visibility_starter
         # 已报过素脸的 dedupe_key(见类 docstring 的重启取舍)
         self._bare_alerted: set[str] = set()
+        # 已报过「转私密失败」的可见性任务 id(同一次失败只喊一遍)
+        self._auto_private_failed_alerted: set[str] = set()
+        # 本轮从台账重算的「已转过私密」候选 key(**每轮重建,不是内存态**,重启不丢)
+        self._auto_privated: set[str] = set()
         self._stop_event: asyncio.Event | None = None
         self._loop_task: asyncio.Task | None = None
 
@@ -311,14 +347,14 @@ class QueueSentinel:
         await self._alert(
             EVENT_ZOMBIE_RUNNING,
             f"{EVENT_ZOMBIE_RUNNING}:{first_seen}",
-            {
-                "first": "worker 疑似已死",
-                "keyword1": f"僵尸在跑 {len(zombies)} 条",
-                "keyword2": f"最久 {int(longest // 60)} 分钟无心跳",
-                "keyword3": _fit_line(accounts, "涉及:", "个号") if accounts else "无账号任务",
-                "keyword4": "回收没在跑",
-                "remark": "查 worker 进程与 systemd",
-            },
+            _ops_notify.compose_fields(
+                first="worker 疑似已死",
+                keyword1=f"僵尸在跑 {len(zombies)} 条",
+                keyword2=f"最久 {int(longest // 60)} 分钟无心跳",
+                when=now,                       # 事发(首检)时刻
+                keyword4=_fit_line(accounts, "涉及:", "个号") if accounts else "无账号任务",
+                remark="回收停摆,查 worker 与 systemd",
+            ),
             subject=(
                 f"worker 疑似已死:{len(zombies)} 条在跑行过了回收门槛未被回收,"
                 f"最久 {int(longest // 60)} 分钟无心跳,涉及账号 {accounts}"
@@ -341,14 +377,14 @@ class QueueSentinel:
         await self._alert(
             EVENT_ZOMBIE_RUNNING,
             f"{EVENT_ZOMBIE_RUNNING}:{first_seen}:recovered",
-            {
-                "first": "worker 回收已恢复",
-                "keyword1": "僵尸在跑行已清空",
-                "keyword2": f"持续 {lasted // 60} 分钟",
-                "keyword3": "无需处理",
-                "keyword4": "自动恢复",
-                "remark": "反复发生请查 worker 稳定性",
-            },
+            _ops_notify.compose_fields(
+                first="worker 回收已恢复",
+                keyword1="僵尸在跑行已清空",
+                keyword2=f"持续 {lasted // 60} 分钟",
+                when=now,                       # 恢复时刻
+                keyword4="自动恢复,无需处理",
+                remark="反复发生请查 worker 稳定性",
+            ),
             subject=f"worker 回收已恢复:僵尸在跑行清空,事故持续 {lasted // 60} 分钟",
             evidence=[f"{EVENT_ZOMBIE_RUNNING}:{first_seen}"],
             status="done",
@@ -499,15 +535,16 @@ class QueueSentinel:
         await self._alert(
             EVENT_QUEUE_STALL,
             f"{EVENT_QUEUE_STALL}:{first_seen}",
-            {
-                "first": "小红书队列疑似僵死",
-                "keyword1": f"积压 {len(stalled)} 单",
-                "keyword2": f"最久等 {int(longest // 60)} 分钟",
-                "keyword3": account_line,
-                "keyword4": _fit_line(kinds, "类型:", "类"),
-                # 判据纪律:原因未知就写未知,绝不在告警里替人押一个单一可能性
-                "remark": "原因未知,先查 worker 活没活",
-            },
+            _ops_notify.compose_fields(
+                first="小红书队列疑似僵死",
+                keyword1=f"积压 {len(stalled)} 单",
+                keyword2=f"最久等 {int(longest // 60)} 分钟",
+                when=now,                       # 事发(首检)时刻
+                keyword4=account_line,
+                # 判据纪律:原因未知就写未知,绝不在告警里替人押一个单一可能性。
+                # 任务类型让位给账号(人按名字认号),类型进 subject 与 events。
+                remark="原因未知,先查 worker 活没活",
+            ),
             subject=(
                 f"队列疑似僵死:{len(stalled)} 单 queued 无人认领,最久 "
                 f"{int(longest // 60)} 分钟,涉及账号 {[names.get(a, a) for a in accounts]}"
@@ -530,14 +567,14 @@ class QueueSentinel:
         await self._alert(
             EVENT_QUEUE_STALL,
             f"{EVENT_QUEUE_STALL}:{first_seen}:recovered",
-            {
-                "first": "小红书队列已恢复",
-                "keyword1": "积压已被认领",
-                "keyword2": f"持续 {lasted // 60} 分钟",
-                "keyword3": "无需处理",
-                "keyword4": "自动恢复",
-                "remark": "如反复发生请查 worker 稳定性",
-            },
+            _ops_notify.compose_fields(
+                first="小红书队列已恢复",
+                keyword1="积压已被认领",
+                keyword2=f"持续 {lasted // 60} 分钟",
+                when=now,                       # 恢复时刻
+                keyword4="自动恢复,无需处理",
+                remark="如反复发生请查 worker 稳定性",
+            ),
             subject=f"队列僵死已恢复:持续 {lasted // 60} 分钟后队列重新流动",
             evidence=[f"{EVENT_QUEUE_STALL}:{first_seen}"],
             status="done",
@@ -588,6 +625,9 @@ class QueueSentinel:
                     return await self._settle_bare([], [], now)
                 remediated = await self._remediated_note_ids(session, floor)
                 names = await self._account_names(session, [r[1] for r in rows])
+                note_ids = [str(r[2] or "").strip() for r in rows if str(r[2] or "").strip()]
+                visibility = await self._visibility_state(session, note_ids)
+                already_private = await self._already_private(session, note_ids)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[queue_sentinel] 素脸检查读库失败,本轮不判定(不误报): {exc}")
             return {"checked": False, "error": str(exc)}
@@ -617,6 +657,11 @@ class QueueSentinel:
                 "key": key,
                 "job_id": job_id,
                 "note_id": note_id,
+                "account_id": account_id,
+                # 这篇的转私密任务台账态:None=从没入过队 / queued|running|done|error
+                "vis_status": (visibility.get(note_id) or {}).get("status"),
+                "vis_job_id": (visibility.get(note_id) or {}).get("id"),
+                "already_private": note_id in already_private,
                 "title": title or "",
                 "account": names.get(account_id, f"号{account_id}"),
                 "done_at": done_at,
@@ -624,7 +669,176 @@ class QueueSentinel:
                 "evidence_class": evidence_class,
                 "checkable": bool(note_id),
             })
+        # 「这篇被我们转过私密」按**台账**重算,不靠内存:恢复文案要据此说清
+        # 「封面补上了,但笔记还私密着,得人工转回公开」。
+        self._auto_privated = {
+            f"{EVENT_BARE_COVER}:job{r[0]}"
+            for r in rows
+            if (visibility.get(str(r[2] or "").strip()) or {}).get("status") == "done"
+        }
         return await self._settle_bare(bare, healthy_keys, now)
+
+    async def _visibility_state(self, session, note_ids: list[str]) -> dict[str, dict]:
+        """每篇笔记**最近一条**转私密任务的台账态:``{note_id: {"status", "id"}}``。
+
+        这是自动转私密的**幂等真源**,而且刻意不用内存:哨兵住在 api 里,重启就忘;
+        而"这篇有没有已经排过队"必须跨重启成立,否则每次重启都给同一篇再排一次,
+        同号会话闸很快就被这种重复灌满(风控红线 4 次/小时)。台账天然满足这一点。
+
+        只认 ``target_privacy=1`` 的行(转回公开那种不算,那是人工在往回改)。
+        """
+        if not note_ids:
+            return {}
+        rows = (
+            await session.execute(
+                select(BrowserJob.id, BrowserJob.payload, BrowserJob.status,
+                       BrowserJob.created_at)
+                .where(BrowserJob.kind == "note_visibility")
+                .order_by(BrowserJob.created_at)
+            )
+        ).all()
+        wanted = set(note_ids)
+        latest: dict[str, dict] = {}
+        for job_id, payload, status, _created in rows:
+            data = _loads(payload)
+            nid = str(data.get("note_id") or "").strip()
+            if nid not in wanted or data.get("target_privacy") != _PRIVACY_SELF_ONLY:
+                continue
+            latest[nid] = {"status": status, "id": job_id}   # 按时间升序,最后一条即最近
+        return latest
+
+    async def _already_private(self, session, note_ids: list[str]) -> set[str]:
+        """台账里**已经是仅自己可见**的笔记(``permission_code=1``)。
+
+        用来省掉一次无谓的浏览器会话:运营已经手工藏起来的笔记再排一次转私密,
+        执行层会回 ``skipped``(实查过:已是目标档位就点取消、不提交),结果无害,
+        但白烧一次 camoufox —— 而同号一小时只有 4 次额度,那是风控红线不是配额。
+
+        ``permission_code`` 为 NULL 是**未知**不是公开(台账口径写死过),未知就照常排队:
+        真已私密最坏也就是一次 skipped,而漏转的代价是笔记素脸挂在公开面上。
+        """
+        if not note_ids:
+            return set()
+        rows = (
+            await session.execute(
+                select(PublishedNote.note_id).where(
+                    PublishedNote.note_id.in_(note_ids),
+                    PublishedNote.permission_code == _PRIVACY_SELF_ONLY,
+                )
+            )
+        ).all()
+        return {r[0] for r in rows}
+
+    async def _auto_private(self, bare: list[dict], now: datetime) -> int:
+        """确认真素脸 → 入队一条转私密任务(整改 F);返回本轮入队条数。
+
+        **只对能核对的那档动手**:``note_id`` 缺失(「无法核对」档)一律不转 —— 转私密
+        本身就需要 note_id 定位,而且"查不到凭据"不等于"没封面",凭一个查不了的判断去
+        改线上可见性,错了没人拦得住。
+
+        四道护栏:开关(``AUTO_PRIVATE_ON_BARE_COVER``)/ 单轮条数上限(系统性误判时
+        不许批量转灭全矩阵)/ 台账幂等(每篇只入队一次,跨重启成立)/ 已私密不重排。
+
+        入队失败**不重试也不吞**:记 warning,下一轮台账里仍查不到这篇的行,自然重来。
+        """
+        if not self._auto_private_enabled:
+            return 0
+        starter = self._start_visibility
+        if starter is None:
+            from app.services import note_visibility
+
+            starter = note_visibility.start_change
+        queued = 0
+        for item in bare:
+            if queued >= self._max_alerts:
+                logger.info(
+                    f"[queue_sentinel] 本轮转私密已达上限 {self._max_alerts} 条,余下的下轮再说"
+                )
+                break
+            if not item["checkable"]:
+                continue          # 无法核对 ≠ 素脸,不动线上可见性
+            if item["vis_status"] is not None:
+                continue          # 已经排过队(含失败:非幂等任务绝不自动重排,改走告警)
+            if item["already_private"]:
+                continue          # 已经是仅自己可见,省一次会话
+            try:
+                change_id = starter(
+                    item["account_id"], item["note_id"], item["title"] or "",
+                    _PRIVACY_SELF_ONLY, _SYSTEM_OPERATOR_ID,
+                )
+            except Exception as exc:  # noqa: BLE001 — 入队失败不许打断巡检
+                logger.warning(
+                    f"[queue_sentinel] 转私密入队失败(下轮重来) note_id={item['note_id']}: {exc}"
+                )
+                continue
+            item["vis_status"] = "queued"
+            item["vis_job_id"] = change_id
+            queued += 1
+            logger.warning(
+                f"[queue_sentinel] 素脸确认,已排队转仅自己可见:账号 {item['account']} "
+                f"《{item['title'][:20]}》 note_id={item['note_id']} change_id={change_id}"
+            )
+        return queued
+
+    async def _alert_auto_private_failures(self, bare: list[dict], now: datetime) -> int:
+        """转私密任务落了 error → **再出一声**(整改 F 的 fail-loud 闭环)。
+
+        不补这一声,失败就是全静默:笔记仍然公开、素脸挂着,而系统"以为"自己已经降级过了
+        —— 比不做自动降级更危险,因为它制造了一个没人再去看的假安全感。
+
+        非幂等任务不自动重排(重排可能把人工刚改回公开的笔记再藏一次),所以这声告警的
+        下一步是**人工**。
+        """
+        pushed = 0
+        for item in bare:
+            if item.get("vis_status") != "error":
+                continue
+            vis_job = str(item.get("vis_job_id") or "")
+            if not vis_job or vis_job in self._auto_private_failed_alerted:
+                continue
+            self._auto_private_failed_alerted.add(vis_job)
+            logger.error(
+                f"[queue_sentinel] ⚠️ 自动转私密失败,笔记仍公开且素脸:账号 "
+                f"{item['account']} note_id={item['note_id']} change_id={vis_job}"
+            )
+            await self._alert(
+                EVENT_AUTO_PRIVATE_FAILED,
+                f"{EVENT_AUTO_PRIVATE_FAILED}:{vis_job}",
+                _ops_notify.compose_fields(
+                    first="自动转私密失败",
+                    keyword1=_fit_line([item["account"]], "账号:", "个号"),
+                    keyword2=item["title"] or "(无标题)",
+                    when=item["done_at"],
+                    keyword4="笔记仍公开素脸",
+                    remark="需人工转私密并补封面",
+                ),
+                subject=(
+                    f"自动转私密失败:{item['account']}《{item['title'][:20]}》"
+                    f"note_id={item['note_id']} 仍是公开且没封面,需人工处置"
+                ),
+                evidence=[f"note_visibility_job={vis_job}", f"note_id={item['note_id']}"],
+                next_="人工把该笔记转为仅自己可见并补封面(非幂等任务不自动重排)",
+            )
+            pushed += 1
+        return pushed
+
+    def _recovered_fields(self, key: str, now: datetime) -> dict:
+        """单篇恢复的文案。**转过私密的那些不能只说"已补上"**。
+
+        语义边界(0.24.18 裁决点名要想清楚的那个):转私密只是止血,不是修好。封面补上
+        之后素脸判据自然消失、recovered 照常触发,但**笔记这时还是仅自己可见** ——
+        只说"封面已补上"会让人以为一切复原,而实际上它还躺在只有自己看得见的地方。
+        私密笔记仍在扫描范围内(publish_jobs 照查),所以判据本身不受转私密影响。
+        """
+        privated = key in self._auto_privated
+        return _ops_notify.compose_fields(
+            first="笔记封面已补上",
+            keyword1="此前报过素脸",
+            keyword2="仍是仅自己可见" if privated else "已确认挂上",
+            when=now,
+            keyword4="待人工转公开" if privated else "自动核销",
+            remark="补封面后请人工转回公开" if privated else "凭据来自补救单回读",
+        )
 
     async def _remediated_note_ids(self, session, floor: datetime) -> set[str]:
         """补救单里**封面真挂上了**的 note_id 集合(动作完成 ≠ 效果达成,只认回读为真的)。
@@ -664,15 +878,21 @@ class QueueSentinel:
         # 只从内存态移出止损 —— 缺席不是证据,这条在两个方向上都成立。
         self._bare_alerted = (self._bare_alerted & in_window) - set(recovered) | bare_keys
 
+        # **先转私密再推告警**:告警文案要说"已排队转私密",那就得是已经排了队的事实,
+        # 顺序反了就成了预告(行动没发生就先宣布,正是本仓反复栽过的那类话术)。
+        auto_queued = await self._auto_private(bare, now)
         if new_bare:
             await self._push_bare(new_bare, now)
         if recovered:
             await self._push_recovered(recovered, now)
+        failed_alerts = await self._alert_auto_private_failures(bare, now)
         return {
             "checked": True,
             "bare": len(bare),
             "new_alerts": len(new_bare),
             "recovered": len(recovered),
+            "auto_privated": auto_queued,
+            "auto_private_failed_alerts": failed_alerts,
         }
 
     @staticmethod
@@ -695,15 +915,22 @@ class QueueSentinel:
                 ),
                 "next_": "先修 note_id 台账联动(DEBT #56);在那之前这篇封面无从核对",
             }
+        # 已排队转私密的那些:文案说**排队**不说**已转**——这一刻任务还在队列里,
+        # 说"已转仅自己可见"是把行动当成效果宣布,而它可能失败(失败另有一声告警)。
+        privated = item.get("vis_status") in ("queued", "running", "done")
         return {
             "first": "视频笔记没封面",
-            "keyword2": item["title"] or "(无标题)",
-            "remark": "去后台给这篇补封面",
+            "keyword2": "已排队转仅自己可见" if privated else (item["title"] or "(无标题)"),
+            "remark": "补封面后人工转回公开" if privated else "去后台给这篇补封面",
             "subject": (
                 f"视频笔记素脸:{item['account']}《{item['title'][:20]}》"
                 f"发布 {_bj(item['done_at'])} 后仍无封面凭据({item['evidence_class']})"
+                + ("；已自动排队转为仅自己可见,补封面后需人工转回公开" if privated else "")
             ),
-            "next_": "给这篇挂封面(note-components 带 cover),或核对是否真素脸",
+            "next_": (
+                "补封面(note-components 带 cover)后人工把笔记转回公开可见"
+                if privated else "给这篇挂封面(note-components 带 cover),或核对是否真素脸"
+            ),
         }
 
     async def _push_bare(self, new_bare: list[dict], now: datetime) -> None:
@@ -720,15 +947,15 @@ class QueueSentinel:
                 await self._alert(
                     EVENT_BARE_COVER,
                     item["key"],
-                    {
-                        "first": copy["first"],
+                    _ops_notify.compose_fields(
+                        first=copy["first"],
                         # ⛔ 账号名过 _fit_line:截断出来的名字既认不出是谁、又像只有一个
-                        "keyword1": _fit_line([item["account"]], "账号:", "个号"),
-                        "keyword2": copy["keyword2"],
-                        "keyword3": f"发布 {_bj(item['done_at'])}",
-                        "keyword4": item["evidence_class"],
-                        "remark": copy["remark"],
-                    },
+                        keyword1=_fit_line([item["account"]], "账号:", "个号"),
+                        keyword2=copy["keyword2"],
+                        when=item["done_at"],   # 这篇的发布时刻(最有信息量的那个时间)
+                        keyword4=item["evidence_class"],
+                        remark=copy["remark"],
+                    ),
                     subject=copy["subject"],
                     evidence=[
                         f"publish_job={item['job_id']}",
@@ -757,16 +984,16 @@ class QueueSentinel:
         await self._alert(
             EVENT_BARE_COVER,
             f"{EVENT_BARE_COVER}:batch:{int(now.replace(tzinfo=timezone.utc).timestamp())}",
-            {
+            _ops_notify.compose_fields(
                 # 合并档不说"没封面":这批里可能混着"无法核对"那一档,一句话盖两种处境
                 # 就把其中一种说错了
-                "first": f"笔记封面异常 {len(new_bare)} 篇",
-                "keyword1": _fit_line(accounts, "涉及:", "个号"),
-                "keyword2": f"最早 {_bj(earliest)}",
-                "keyword3": "逐篇见事故台账",
-                "keyword4": "疑发布侧封面回归",
-                "remark": "先查发布链封面步再逐篇补",
-            },
+                first=f"笔记封面异常 {len(new_bare)} 篇",
+                keyword1=_fit_line(accounts, "涉及:", "个号"),
+                keyword2="逐篇见事故台账",
+                when=earliest,                  # 最早那篇的发布时刻
+                keyword4="疑发布侧封面回归",
+                remark="先查发布链封面步再逐篇补",
+            ),
             subject=f"笔记封面异常 {len(new_bare)} 篇(单轮超上限已合并推送,逐篇明细见事故台账)",
             evidence=[b["key"] for b in new_bare[:5]],
             next_="先查发布链封面步是否整体回归,再逐篇补封面",
@@ -779,14 +1006,7 @@ class QueueSentinel:
                 await self._alert(
                     EVENT_BARE_COVER,
                     f"{key}:recovered",
-                    {
-                        "first": "笔记封面已补上",
-                        "keyword1": "此前报过素脸",
-                        "keyword2": "已确认挂上",
-                        "keyword3": "无需处理",
-                        "keyword4": "自动核销",
-                        "remark": "凭据来自补救单回读",
-                    },
+                    self._recovered_fields(key, now),
                     subject=f"素脸已修复:{key}",
                     evidence=[key],
                     status="done",
@@ -795,14 +1015,16 @@ class QueueSentinel:
         await self._alert(
             EVENT_BARE_COVER,
             f"{EVENT_BARE_COVER}:batch:{int(now.replace(tzinfo=timezone.utc).timestamp())}:recovered",
-            {
-                "first": f"笔记封面已补 {len(recovered)} 篇",
-                "keyword1": "此前报过素脸",
-                "keyword2": "已确认挂上",
-                "keyword3": "无需处理",
-                "keyword4": "自动核销",
-                "remark": "凭据来自补救单回读",
-            },
+            _ops_notify.compose_fields(
+                first=f"笔记封面已补 {len(recovered)} 篇",
+                keyword1="此前报过素脸",
+                keyword2="已确认挂上",
+                when=now,                       # 恢复时刻
+                keyword4="自动核销",
+                remark=("其中转过私密的仍需人工转回公开"
+                        if any(k in self._auto_privated for k in recovered)
+                        else "凭据来自补救单回读"),
+            ),
             subject=f"素脸已修复 {len(recovered)} 篇(合并推送)",
             evidence=recovered[:5],
             status="done",
