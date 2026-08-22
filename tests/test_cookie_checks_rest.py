@@ -36,6 +36,10 @@ async def _await_check(client, headers, check_id):
 
 async def test_start_check_returns_202_check_id_then_valid(tmp_path, monkeypatch):
     """POST 立即 202 返 check_id/status=checking;GET 轮到 valid 附 user_info。"""
+    # 入口闸把 NBDPSY_ROLE 钉成 api(进程内不消费任务),而本用例要的正是
+    # 「POST 后由进程内执行到终态」,故显式声明依赖。危险面(库/推送密钥/
+    # 事故台账)仍由入口闸中和 —— 这是依赖声明,不是给闸开逃生口。
+    monkeypatch.setenv("NBDPSY_ROLE", "all")
     async with rest_client(tmp_path, monkeypatch) as c:
         acc1 = await seed_account("号1", "u1", _COOKIES)
 
@@ -107,6 +111,7 @@ async def test_start_check_unknown_account_404(tmp_path, monkeypatch):
 
 async def test_check_error_state_carries_reason(tmp_path, monkeypatch):
     """检测返回 error(基础设施失败)→ 轮询到 error 态,带 reason(不代表 cookie 失效)。"""
+    monkeypatch.setenv("NBDPSY_ROLE", "all")
     async with rest_client(tmp_path, monkeypatch) as c:
         acc1 = await seed_account("号1", "u1", _COOKIES)
 
@@ -145,6 +150,7 @@ async def test_get_check_unknown_id_404(tmp_path, monkeypatch):
 
 async def test_get_check_denied_cross_operator(tmp_path, monkeypatch):
     """A(有 access)发起检测,B(无该号 access)查结果 → 403。"""
+    monkeypatch.setenv("NBDPSY_ROLE", "all")
     async with rest_client(tmp_path, monkeypatch) as c:
         acc1 = await seed_account("号1", "u1", _COOKIES)
 
