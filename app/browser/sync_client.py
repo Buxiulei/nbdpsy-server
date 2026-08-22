@@ -38,8 +38,8 @@ from app.browser.login_detector import (
 from app.browser.note_components import (
     ComponentResponses,
     apply_components,
+    apply_cover_change,
     apply_original_declaration,
-    apply_video_cover,
 )
 from app.browser.podcast import select_podcast_collection
 from app.browser.profile_guard import (
@@ -130,6 +130,49 @@ class PublishResult:
     # 服务端**实际应用**了什么(话题逐个成败 + 三组件逐项结果)。回显给调用方:
     # "参数被静默丢弃"这类问题没有回显就只能事后人工抽查(2026-08-03 运营为此白删一篇)。
     applied: Optional[Dict[str, Any]] = None
+
+
+# 封面步异常原文的硬上限:playwright TimeoutError 自带几 KB call log,而这段要内插进
+# publish_job.error 长期落库。认出异常类型与首行现场 400 字够了,全文在 worker 日志里。
+_COVER_EXCEPTION_CHARS = 400
+# 封面步弃发时,回执里那段现场证据的 HTML 硬上限。它比 _cover_probe 自己的 2000 字更狠:
+# 这段要**内插进 publish_job.error** 长期躺在库里,而那一列同时还要装内层码与现场文案。
+_COVER_ABORT_HTML_CHARS = 800
+# 取证摘要里带哪几格(``_cover_probe`` 的键子集):都是"平台改版了没有"一眼可判的量,
+# 不含随每次渲染变化的噪声。
+_COVER_ABORT_DIGEST_KEYS = (
+    "cover_section_present", "cover_section_text", "imgs_in_cover",
+    "file_inputs_in_cover", "file_inputs_in_page", "image_inputs_in_page",
+)
+
+
+def _cover_abort_error(cover_result: Dict[str, Any]) -> str:
+    """把封面步的失败回执压成一条**带现场取证**的发布 error 串。
+
+    为什么取证必须内插进这一条串:发布失败时 ``publish_once`` 不带 ``applied``
+    (见其 ``applied=None if not success`` 分支),回执里的 ``observed`` 没有第二条出路——
+    这条串是调用方唯一拿得到的现场。内层码也必须原样在里面:``cover_failed_publish_aborted``
+    只回答"笔记没发出去",**该怎么办由内层码决定**(去 GET /api/error-codes 查那一个)。
+
+    封面区 outerHTML 带上但硬截断:发布页封面区的真实结构**至今没有取证**(停发窗口取不到),
+    首验那几单的这段 HTML 就是钉死它的唯一凭据。结构一钉死这段就该撤——它是取证不是常设
+    字段,保质期挂在 guide 的 known_limitations 上。
+    """
+    reason = (cover_result.get("reason")
+              or f"封面步回执没有 reason,status={cover_result.get('status')!r}")
+    observed = cover_result.get("observed") or {}
+    digest = {k: observed.get(k) for k in _COVER_ABORT_DIGEST_KEYS if k in observed}
+    html = str(observed.get("cover_section_html") or "")[:_COVER_ABORT_HTML_CHARS]
+    parts = [
+        f"cover_failed_publish_aborted: 封面没设上,整单弃发——**一次「发布」都没点,"
+        f"这篇笔记没有发出去**(平台侧可能残留一个未提交的草稿,重试前可以不管它:"
+        f"发布页会重新走一遍)。封面步回执:{reason}"
+    ]
+    if digest:
+        parts.append(f"当场取证:{digest}")
+    if html:
+        parts.append(f"封面区 HTML(截断 {_COVER_ABORT_HTML_CHARS} 字):{html}")
+    return " | ".join(parts)
 
 
 # sameSite 兜底映射(上游 cookie_service 已 normalize,这里防御性再收口一次)
@@ -612,8 +655,12 @@ class SyncClient:
           ``cover_path`` 是自定义封面,不给就用平台自动截取的第一帧。
         - 都不给:一行不变走图文老路(step2/3/4)。
 
-        三者互斥由入口 POST /api/publish-jobs 钉死,这里只按有无路由。封面与播客合集
-        失败均**只告警不阻断发布**(语义对齐三组件)。
+        三者互斥由入口 POST /api/publish-jobs 钉死,这里只按有无路由。
+
+        失败语义**按步分两档**:播客合集与三组件失败只告警不阻断发布;而
+        **视频封面(``video_path`` + ``cover_path``)设不上直接整单弃发**、一次发布都不点
+        (step6.4,0.24.16)。不传 ``cover_path`` 的发布**一步都不多走**,行为与该版之前
+        逐字节一致。
 
         ⚠️ 播客那条分支的取证覆盖度低于图文/视频:tab 已取证,音频上传弹窗内部与
         「去发布」之后的发布表单未取证 —— 相关步骤写成 fail-loud(见 atomic_tasks
@@ -766,21 +813,39 @@ class SyncClient:
 
             # step6.4 视频封面(仅视频 + 传了 cover_path 才跑):必须排在 step3v 转码完成
             # 之后(封面 UI 在上传未完成时不可交互),又必须赶在发布门之前。
-            # 失败**只告警不阻断发布** —— 平台自动截取的第一帧就是兜底,不值得为它废掉
-            # 一条已经传完转好的视频。
+            #
+            # **封面在场即原子**(0.24.16,老板 08-21 裁定「宁可不发,不发素脸」):设不上
+            # 就**整单弃发,一次「发布」都不点**。这一条推翻的是上线时的原设计——那时
+            # 封面失败只告警、笔记照发退回平台首帧,配上一条从未成功过的内联链
+            # (43/43 全 error),产出的就是 43 篇白封面。"退回平台自动封面"这个兜底听着
+            # 温和,代价却是运营眼里最不能接受的那种成品。
+            #
+            # 弃发是**安全**的:这一步排在 step7 之前,笔记一个字都没发出去,重发不会
+            # 产生重复笔记(与编辑链 aborted_before_submit 同族语义)。
+            # 只有 ``done`` 才算封面就位:``error`` 固然弃发,任何**别的**状态同样弃发——
+            # 发布语境下 ``skipped`` 由 apply_cover_change 自己判成 error(新笔记不可能
+            # 已有自定义封面),真出现没见过的状态说明判据在这个页面上不成立,那更不能发。
             cover_result = None
             if video_path and cover_path:
                 try:
-                    cover_result = apply_video_cover(
-                        atomic.page, SyncHumanActions(atomic.page), cover_path
+                    cover_result = apply_cover_change(
+                        atomic.page, SyncHumanActions(atomic.page), cover_path,
+                        context="publish",
                     )
-                except Exception as exc:  # noqa: BLE001 — 辅助步绝不阻断发布
-                    cover_result = {"status": "error", "reason": f"cover_exception: {exc}"}
-                if cover_result.get("status") == "error":
-                    logger.warning(
-                        f"[SyncClient] 封面未设上(不阻断发布,退回平台自动封面): "
+                except Exception as exc:  # noqa: BLE001 — 转成回执,由下面那道闸统一弃发
+                    # 异常原文截断:playwright 的 TimeoutError 自带**几 KB 的 call log**,
+                    # 而这条 reason 会被内插进 publish_job.error 长期躺在库里。头 400 字
+                    # 足够认出异常类型与首行现场,剩下的在 worker 日志里(下面那行 logger)。
+                    cover_result = {
+                        "status": "error",
+                        "reason": f"cover_exception: {str(exc)[:_COVER_EXCEPTION_CHARS]}",
+                    }
+                if cover_result.get("status") != "done":
+                    logger.error(
+                        f"[SyncClient] 封面没设上,整单弃发(没点发布,笔记未发出): "
                         f"{cover_result.get('reason')} | 取证: {cover_result.get('observed')}"
                     )
+                    return {"success": False, "error": _cover_abort_error(cover_result)}
 
             # step6.45 播客合集(仅播客 + 传了名称才跑):按名称在发布表单里选中。
             # ⚠️ **控件形态完全未取证**(E4:「去发布」之后的表单从未到达),故走
