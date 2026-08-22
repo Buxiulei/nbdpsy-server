@@ -23,6 +23,30 @@ class _FakeResponse:
         return self._payload
 
 
+@pytest.fixture(autouse=True)
+def _no_live_fire(tmp_path, monkeypatch):
+    """本模块同样不许打到真实世界(2026-08-23 生产树门禁事故的同族防线)。
+
+    - ``httpx.post`` 默认是个会炸的哨兵:忘了 patch 就红,而不是**真的把告警发到老板微信**
+      (生产树里三键是真的,这条路是通的);要发的用例自己 monkeypatch 覆盖它;
+    - 事故台账路径钉到 tmp:``append_event`` 的默认路径是 NBDpsy 那份**共享** events.jsonl,
+      多线在写、只追加不可回滚,测试往里写一行就是往别人的台账里塞垃圾;
+    - 三键默认置空(=推送关闭),要测发送的用例走 ``notify_configured`` 显式打开。
+    """
+    from app.core.config import settings
+
+    def _boom(*_a, **_k):
+        raise AssertionError(
+            "测试触碰了真 httpx.post!要测发送请在用例里 monkeypatch 掉它。"
+        )
+
+    monkeypatch.setattr(ops_notify.httpx, "post", _boom)
+    monkeypatch.setattr(settings, "OPS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    for key in ("NBDPSY_WECHAT_NOTIFY_URL", "NBDPSY_WECHAT_NOTIFY_SOURCE",
+                "NBDPSY_WECHAT_NOTIFY_SECRET"):
+        monkeypatch.setattr(settings, key, "")
+
+
 @pytest.fixture
 def notify_configured(monkeypatch):
     """把三键配成固定测试值(⛔ 绝不读生产 .env 的真密钥)。"""
