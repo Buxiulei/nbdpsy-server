@@ -1,0 +1,233 @@
+"""ops_notify:签名正确性 / 字段截断 / 异常吞噬 / 密钥不入日志 / events 追加。
+
+这一层是**告警链路自己**,它的失败模式最阴:哨兵报了、以为报到人了,其实签名错被 401
+挡回来,而错误又被吞掉 —— 于是"有哨兵"变成了比"没哨兵"更危险的错觉。故逐条钉死。
+"""
+
+import hashlib
+import hmac
+import json
+
+import pytest
+
+from app.services import ops_notify
+
+
+class _FakeResponse:
+    def __init__(self, status_code=200, payload=None, content=b"{}"):
+        self.status_code = status_code
+        self._payload = payload if payload is not None else {}
+        self.content = content
+
+    def json(self):
+        return self._payload
+
+
+@pytest.fixture
+def notify_configured(monkeypatch):
+    """把三键配成固定测试值(⛔ 绝不读生产 .env 的真密钥)。"""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "NBDPSY_WECHAT_NOTIFY_URL", "https://example.invalid/send")
+    monkeypatch.setattr(settings, "NBDPSY_WECHAT_NOTIFY_SOURCE", "xhs-test")
+    monkeypatch.setattr(settings, "NBDPSY_WECHAT_NOTIFY_SECRET", "test-shared-secret")
+    return settings
+
+
+# ---------------- 签名 ----------------
+
+
+def test_signature_matches_reference_algorithm(monkeypatch, notify_configured):
+    """签名 = hex(HMAC_SHA256(secret, "{ts}\\n{raw_body}")),带 sha256= 前缀,签的是发出去的字节。
+
+    自签自验是循环论证,所以这里**独立重算**一遍:拿拦到的 ts 与 body 原字节,用
+    hmac 标准库重算,断言与请求头一致。任何"签完又重新序列化一次 body"的改动都会红。
+    """
+    captured = {}
+
+    def fake_post(url, content=None, headers=None, timeout=None):
+        captured.update(url=url, content=content, headers=headers)
+        return _FakeResponse(200, {"ok": True, "delivered": 1, "failed": 0, "dedupe_hit": False})
+
+    monkeypatch.setattr(ops_notify.httpx, "post", fake_post)
+
+    res = ops_notify.notify("xhs.queue_stall", "xhs.queue_stall:1755800000", {"first": "队列疑似僵死"})
+
+    assert res["ok"] is True and res["delivered"] == 1
+    ts = captured["headers"]["X-Timestamp"]
+    raw = captured["content"]
+    expect = hmac.new(
+        b"test-shared-secret", f"{ts}\n{raw.decode('utf-8')}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    assert captured["headers"]["X-Signature"] == "sha256=" + expect
+    assert captured["headers"]["X-Source"] == "xhs-test"
+    # body 契约:event_type / audience 标签 / dedupe_key / fields 四件套
+    body = json.loads(raw.decode("utf-8"))
+    assert body["event_type"] == "xhs.queue_stall"
+    assert body["audience"] == ["tag:ops_alerts"]
+    assert body["dedupe_key"] == "xhs.queue_stall:1755800000"
+
+
+def test_notify_skips_when_not_configured(monkeypatch):
+    """三键缺任一 → 不发请求、不报异常,返回 notify_not_configured(配置态不是故障)。"""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "NBDPSY_WECHAT_NOTIFY_URL", "https://example.invalid/send")
+    monkeypatch.setattr(settings, "NBDPSY_WECHAT_NOTIFY_SOURCE", "xhs-test")
+    monkeypatch.setattr(settings, "NBDPSY_WECHAT_NOTIFY_SECRET", "")
+
+    def boom(*_a, **_k):  # 一旦真发请求即失败
+        raise AssertionError("未配置时不该发请求")
+
+    monkeypatch.setattr(ops_notify.httpx, "post", boom)
+
+    res = ops_notify.notify("xhs.queue_stall", "k", {"first": "x"})
+    assert res["ok"] is False and res["error"] == "notify_not_configured"
+
+
+# ---------------- 字段长度 ----------------
+
+
+def test_fields_truncated_to_template_caps(monkeypatch, notify_configured):
+    """keyword 每格 20 字、remark 30 字:超长在**发出去之前**截断,不指望端点宽容。"""
+    captured = {}
+    monkeypatch.setattr(
+        ops_notify.httpx, "post",
+        lambda url, content=None, headers=None, timeout=None: (
+            captured.update(content=content) or _FakeResponse(200, {"delivered": 1})
+        ),
+    )
+
+    ops_notify.notify("t", "k", {"first": "一" * 50, "keyword1": "二" * 21, "remark": "三" * 80})
+
+    fields = json.loads(captured["content"].decode("utf-8"))["fields"]
+    assert len(fields["first"]) == 20 and fields["first"].endswith("…")
+    assert len(fields["keyword1"]) == 20
+    assert len(fields["remark"]) == 30
+    # 未超限的原样不动(别把没病的字段也加上省略号)
+    assert ops_notify.clamp("刚好", 20) == "刚好"
+
+
+# ---------------- 异常吞噬 ----------------
+
+
+def test_notify_swallows_transport_exception(monkeypatch, notify_configured):
+    """网络异常只 warning、返回 ok=False,**绝不外抛** —— 告警挂了不许把主流程拖下水。"""
+
+    def boom(*_a, **_k):
+        raise ConnectionError("dns 挂了")
+
+    monkeypatch.setattr(ops_notify.httpx, "post", boom)
+
+    res = ops_notify.notify("t", "k", {"first": "x"})
+    assert res["ok"] is False and "exception" in res["error"]
+
+
+def test_dedupe_hit_is_not_counted_as_delivered(monkeypatch, notify_configured):
+    """端点说 dedupe_hit → 未证实送达,不计成功(判据纪律:别把"没重复推"读成"推到了")。"""
+    monkeypatch.setattr(
+        ops_notify.httpx, "post",
+        lambda *a, **k: _FakeResponse(200, {"delivered": 0, "dedupe_hit": True}),
+    )
+    res = ops_notify.notify("t", "k", {"first": "x"})
+    assert res["ok"] is False and res["dedupe_hit"] is True
+
+
+def test_secret_never_appears_in_logs(monkeypatch, notify_configured, caplog):
+    """成功路径与失败路径的日志里都不许出现共享密钥(它只该进 HMAC)。"""
+    import logging
+
+    class _Propagate(logging.Handler):
+        def emit(self, record):
+            logging.getLogger("caplog-bridge").handle(record)
+
+    handler_id = ops_notify.logger.add(
+        lambda msg: caplog.records.append(
+            logging.LogRecord("loguru", logging.WARNING, __file__, 0, str(msg), (), None)
+        )
+    )
+    try:
+        monkeypatch.setattr(
+            ops_notify.httpx, "post",
+            lambda *a, **k: _FakeResponse(401, {"error": "bad signature"}),
+        )
+        res = ops_notify.notify("t", "k", {"first": "x"})
+        assert res["ok"] is False
+
+        def boom(*_a, **_k):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(ops_notify.httpx, "post", boom)
+        ops_notify.notify("t", "k", {"first": "x"})
+    finally:
+        ops_notify.logger.remove(handler_id)
+
+    blob = "\n".join(r.getMessage() for r in caplog.records)
+    assert "test-shared-secret" not in blob
+    assert blob  # 确实抓到了日志(否则这条断言是空转的假绿)
+
+
+# ---------------- events 追加 ----------------
+
+
+def test_append_event_writes_single_valid_json_line(tmp_path):
+    """events 行必须是**单行合法 JSON**,且带秘书状态层约定的必填键。"""
+    target = tmp_path / "events.jsonl"
+    ok = ops_notify.append_event(
+        "队列疑似僵死:20 单 queued 零认领", evidence=["job-abc"], next_="查 worker 是否活着",
+        path=str(target),
+    )
+    assert ok is True
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    row = json.loads(lines[0])
+    for key in ("ts", "actor", "type", "subject", "status"):
+        assert key in row
+    assert row["actor"] == "xhs-server-sentinel"
+    assert row["type"] == "incident"
+    assert isinstance(row["evidence"], list)
+
+
+def test_append_event_is_append_only(tmp_path):
+    """第二次写不许覆盖第一次(多条线共写一个文件,整份重写会静默吃掉别人的行)。"""
+    target = tmp_path / "events.jsonl"
+    target.write_text('{"ts":"x","actor":"别人","type":"progress","subject":"在写","status":"doing"}\n',
+                      encoding="utf-8")
+    ops_notify.append_event("哨兵的事故", path=str(target))
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["actor"] == "别人"
+
+
+def test_append_event_swallows_unwritable_path(tmp_path):
+    """路径写不进去(跨仓目录不存在/无权限)只返回 False,不抛。"""
+    assert ops_notify.append_event("x", path=str(tmp_path / "无此目录" / "events.jsonl")) is False
+
+
+def test_raise_alert_writes_event_before_push_and_records_push_failure(tmp_path, monkeypatch,
+                                                                      notify_configured):
+    """双写次序:事故行先落地;推送失败再补一条"告警没送到"的事故行。"""
+    target = tmp_path / "events.jsonl"
+    monkeypatch.setattr(ops_notify.httpx, "post", lambda *a, **k: _FakeResponse(500, {}))
+
+    res = ops_notify.raise_alert(
+        "xhs.queue_stall", "xhs.queue_stall:1", {"first": "队列疑似僵死"},
+        subject="队列疑似僵死", evidence=["job-abc"], events_path=str(target),
+    )
+
+    assert res["ok"] is False
+    rows = [json.loads(x) for x in target.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert rows[0]["subject"] == "队列疑似僵死"
+    assert "告警推送未送达" in rows[1]["subject"]
+
+
+def test_raise_alert_no_extra_event_when_delivered(tmp_path, monkeypatch, notify_configured):
+    """推送成功就只留一条事故行(别把成功也写成两行,台账会被自己刷脏)。"""
+    target = tmp_path / "events.jsonl"
+    monkeypatch.setattr(ops_notify.httpx, "post", lambda *a, **k: _FakeResponse(200, {"delivered": 2}))
+
+    res = ops_notify.raise_alert("t", "k", {"first": "x"}, subject="事故", events_path=str(target))
+
+    assert res["ok"] is True
+    assert len(target.read_text(encoding="utf-8").splitlines()) == 1

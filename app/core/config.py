@@ -403,6 +403,30 @@ class Settings(BaseSettings):
     # 51 次/时(红线 10 倍)。运营配额闸限的是并发未终态数,限不住速率,故加此帽。
     ACCOUNT_HOURLY_OPERATOR_SESSION_CAP: int = 12
 
+    # ── 运维告警出声(ops_notify + 哨兵)──
+    # 内部告警端点(主后端持有服务号 access_token,本服务只当哑管道,**绝不自建推送**)。
+    # 三键任一为空 = 推送关闭,哨兵只写 events.jsonl 与日志 —— 开发/测试环境本就不该外发。
+    NBDPSY_WECHAT_NOTIFY_URL: str = ""
+    NBDPSY_WECHAT_NOTIFY_SOURCE: str = ""
+    NBDPSY_WECHAT_NOTIFY_SECRET: str = ""
+    # 事故台账(NBDpsy 秘书状态层,只追加;跨仓绝对路径,写不进去只 warning 不影响主流程)
+    OPS_EVENTS_PATH: str = "/home/roots/NBDpsy/docs/secretary/state/events.jsonl"
+    # 哨兵巡检周期(秒,0=关闭)。**住 api 进程**:worker 是被监控者,自己证明不了自己活着。
+    QUEUE_SENTINEL_INTERVAL: int = 120
+    # 队列僵死阈值(秒):queued 行等待超过此值、且所属账号没有任何在跑任务 → 判派发侧僵死。
+    # 2026-08-22 事故里派发循环停了 56 分钟,20 单零认领;600s 足够躲开正常排队的抖动。
+    QUEUE_STALL_AFTER_S: int = 600
+    # 素脸阈值(秒):视频笔记发布完成超此时长仍无「封面真挂上」的凭据 → 判素脸。
+    # 给的是补救单跑完的余量(改封面走更新页,一次会话几分钟,再算上排队)。
+    BARE_COVER_AFTER_S: int = 1800
+    # 素脸回看窗口(秒):只查这段时间内发布的笔记。**不是省算力,是限噪音** —— 没人处理的
+    # 老素脸每次 api 重启都再喊一遍,喊到最后就没人听了(内存态去重活不过重启)。
+    BARE_COVER_LOOKBACK_S: int = 604800
+    # 单轮素脸推送条数上限:超过就合并成一条"素脸 N 篇"(events 仍逐篇留全量)。
+    # 实测依据:上线首轮近 7 天有 18 篇候选、15 篇已补救,真素脸 3 篇 —— 但发布侧封面
+    # 一旦整体回归就是十几条同时炸,把老板微信刷屏的告警等于没有告警。
+    BARE_COVER_MAX_ALERTS_PER_CYCLE: int = 3
+
     # 发布笔记默认 @ 哪几个账号(逗号分隔昵称)。三薯是小红书官方运营号,@ 它们蹭官方流量
     # (老板直令:所有笔记默认带上)。调用方可在 POST /api/publish-jobs 用 mentions 覆盖,
     # 显式传 [] 则这篇不 @ 任何人。改这里只影响**之后**新建的任务:默认值在建 job 那一刻
