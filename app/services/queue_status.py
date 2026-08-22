@@ -303,7 +303,7 @@ async def _build_in(
     queue = await _account_queue(session, account_id, now)
     running = await _running_of(session, account_id)
     events = await _session_events(session, account_id, cutoff)
-    busy_accounts = await _busy_accounts(session)
+    busy = await busy_accounts(session)
 
     position = next(
         (i + 1 for i, (_key, src, jid) in enumerate(queue) if src == source and jid == job_id),
@@ -326,10 +326,10 @@ async def _build_in(
         # 同号严格串行:该号已有子进程在跑,后面的一律等它跑完(派发层第一道 continue)
         blocked_by = BLOCKED_ACCOUNT_BUSY
         detail = {"running_id": running["id"], "running_kind": running["kind"]}
-    elif len(busy_accounts) >= max_procs:
+    elif len(busy) >= max_procs:
         # 全局子进程封顶,余下账号排队等下轮(派发层第二道 break)
         blocked_by = BLOCKED_GLOBAL_CONCURRENCY
-        detail = {"running_procs": len(busy_accounts), "max_procs": max_procs}
+        detail = {"running_procs": len(busy), "max_procs": max_procs}
     elif not cap_allows(
         layer,
         budget=session_cap - used,
@@ -473,8 +473,12 @@ async def _session_events(session, account_id: int, cutoff: datetime) -> list:
     return events
 
 
-async def _busy_accounts(session) -> set:
-    """库里有任务在跑的账号集合 —— worker ``self._procs`` 的等价代理(同号至多 1 个子进程)。"""
+async def busy_accounts(session) -> set:
+    """库里有任务在跑的账号集合 —— worker ``self._procs`` 的等价代理(同号至多 1 个子进程)。
+
+    队列哨兵(``queue_sentinel``)判"这条 queued 是不是被卡住了"也用它:排队等自己号上一个
+    任务跑完是**正常排队**,不是僵死。判据与派发层/读侧同一份,三方才不会各说一个答案。
+    """
     busy = set()
     for row in (
         await session.execute(
