@@ -9,9 +9,12 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from sqlalchemy import select
+
 from app.models.browser_job import BrowserJob
 from app.models.publish_job import PublishJob
 from app.models.xhs_account import XhsAccount
+from app.services.note_visibility import start_change as _REAL_START_CHANGE
 from app.services.queue_sentinel import QueueSentinel
 
 
@@ -37,7 +40,95 @@ def notifier():
     return FakeNotifier()
 
 
+class _StarterSpy:
+    """假的 note_visibility.start_change(真件是同步 sqlite 写,单测绝不真调)。"""
+
+    def __init__(self, boom=False):
+        self.calls = []
+        self.boom = boom
+
+    def __call__(self, account_id, note_id, title, target_privacy, operator_id):
+        if self.boom:
+            raise RuntimeError("enqueue 挂了")
+        self.calls.append({"account_id": account_id, "note_id": note_id, "title": title,
+                           "target_privacy": target_privacy, "operator_id": operator_id})
+        return f"vis-{len(self.calls)}"
+
+
+class _LiveFire(BaseException):
+    """实弹告警。**故意继承 BaseException**:被测代码里到处是 ``except Exception``
+    的 fail-safe(那是生产该有的姿态),普通异常会被它们温柔地吞掉 —— 于是"忘了注假件"
+    仍然是静默的,只是从"放火"变成"绿着但什么都没测"。继承 BaseException 才能穿过去,
+    让**忘记本身变红**。pytest 自己的 Failed 出于同样理由也是 BaseException。
+    """
+
+
+class _LiveFireGuard:
+    """任何"真件"被测试调到就当场炸,并说清该怎么改。
+
+    2026-08-23 事故:全量门禁跑在生产树(带 .env + 生产库 + 真 cookie),素脸用例走到
+    ``_auto_private`` 时调了**真** ``note_visibility.start_change`` → 写进生产
+    browser_jobs → inline 链真开 Camoufox 用真号 cookie 登录、滚创作中心。冻结窗口内
+    烧掉约 4 次真会话(风控红线是 4 次/小时)。
+
+    根子不是"那几个用例忘了注 spy",而是**忘了会静默生效**:少注一个假件,测试照样绿,
+    代价却由生产账号承担。所以这一层不做兜底做**闸**——真件一旦被调到就红,
+    "忘了"从此是可见的。
+    """
+
+    def __init__(self, what: str):
+        self.what = what
+
+    def __call__(self, *args, **kwargs):
+        raise _LiveFire(
+            f"测试触碰了真件 {self.what}!哨兵测试**绝不允许**打到真库/真浏览器/真端点。"
+            f"改法:给 QueueSentinel 注入 visibility_starter=_StarterSpy(),"
+            f"或用 _sentinel() 这个帮手(它默认就注了)。"
+        )
+
+
+@pytest.fixture(autouse=True)
+def _no_live_fire(db_factory, tmp_path, monkeypatch):
+    """**测试环境自立**:哨兵测试不许从 ambient ``.env`` 继承任何东西。
+
+    "只在没有生产数据的环境里才绿"是假绿的镜像 —— 同一份测试,在干净 worktree 里绿、
+    在生产树里放火。故这里把每一条通往真实世界的路都掐死并**钉死判据相关的配置**:
+
+    1. 真 ``start_change`` / 真 ``httpx.post`` → 调到即红(见 _LiveFireGuard);
+    2. ``db_module.engine``/``async_session`` → 指到本测试的临时库。即便有人绕过第 1 层,
+       写也只会落在 tmp 里(``current_db_path()`` 读的就是这个模块属性);
+    3. 事故台账路径 → tmp,绝不追加进 NBDpsy 那份共享 events.jsonl;
+    4. 推送三键 → 空(=推送关闭),生产树里它们非空;
+    5. 会话闸/并发上限 → 钉死默认值:queue_status 的 ``blocked_by`` 判据吃它们,
+       生产 .env 调过帽值会让"满帽不算僵死"那几条用例莫名其妙地红或绿。
+    """
+    import app.core.db as db_module
+    from app.core.config import settings
+    from app.services import note_visibility
+    from app.services import ops_notify
+
+    monkeypatch.setattr(note_visibility, "start_change",
+                        _LiveFireGuard("note_visibility.start_change(会真开浏览器)"))
+    monkeypatch.setattr(ops_notify.httpx, "post",
+                        _LiveFireGuard("httpx.post(会真发微信告警)"))
+    monkeypatch.setattr(db_module, "engine", db_factory.kw["bind"])
+    monkeypatch.setattr(db_module, "async_session", db_factory)
+    monkeypatch.setattr(settings, "OPS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    for key in ("NBDPSY_WECHAT_NOTIFY_URL", "NBDPSY_WECHAT_NOTIFY_SOURCE",
+                "NBDPSY_WECHAT_NOTIFY_SECRET"):
+        monkeypatch.setattr(settings, key, "")
+    monkeypatch.setattr(settings, "AUTO_PRIVATE_ON_BARE_COVER", True)
+    monkeypatch.setattr(settings, "ACCOUNT_HOURLY_SESSION_CAP", 4)
+    monkeypatch.setattr(settings, "ACCOUNT_HOURLY_OPERATOR_SESSION_CAP", 12)
+    monkeypatch.setattr(settings, "BROWSER_CONCURRENCY", 6)
+
+
 def _sentinel(db_factory, notifier, **kw):
+    """建哨兵。**默认就注 spy**:让"安全"成为不用记的默认,而不是每个用例的自觉。
+
+    真要断言入队行为的用例自己传 ``visibility_starter=``(覆盖这里的默认)。
+    """
+    kw.setdefault("visibility_starter", _StarterSpy())
     return QueueSentinel(db_factory, notifier=notifier, **kw)
 
 
@@ -296,8 +387,12 @@ async def test_bare_cover_alerts_when_no_evidence(db_factory, notifier):
     assert a["event_type"] == "xhs.bare_cover"
     assert a["dedupe_key"] == "xhs.bare_cover:job1"   # 恒定用 job id,note_id 会漂
     assert "NBDpsy聊心理" in a["fields"]["keyword2"]
-    assert a["fields"]["keyword1"] == "视频笔记没封面"
     assert a["fields"]["keyword4"] == "回执失败"
+    # 按**生产默认**(AUTO_PRIVATE 开)走:确认素脸的同时已排队转私密,文案随之。
+    # ⚠️ 这条断言此前写的是"视频笔记没封面",而且是**绿的** —— 因为那时没注 spy,
+    # 真 start_change 在干净 worktree 里打到不存在的库、静默失败,于是没进转私密分支。
+    # 也就是说旧的绿是实弹哑火喂出来的:同一份测试在生产树里会真开浏览器(2026-08-23 事故)。
+    assert a["fields"]["keyword1"] == "素脸已排队转私密"
 
 
 async def test_missing_receipt_is_reported_as_unknown_not_as_failure(db_factory, notifier):
@@ -989,21 +1084,6 @@ def _visibility_job(job_id="vis1", note_id="note-abc", status="queued", target=1
     )
 
 
-class _StarterSpy:
-    """假的 note_visibility.start_change(真件是同步 sqlite 写,单测绝不真调)。"""
-
-    def __init__(self, boom=False):
-        self.calls = []
-        self.boom = boom
-
-    def __call__(self, account_id, note_id, title, target_privacy, operator_id):
-        if self.boom:
-            raise RuntimeError("enqueue 挂了")
-        self.calls.append({"account_id": account_id, "note_id": note_id, "title": title,
-                           "target_privacy": target_privacy, "operator_id": operator_id})
-        return f"vis-{len(self.calls)}"
-
-
 async def test_confirmed_bare_cover_queues_auto_private(db_factory, notifier):
     """**F 的牙**:确认真素脸 → 转私密任务入队 + 告警文案说「已排队转仅自己可见」。"""
     starter = _StarterSpy()
@@ -1175,3 +1255,92 @@ async def test_recovered_copy_normal_when_never_privated(db_factory, notifier):
 
     rec = notifier.alerts[-1]["fields"]
     assert rec["keyword2"] == "已确认挂上 自动核销" and rec["keyword4"] == "自动核销"
+
+
+# ---------------- 加固:测试环境自立(2026-08-23 生产树门禁事故)----------------
+
+
+async def test_never_touches_production_even_with_prod_config_present(db_factory, notifier,
+                                                                     monkeypatch, tmp_path):
+    """**事故的牙**:即便配置看起来"就是生产"(三键非空 + DATABASE_URL 指真文件),
+    素脸链路仍然只走假件——零真 HTTP、零真 start_change、零真库写入。
+
+    2026-08-23:全量门禁被跑在生产树(带 .env + 生产库 + 真 cookie),素脸用例调到真
+    ``start_change`` → 写进生产 browser_jobs → inline 链**真开 Camoufox 用真号 cookie
+    登录、滚创作中心**,冻结窗口内烧掉约 4 次真会话(风控红线是 4 次/小时)。
+
+    根子不是"那几个用例忘了注假件",是**忘了会静默生效**:少注一个假件测试照样绿,
+    代价由生产账号承担。所以判据不能是"我记得注了",得是"真件被调到就红"。
+    """
+    from app.core.config import settings
+    from app.services import note_visibility
+
+    # 把环境伪装成生产:三键非空、库指向一个真实存在的文件路径
+    fake_db = tmp_path / "looks_like_prod.db"
+    fake_db.write_bytes(b"")
+    monkeypatch.setattr(settings, "NBDPSY_WECHAT_NOTIFY_URL", "https://database.invalid/send")
+    monkeypatch.setattr(settings, "NBDPSY_WECHAT_NOTIFY_SOURCE", "xhs-server")
+    monkeypatch.setattr(settings, "NBDPSY_WECHAT_NOTIFY_SECRET", "looks-real")
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{fake_db}")
+
+    starter = _StarterSpy()
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800, visibility_starter=starter)
+
+    res = await s.check_bare_cover()          # 真件是会炸的闸,能跑完就说明没碰它
+
+    assert res["auto_privated"] == 1 and len(starter.calls) == 1
+    assert isinstance(note_visibility.start_change, _LiveFireGuard)   # 闸仍在位
+    assert fake_db.read_bytes() == b""        # 那个"像生产"的库一个字节都没被写
+
+
+async def test_forgetting_the_spy_is_red_not_silent(db_factory, notifier):
+    """**闸本身的牙**:不注假件就当场红,不许静默走真件。
+
+    钉的是"忘了"这个动作的后果形状:必须是**红**,不能是"绿着但在放火",也不能是
+    "绿着但什么都没测"。第一版这条用例断言的是 ``auto_privated == 0`` —— 它确实过,
+    但过的原因是闸的异常被 ``_auto_private`` 的 ``except Exception`` 吞了,
+    等于把"忘了"又变回静默。改成 BaseException 才真的穿得过去。
+    """
+    s = QueueSentinel(db_factory, notifier=notifier, bare_cover_after=1800)   # 刻意不注
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}))
+
+    with pytest.raises(_LiveFire, match="start_change"):
+        await s.check_bare_cover()
+
+
+async def test_real_enqueue_lands_in_the_test_db_not_the_ambient_one(db_factory, notifier,
+                                                                    monkeypatch):
+    """**唯一放行真 start_change 的用例**——用来证明"写落在测试库里"这层防线真的在。
+
+    2026-08-23 事故的技术根子是:``start_change`` 走 ``enqueue_sync(current_db_path())``,
+    而 ``current_db_path()`` 读的是 ``db_module.engine`` —— 测试的隔离库是 db_factory
+    另建的,**两者不是同一个**。于是在生产树里,这一行写进的是生产 browser_jobs。
+
+    这里放行真件(但掐掉 ``spawn_inline``,那是真开浏览器那一步),断言:
+    ①任务真的落库了(payload 形状对);②落的是**测试库**。第①条顺带兑现了裁决要的
+    「模拟封面校验失败→断言转私密任务已入队」那条集成用例。
+    """
+    import json as _json
+
+    from app.services import browser_jobs_repo
+
+    # ⛔ 掐掉进程内执行:那一步会真起 camoufox。只验"入队",不验"执行"。
+    monkeypatch.setattr(browser_jobs_repo, "spawn_inline", lambda *a, **k: None)
+    await _add(db_factory, _account(), _video_job(cover_receipt={"status": "error"}))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800,
+                  visibility_starter=_REAL_START_CHANGE)
+
+    res = await s.check_bare_cover()
+
+    assert res["auto_privated"] == 1
+    async with db_factory() as session:
+        rows = (await session.execute(
+            select(BrowserJob).where(BrowserJob.kind == "note_visibility")
+        )).scalars().all()
+    assert len(rows) == 1, "转私密任务没落进**测试库**(多半写到 ambient 库去了)"
+    payload = _json.loads(rows[0].payload)
+    assert payload["note_id"] == "note-abc"
+    assert payload["target_privacy"] == 1
+    assert payload["operator_id"] == 0
+    assert rows[0].status == "queued"
