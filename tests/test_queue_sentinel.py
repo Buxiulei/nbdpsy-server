@@ -78,13 +78,12 @@ async def test_stalled_queue_triggers_one_alert(db_factory, notifier):
     a = notifier.alerts[0]
     assert a["event_type"] == "xhs.queue_stall"
     assert a["dedupe_key"].startswith("xhs.queue_stall:")
-    # ⛔ 告警里写账号名称不写编号(账号行在 keyword4——keyword3 是端点的时间槽)
-    assert "NBDpsy聊心理" in a["fields"]["keyword4"]
+    # ⛔ 账号名要出现在**可见格**里(keyword2)——只进 keyword4 等于老板看不到
+    assert "NBDpsy聊心理" in a["fields"]["keyword2"]
+    assert "队列僵死" in a["fields"]["keyword1"] and "5" not in a["fields"]["keyword1"]
     # 判据纪律:原因未知就写未知,不替人押一个可能性
     assert "未知" in a["fields"]["remark"]
-    # keyword3 恒为北京时间(端点映 time6,放文案会 47003 静默死)
-    import re as _re
-    assert _re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$", a["fields"]["keyword3"])
+    assert a["fields"]["keyword3"] == ""      # time6 交给端点填
 
 
 async def test_persistent_stall_does_not_realert(db_factory, notifier):
@@ -296,7 +295,8 @@ async def test_bare_cover_alerts_when_no_evidence(db_factory, notifier):
     a = notifier.alerts[0]
     assert a["event_type"] == "xhs.bare_cover"
     assert a["dedupe_key"] == "xhs.bare_cover:job1"   # 恒定用 job id,note_id 会漂
-    assert "NBDpsy聊心理" in a["fields"]["keyword1"]
+    assert "NBDpsy聊心理" in a["fields"]["keyword2"]
+    assert a["fields"]["keyword1"] == "视频笔记没封面"
     assert a["fields"]["keyword4"] == "回执失败"
 
 
@@ -541,8 +541,8 @@ async def test_long_field_degrades_to_count_not_truncated_name(db_factory, notif
     await s.check_queue_stall()
 
     fields = notifier.alerts[0]["fields"]
-    assert fields["keyword4"] == "涉及:2 个号"    # 账号行挪到 keyword4(keyword3 归时间槽)
-    assert len(fields["keyword4"]) <= 20
+    assert "2 个号" in fields["keyword2"]        # 装不下就报个数,绝不给半个名字
+    assert len(fields["keyword2"]) <= 20
 
 
 # ---------------- P0:僵尸在跑行(worker 死了,而"解释"还活着)----------------
@@ -862,9 +862,9 @@ async def test_single_bare_alert_account_name_not_truncated(db_factory, notifier
 
     await s.check_bare_cover()
 
-    kw1 = notifier.alerts[0]["fields"]["keyword1"]
-    assert "…" not in kw1 and not kw1.startswith("账号:NBDpsy-非常长")
-    assert kw1 == "账号:1 个号"      # 名字本身也超格 → 只能降级成计数,但绝不给半个名字
+    kw2 = notifier.alerts[0]["fields"]["keyword2"]
+    assert "…" not in kw2 and not kw2.startswith("NBDpsy-非常长的账号名称占满整格还")
+    assert kw2 == "1 个号"      # 名字本身也超格 → 只能降级成计数,但绝不给半个名字
 
 
 # ---------------- 修一:告警槽契约(结构牙,拦未来新增路径)----------------
@@ -884,7 +884,10 @@ async def _drive_every_alert_path(db_factory) -> list[dict]:
                   max_alerts_per_cycle=3, auto_private=False)
 
     # ① 队列僵死 + ② 恢复
-    await _add(db_factory, _account(), _queued(job_id="j1", minutes_ago=30, operator_id=0))
+    # 账号名刻意取"长到单独一段不超格、但拼上前半截就超"的长度(17 字):
+    # 各段各自"没超"、合起来超,正是 0.24.18 结构牙抓到的那个坑,短名字构造不出来。
+    await _add(db_factory, _account(1, "NBDpsy-亲密关系与自我探索"),
+               _queued(job_id="j1", minutes_ago=30, operator_id=0))
     await s.check_queue_stall()
     await s.check_queue_stall()
     async with db_factory() as session:
@@ -943,22 +946,32 @@ async def test_every_alert_path_fills_all_six_slots(db_factory):
     from app.services.ops_notify import FIELD_KEYS
 
     for fields in await _drive_every_alert_path(db_factory):
-        missing = [k for k in FIELD_KEYS if not str(fields.get(k) or "").strip()]
-        assert not missing, f"告警缺槽 {missing}: {fields}"
+        # 判「键在不在」而不是「值空不空」:keyword3 现在就该是空串(端点自填时间),
+        # 空值是否允许按槽而异,可见格那两个由结构牙③单独管。
         assert set(fields) == set(FIELD_KEYS), f"槽名不对: {sorted(fields)}"
+        for key in FIELD_KEYS:
+            assert isinstance(fields[key], str), f"槽 {key} 不是字符串: {fields}"
 
 
-async def test_every_alert_path_puts_beijing_time_in_keyword3(db_factory):
-    """**结构牙②**:keyword3 恒为 `YYYY-MM-DD HH:MM`(端点映微信模板 time6)。
+async def test_every_alert_path_leaves_keyword3_empty(db_factory):
+    """**结构牙②**:keyword3 恒空(端点映 time6,见空自填北京时间)。"""
+    for fields in await _drive_every_alert_path(db_factory):
+        assert fields["keyword3"] == "", f"keyword3 该留给端点填: {fields}"
 
-    2026-08-22 真发实测:keyword3="链路验收" → 47003 data.time6.value invalid → 502
-    连败两发;换成 "2026-08-22 17:10" 一发 200。放文案进这个槽 = 那条告警的微信腿
-    静默死(events 腿照常写,所以更难发现)。
+
+async def test_every_alert_path_says_it_all_in_two_visible_slots(db_factory):
+    """**结构牙③**:keyword1/keyword2 非空且 ≤20 字。
+
+    这两格是模板腿上**唯一渲染**的可见面(first/keyword4/remark 只进兜底客服消息,
+    而那条腿受 48h 互动窗限制常态失效 = 等于不存在)。可见格空着 = 把人叫来了却什么
+    都没说;超 20 字会被微信静默截断。新增告警路径若把关键信息堆进 remark,红的是这条。
     """
-    from app.services.ops_notify import TIME_SLOT_RE
+    from app.services.ops_notify import FIELD_MAX, VISIBLE_KEYS
 
     for fields in await _drive_every_alert_path(db_factory):
-        assert TIME_SLOT_RE.match(fields["keyword3"]), f"keyword3 不是时间槽: {fields}"
+        for key in VISIBLE_KEYS:
+            assert fields[key].strip(), f"可见格 {key} 空着: {fields}"
+            assert len(fields[key]) <= FIELD_MAX, f"可见格 {key} 超 20 字: {fields}"
 
 
 # ---------------- 修二:整改 F 自动转私密 ----------------
@@ -1005,9 +1018,10 @@ async def test_confirmed_bare_cover_queues_auto_private(db_factory, notifier):
     call = starter.calls[0]
     assert call["note_id"] == "note-abc" and call["target_privacy"] == 1
     assert call["account_id"] == 1 and call["operator_id"] == 0
-    # 文案:说排队不说已转(这一刻任务还在队列里,说"已转"是把行动当效果宣布)
+    # 文案:说排队不说已转(这一刻任务还在队列里,说"已转"是把行动当效果宣布);
+    # 且这件事必须出现在**可见格**里,不能只写在 remark(老板看不到那一格)
     a = notifier.alerts[0]
-    assert a["fields"]["keyword2"] == "已排队转仅自己可见"
+    assert a["fields"]["keyword1"] == "素脸已排队转私密"
     assert "人工转回公开" in a["fields"]["remark"]
     assert "已自动排队转为仅自己可见" in a["subject"]
 
@@ -1145,7 +1159,7 @@ async def test_recovered_copy_says_note_is_still_private(db_factory, notifier):
 
     assert res["recovered"] == 1
     rec = notifier.alerts[-1]["fields"]
-    assert rec["keyword2"] == "仍是仅自己可见"
+    assert rec["keyword2"] == "仍私密 待人工转公开"    # 可见格自己说清"还没完"
     assert "人工转回公开" in rec["remark"]
     assert rec["keyword4"] == "待人工转公开"
 
@@ -1160,4 +1174,4 @@ async def test_recovered_copy_normal_when_never_privated(db_factory, notifier):
     await s.check_bare_cover()
 
     rec = notifier.alerts[-1]["fields"]
-    assert rec["keyword2"] == "已确认挂上" and rec["keyword4"] == "自动核销"
+    assert rec["keyword2"] == "已确认挂上 自动核销" and rec["keyword4"] == "自动核销"

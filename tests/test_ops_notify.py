@@ -265,51 +265,46 @@ def test_real_push_failure_still_writes_the_failed_event(tmp_path, monkeypatch, 
     assert "告警推送未送达" in json.loads(rows[1])["subject"]
 
 
-# ---------------- 时间槽契约(keyword3 → 微信模板 time6)----------------
+# ---------------- 槽契约(可见面只有 keyword1/keyword2)----------------
 
 
-def test_slot_time_converts_naive_utc_to_beijing():
-    """库里的时间是 naive UTC,槽里要的是北京时间(差 8 小时,错了就是 47003)。"""
-    from datetime import datetime as _dt
-
-    assert ops_notify.slot_time(_dt(2026, 8, 22, 1, 15)) == "2026-08-22 09:15"
-    assert ops_notify.TIME_SLOT_RE.match(ops_notify.slot_time())
-
-
-def test_compose_fields_gives_six_slots_with_time_in_keyword3():
-    """composer 是唯一入口:六槽齐全 + keyword3 恒为时间。"""
-    f = ops_notify.compose_fields(first="a", keyword1="b", keyword2="c",
-                                  when=None, keyword4="d", remark="e")
+def test_compose_fields_leaves_time_slot_empty():
+    """keyword3 恒空串:端点见空自填北京时间,自己拼只多一种拼错的方式。"""
+    f = ops_notify.compose_fields(keyword1="a", keyword2="b")
     assert set(f) == set(ops_notify.FIELD_KEYS)
-    assert ops_notify.TIME_SLOT_RE.match(f["keyword3"])
+    assert f["keyword3"] == ""
+    # 两个可见格没有默认值(写告警时必须先想清楚这两格说什么)
+    with pytest.raises(TypeError):
+        ops_notify.compose_fields(first="只写了看不见的那格")
 
 
 def test_notify_repairs_and_shouts_when_a_path_bypasses_composer(monkeypatch,
                                                                  notify_configured, caplog):
     """绕开 composer 的 fields 在发送前被就地修补,并按 ERROR 大声记。
 
-    为什么修而不是拒发:修完那条告警至少还能到人,拒发就只剩没人读的 events 腿。
-    但**修本身就是 bug 的证据**,所以日志必须刺眼——真出现说明有路径漏接了 composer。
+    两种修:①可见格空着(=把人叫来了什么都没说);②keyword3 非空(那一格是 time6,
+    端点会拿它当时间解析,存量调用方塞文案已经害端点加过一层兜底)。
+    **修本身就是 bug 的证据**,所以日志必须刺眼。
     """
-    import logging
-
     captured = []
     sink = ops_notify.logger.add(lambda m: captured.append(str(m)), level="ERROR")
     got = {}
     monkeypatch.setattr(
         ops_notify.httpx, "post",
         lambda url, content=None, headers=None, timeout=None: (
-            got.update(body=json.loads(content.decode("utf-8"))) or _FakeResponse(200, {"delivered": 1})
+            got.update(body=json.loads(content.decode("utf-8")))
+            or _FakeResponse(200, {"delivered": 1})
         ),
     )
     try:
-        ops_notify.notify("t", "k", {"first": "x", "keyword3": "链路验收"})   # 缺三槽 + 槽放文案
+        ops_notify.notify("t", "k", {"first": "x", "keyword3": "链路验收"})
     finally:
         ops_notify.logger.remove(sink)
 
     fields = got["body"]["fields"]
     assert set(fields) == set(ops_notify.FIELD_KEYS)
-    assert ops_notify.TIME_SLOT_RE.match(fields["keyword3"])
+    assert fields["keyword3"] == ""
+    assert fields["keyword1"] and fields["keyword2"]      # 可见格被填上了刺眼的占位
     assert any("绕开了 compose_fields" in line for line in captured)
 
 
@@ -319,10 +314,11 @@ def test_extra_keys_are_dropped_before_send(monkeypatch, notify_configured):
     monkeypatch.setattr(
         ops_notify.httpx, "post",
         lambda url, content=None, headers=None, timeout=None: (
-            got.update(body=json.loads(content.decode("utf-8"))) or _FakeResponse(200, {"delivered": 1})
+            got.update(body=json.loads(content.decode("utf-8")))
+            or _FakeResponse(200, {"delivered": 1})
         ),
     )
-    ops_notify.notify("t", "k", dict(ops_notify.compose_fields(
-        first="a", keyword1="b", keyword2="c", when=None, keyword4="d", remark="e"), extra="x"))
+    ops_notify.notify("t", "k", dict(
+        ops_notify.compose_fields(keyword1="a", keyword2="b"), extra="x"))
 
     assert set(got["body"]["fields"]) == set(ops_notify.FIELD_KEYS)
