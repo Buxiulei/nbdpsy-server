@@ -159,7 +159,8 @@ class CoverPage:
                  confirm_never_enables=False, modal_never_closes=False,
                  preview_unchanged=False, settle_after_s=0.0, never_settles=False,
                  recommend_spins_forever=False, nocover_clears_early=False,
-                 state_unreadable_after_confirm=False, entry_rect_ready_after_s=0.0):
+                 state_unreadable_after_confirm=False, entry_rect_ready_after_s=0.0,
+                 platform_writes_at_s=0.0, state_ready_after_s=0.0):
         self.no_cover = no_cover
         self.fingerprint = fingerprint
         self.section_absent = section_absent
@@ -186,6 +187,12 @@ class CoverPage:
         # 确认后封面区现状整窗读不出(.operator 判据取不到):「判不出」必须报「不知道」,
         # 不许谎报成「没变」
         self.state_unreadable_after_confirm = state_unreadable_after_confirm
+        # 平台自家的首帧/推荐封面生成器:一个在我们编辑期间**一直在跑的第三方异步写手**。
+        # 到点了往还空着的封面区填**它自己**那张图(noCover 不动 —— 平台首帧仍是平台首帧)。
+        # 这正是 P0 假 done 的来源:拿分钟前那个空基线去比,它写的图会被读成"我们换上了"。
+        self.platform_writes_at_s = platform_writes_at_s
+        # 现状读晚挂载:T 之前封面区状态一律读不出(视频刚转码完那一刻的实况候选)
+        self.state_ready_after_s = state_ready_after_s
         self._confirmed = False
 
         self.modal_open = False
@@ -196,6 +203,12 @@ class CoverPage:
         self._settle_at = None
 
     # ---- 过渡态(封面上传中 / 智能推荐封面生成中)----
+
+    def _platform_writer(self):
+        """到点就把**平台自己**那张首帧填进空着的封面区(只填空,不覆盖已有指纹)。"""
+        if (self.platform_writes_at_s and self.clock.now >= self.platform_writes_at_s
+                and not self.fingerprint):
+            self.fingerprint = "cdn/platform-frame-0"
 
     def _in_transition(self):
         """还停在平台过渡态吗;到点了就当场收敛(指纹换成自定义图)。"""
@@ -258,9 +271,12 @@ class CoverPage:
         if "noCover" in js:
             if self.section_absent or self.state_unreadable:
                 return None
+            if self.state_ready_after_s and self.clock.now < self.state_ready_after_s:
+                return None
             if self.state_unreadable_after_confirm and self._confirmed:
                 return None
             self._in_transition()
+            self._platform_writer()
             return {"no_cover": self.no_cover, "fingerprint": self.fingerprint}
         return None
 
@@ -384,8 +400,9 @@ def test_publish_context_never_skips_on_already_custom():
     assert outcome["status"] == "error", outcome
     assert "cover_state_unexpected_custom" in outcome["reason"]
     assert human.clicks == [], "判不出就不动手,一次点击都不该发"
-    # 两种解释并列,不许把其中一种写成主叙述
-    assert "两种解释" in outcome["reason"]
+    # 多种解释并列且**名单不封口**:不许把其中一种写成主叙述,也不许拿"就这两种"装穷举
+    assert "三种解释" in outcome["reason"] and "名单不封口" in outcome["reason"]
+    assert "瞬时读数" in outcome["reason"], "漏了「平台正在生成推荐封面」这条可自愈的解释"
 
 
 def test_update_context_still_skips_on_already_custom():
@@ -436,6 +453,132 @@ def test_unknown_context_raises_instead_of_falling_back():
     page = CoverPage()
     with pytest.raises(KeyError):
         _apply(page, context="publlsh")
+
+
+# ---------------- 发布语境的两道时序闸(0.24.16 审查批必修)----------------
+#
+# 这两条闸都在回答同一个问题:**平台自己也在往这块区域写东西**,而我们的判据是"变了没"。
+# 一个第三方异步写手 + 一把分钟宽的尺子 = 它写的东西会被算到我们头上。
+
+
+def test_old_baseline_rule_would_call_platform_frame_a_success():
+    """先把这颗牙咬人的样子钉下来:**旧判据(不要求基线)会把平台首帧判成"换上了"**。
+
+    发布页 step6.4 跑在视频刚转码完那一刻,平台自动首帧可能还没画出来 → 基线指纹是空串。
+    随后 90s 收敛窗口里平台自己把首帧写进去,`'' → 首帧URL` 在旧判据下就是"变了" → done →
+    step7 照点 → **白封面配全绿回执**。新判据要求"有基线才比得了"。
+    """
+    empty_baseline = {"no_cover": True, "fingerprint": ""}
+    platform_wrote = {"no_cover": True, "fingerprint": "cdn/platform-frame-0"}
+
+    assert bnc._cover_changed(empty_baseline, platform_wrote) is True, (
+        "旧判据必须在这组读数上判 True —— 否则这条测试没在测任何东西"
+    )
+    assert bnc._cover_changed(
+        empty_baseline, platform_wrote, require_baseline_fingerprint=True) is False
+    # 有基线时照常认变化(新规则不能把正常成功一起误杀)
+    assert bnc._cover_changed(
+        {"no_cover": True, "fingerprint": "cdn/frame-0"},
+        {"no_cover": True, "fingerprint": "cdn/custom-1"},
+        require_baseline_fingerprint=True) is True
+
+
+def test_publish_empty_baseline_plus_platform_first_frame_is_not_done(monkeypatch):
+    """空基线 + 平台首帧在收敛窗口内落地 → **不得 done**(整条链上验一遍)。
+
+    我们自己那张图没换上(preview_unchanged),窗口里变的只有平台写的那张。旧逻辑必绿、
+    新逻辑必红 —— 这就是 P0 的复现用例。
+    """
+    page = CoverPage(fingerprint="", preview_unchanged=True, platform_writes_at_s=0.2)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, _human = _apply(page, context="publish")
+
+    assert page.fingerprint == "cdn/platform-frame-0", (
+        "平台写手没在窗口内落地,这条用例没复现出 P0 的现场"
+    )
+    assert outcome["status"] == "error", outcome
+    assert outcome["reason"].startswith("cover_preview_unchanged:")
+
+
+def test_publish_rereads_baseline_right_before_confirm(monkeypatch):
+    """点确定**前**重读基线:比对用的是秒前那个,不是分钟前那个。
+
+    构造:开局基线是空串;等「修改封面」矩形就位的那段时间里平台把首帧写了进去;等我们
+    点确定时,真正该比的基线已经是平台那张图。回执两个基线都给 —— 只报一个的话,首验时
+    分不清"平台在我们编辑期间写了首帧"还是"我们的图没上去"。
+    """
+    page = CoverPage(fingerprint="", preview_unchanged=True,
+                     platform_writes_at_s=0.5, entry_rect_ready_after_s=1.0)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, _human = _apply(page, context="publish")
+
+    observed = outcome["observed"]
+    assert observed["fingerprint_before"] == "", "开局基线应当是空串"
+    assert observed["fingerprint_settle_baseline"] == "cdn/platform-frame-0", (
+        "点确定前没重读基线 —— 比对窗口还是分钟级的"
+    )
+    assert outcome["status"] == "error"
+    assert "比对基线" in outcome["reason"]
+
+
+def test_publish_normal_success_still_done_after_recompression(monkeypatch):
+    """压窗之后正常成功仍然是 done(新闸不许把好单一起误杀)。"""
+    page = CoverPage()
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, human = _apply(page, context="publish")
+
+    assert outcome["status"] == "done", outcome
+    assert outcome["fingerprint_before"] == "cdn/frame-0"
+    assert outcome["fingerprint_settle_baseline"] == "cdn/frame-0"
+    assert outcome["fingerprint_after"] == "cdn/custom-1"
+    _assert_no_forbidden_click(human)
+
+
+def test_update_context_keeps_the_old_baseline_rule(monkeypatch):
+    """更新语境**不收紧**:空基线 + 指纹变化仍判 done(这条是刻意的,不是漏改)。
+
+    两点理由:①这条路径有连续生产绿单,而"空基线"在那里的成因不同(笔记已发布、封面
+    早就画好了,读出空串是读失败而不是"还没画");②更新链在**提交之后还有一道独立回读**
+    (`_cover_verified`),这里判错了那边还能兜住,而发布链没有第二道 —— 窗口一关就没了。
+    要改它得先有更新页的取证,不是顺手对齐。
+    """
+    page = CoverPage(fingerprint="", platform_writes_at_s=0.2)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, _human = _apply(page, context="update")
+
+    assert outcome["status"] == "done", outcome
+    assert "fingerprint_settle_baseline" not in outcome, (
+        "更新语境不该多出发布语境专用的回执字段"
+    )
+
+
+def test_publish_baseline_read_survives_late_mount(monkeypatch):
+    """现状读**晚挂载**:首读 None、二读正常 → 照常往下走,不判结构问题。
+
+    step6.4 跑在视频刚转码完那一刻,封面区/浮层/noCover 三样都可能还没挂上。一枪定生死
+    的话,三次退避重试**每次都撞同一个确定性时点** —— 那是系统性 100% 全败,还要每篇烧
+    4 轮真号会话。
+    """
+    page = CoverPage(state_ready_after_s=0.2)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, human = _apply(page, context="publish")
+
+    assert outcome["status"] == "done", outcome
+    assert page.clock.now > 0, "根本没等就成功了,这条用例没验到轮询"
+    _assert_no_forbidden_click(human)
+
+
+def test_publish_baseline_gives_up_only_after_the_whole_window(monkeypatch):
+    """整窗都读不出才弃发,且回执点明"已反复重读"(别让人以为是一次没读到就下的结论)。"""
+    page = CoverPage(state_unreadable=True)
+    monkeypatch.setattr(bnc, "time", _FakeTime(page.clock))
+    outcome, human = _apply(page, context="publish")
+
+    assert outcome["status"] == "error"
+    assert "cover_state_unreadable" in outcome["reason"]
+    assert "反复重读" in outcome["reason"]
+    assert human.clicks == []
+    assert page.clock.now >= bnc._COVER_ENTRY_SETTLE_TIMEOUT_S, "窗口没用满就放弃了"
 
 
 # ---------------- 幂等:已有自定义封面 → skipped 零点击 ----------------

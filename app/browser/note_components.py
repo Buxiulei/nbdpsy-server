@@ -4174,13 +4174,54 @@ def _read_cover_state(page) -> Optional[Dict[str, Any]]:
     return state if isinstance(state, dict) else None
 
 
-def _cover_changed(before: Dict[str, Any], after: Optional[Dict[str, Any]]) -> bool:
+def _cover_fingerprint_changed(before: Dict[str, Any], after: Dict[str, Any], *,
+                               require_baseline: bool = False) -> bool:
+    """缩略图指纹变了吗。
+
+    ``require_baseline=True``(发布语境):**空串基线一律不算变化**。空串不是"一张已知的
+    旧图",是"这一刻还没有图" —— 而发布页上给它填上第一张图的是**平台自己的首帧/推荐封面
+    生成器**,一个在我们编辑期间仍在跑的第三方异步写手。把 `'' → 平台首帧URL` 读成"我们的
+    封面换上了",产出的正是这次整改要消灭的东西:白封面 + 全绿回执。有基线才比得了,
+    没基线就交给 noCover 那一轴,两轴都给不出结论时由调用方按 fail-safe 弃发。
+    """
+    fp_before = before.get("fingerprint")
+    fp_after = after.get("fingerprint")
+    if require_baseline and not fp_before:
+        return False
+    return bool(fp_after) and fp_after != fp_before
+
+
+def _await_publish_cover_baseline(page):
+    """发布语境:窗口内轮询封面区现状,等到「平台首帧态」(``no_cover=True``)即返回。
+
+    **为什么不能一枪定生死**(0.24.12 入口就位轮询的同一条原则,这次覆盖到现状读):
+    step6.4 跑在视频刚转码完的那一刻,封面区、``.operator`` 浮层、noCover class 三样都可能
+    还没挂上。一次读不到就判"结构不对"弃发,而三次退避重试**每次都撞同一个确定性时点**
+    —— 那不是概率事件,是系统性 100% 全败,还要每篇烧 4 轮真号会话。时序问题必须先当
+    时序问题处置。
+
+    窗口用满仍不是首帧态就返回**最后一次观测**(可能是 ``None``),由调用方按原来那套分类
+    报错 —— 那时"读不出/判据矛盾"才真的是结构结论,而不是没等够。
+    """
+    deadline = time.monotonic() + _COVER_ENTRY_SETTLE_TIMEOUT_S
+    state = _read_cover_state(page)
+    while not (isinstance(state, dict) and state.get("no_cover")):
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(1000)
+        state = _read_cover_state(page)
+    return state
+
+
+def _cover_changed(before: Dict[str, Any], after: Optional[Dict[str, Any]], *,
+                   require_baseline_fingerprint: bool = False) -> bool:
     """封面区真变了吗:``noCover`` 消失 或 缩略图指纹变了(任一即算)。"""
     if not isinstance(after, dict):
         return False
     if before.get("no_cover") and not after.get("no_cover"):
         return True
-    return bool(after.get("fingerprint")) and after.get("fingerprint") != before.get("fingerprint")
+    return _cover_fingerprint_changed(
+        before, after, require_baseline=require_baseline_fingerprint)
 
 
 # 提交后回读专用:与 ``_COVER_STATE_JS`` 的关键差别是 **.operator 缺失也照读指纹**。
@@ -4359,7 +4400,15 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str,
     ``sync_client.publish_note`` step6.4)。
     """
     page_label, section_absent_hint = _COVER_CONTEXTS[context]
-    before = _read_cover_state(page)
+    # 发布语境的现状读带就位轮询(见 _await_publish_cover_baseline):这一步跑在视频刚转码完
+    # 的那一刻,晚挂载是**时序**问题,一枪定生死会把它判成结构问题并系统性全败。
+    if context == "publish":
+        before = _await_publish_cover_baseline(page)
+        settle_hint = (f";已在 {_COVER_ENTRY_SETTLE_TIMEOUT_S:.0f}s 窗口内反复重读,"
+                       "不是一次没读到就下的结论")
+    else:
+        before = _read_cover_state(page)
+        settle_hint = ""
     if before is None:
         try:
             section_present = page.query_selector(_COVER_SECTION) is not None
@@ -4369,28 +4418,30 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str,
             return _cover_error(
                 page, human,
                 f"cover_section_not_found: {page_label}上没有封面区 {_COVER_SECTION}"
-                f"({section_absent_hint}),一次点击都没发",
+                f"({section_absent_hint}){settle_hint},一次点击都没发",
                 close_modal=False,
             )
         return _cover_error(
             page, human,
             f"cover_state_unreadable: {page_label}的封面区在,但读不出当前是不是平台首帧"
-            "(.operator 的 noCover 判据取不到);设封面是覆盖性动作,判不出现状就不动手,"
-            "一次点击都没发",
+            f"(.operator 的 noCover 判据取不到){settle_hint};设封面是覆盖性动作,"
+            "判不出现状就不动手,一次点击都没发",
             close_modal=False,
         )
     if not before.get("no_cover"):
         if context == "publish":
             # 发布语境:这是一篇**还没发出去**的新笔记,不可能已经有自定义封面。读出
-            # "已是自定义"只说明这条判据在这个页面上不是我们以为的含义(或读到的根本不是
-            # 封面区那个 .operator)—— 两种解释与当场取证同等相容,判不出就不许乐观放行。
+            # "已是自定义"只说明这条判据在这个页面上讲的不是我们以为的事 —— 已知有三种
+            # 解释与取证相容(见 reason 原文),而且**这个名单不封口**,判不出就不许乐观放行。
             return _cover_error(
                 page, human,
                 "cover_state_unexpected_custom: 发布页读出「已是自定义封面」"
                 "(.operator 无 noCover),但这是一篇还没发出去的新笔记,不可能已有自定义封面"
-                "——要么 noCover 在发布页不是这个含义,要么读到的不是封面区那个 .operator,"
-                "两种解释与当场取证同等相容。判据在此语境下不可信,不敢把「跳过」当「已设好」,"
-                "一次点击都没发",
+                "——已知至少三种解释与取证相容:①noCover 在发布页不是这个含义;②读到的不是"
+                "封面区那个 .operator;③平台正在生成推荐封面,这是那期间的**瞬时读数**"
+                f"(此路重试可自愈;本次已在 {_COVER_ENTRY_SETTLE_TIMEOUT_S:.0f}s 窗口内"
+                "反复重读仍是这个读数)。**名单不封口**,别拿它当穷举。判据在此语境下不可信,"
+                "不敢把「跳过」当「已设好」,一次点击都没发",
                 close_modal=False,
                 fingerprint_before=before.get("fingerprint"),
             )
@@ -4513,6 +4564,41 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str,
             f"{_COVER_CONFIRM_TIMEOUT_S}s 内一直是禁用态(平台没接受这张图);"
             "**绝不硬点禁用按钮**",
         )
+    # ⑥bis 发布语境:点确定**之前**把比对基线重读一次 —— P0 假 done 的修法。
+    # 函数开头那次读发生在悬停/点入口/开弹窗/切 tab/灌图**之前**,离这一刻隔着分钟级的
+    # 时间;而发布页上填第一张封面图的是**平台自己的首帧/推荐封面生成器**,它在我们编辑
+    # 期间一直在跑。拿分钟前的基线去比,平台自己写进去的首帧会被读成"我们的封面换上了"。
+    # 压到秒级不能消灭这个窗口(平台的写手不受我们控制),但把它压到"点确定到收敛"这一段
+    # ——那正是我们自己那张图落地的区间。
+    # 用 _read_cover_verify_state 而不是 _read_cover_state:此刻弹窗刚要关、鼠标在弹窗上,
+    # 悬停浮层 .operator 可能不在,而那条判据会因此整条返回 None。这里要的是**指纹基线**,
+    # verify 版正是为"浮层不在也照读指纹"写的;noCover 读不到时它给 None,于是 noCover
+    # 那一轴自动失效(绝不拿函数开头那个分钟前的旧值顶上——那是同一个坑换一根轴)。
+    settle_before = before
+    strict_baseline = False
+    if context == "publish":
+        fresh = _read_cover_verify_state(page)
+        if fresh is None:
+            return _cover_error(
+                page, human,
+                "cover_state_unreadable: 点「确定」前重读比对基线时整个封面区读不到"
+                f"({_COVER_SECTION} 不在);此刻没有可信基线,点下去也判不出封面到底换没换,"
+                "所以**不点确定**(图已灌进弹窗但没提交,弹窗已关掉)",
+                fingerprint_before=before.get("fingerprint"),
+            )
+        settle_before = fresh
+        strict_baseline = True
+        logger.info(
+            f"[note_components] 发布语境重读比对基线:指纹 "
+            f"{str(before.get('fingerprint'))[:40]!r} → {str(fresh.get('fingerprint'))[:40]!r}"
+            f",noCover {before.get('no_cover')} → {fresh.get('no_cover')}"
+        )
+    # 发布语境把两个基线都交出去:分钟前那个(函数开头读的)与秒前那个(判据真用的)。
+    # 只报一个的话,首验时分不清"平台在我们编辑期间写了首帧"还是"我们的图没上去"。
+    settle_extra = ({"fingerprint_settle_baseline": settle_before.get("fingerprint"),
+                     "no_cover_settle_baseline": settle_before.get("no_cover")}
+                    if context == "publish" else {})
+
     human.click(confirm, reason="点「设置封面」弹窗的确定")
     human.wait(0.8, 1.5, context="等弹窗关闭")
 
@@ -4538,10 +4624,13 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str,
 
     def _changed_state():
         state = _read_cover_state(page)
-        if state is None or not _cover_changed(before, state):
+        if state is None or not _cover_changed(
+                settle_before, state, require_baseline_fingerprint=strict_baseline):
             return None
-        fp_changed = bool(state.get("fingerprint")) and (
-            state.get("fingerprint") != before.get("fingerprint"))
+        # 与 _cover_changed 走**同一个**指纹判据函数:两处各写一遍迟早漂,而漂了之后
+        # 「封面上传中」那道闸会挂在一个与成败判据不一致的信号上。
+        fp_changed = _cover_fingerprint_changed(
+            settle_before, state, require_baseline=strict_baseline)
         # 「封面上传中」在场时只认指纹变化。noCover 是**服务端态辅助信号**,平台会不会在
         # 收图瞬间就先摘掉它没取证过(见 _COVER_STATE_JS 上方注释);旧两段式先等过渡收敛
         # 再评估,这个信号从未在上传途中被当过完成态 —— 合并轮询不能让它变成上传途中最快
@@ -4564,6 +4653,7 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str,
                 "(每次重跑都是一次真号会话)",
                 close_modal=False,
                 fingerprint_before=before.get("fingerprint"),
+                **settle_extra,
             )
         if final is None:
             # 「读不出」不写成「没变」:整窗判不出现状时,正面承认不知道 ——
@@ -4575,21 +4665,25 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str,
                 "不是「没变」—— 按不可确认处置,不要按失败话术去无脑重试",
                 close_modal=False,
                 fingerprint_before=before.get("fingerprint"),
+                **settle_extra,
             )
         return _cover_error(
             page, human,
             "cover_preview_unchanged: 弹窗关了但封面区没变"
-            f"(noCover 还在且缩略图指纹没动,原值 {before.get('fingerprint', '')[:60]!r}"
+            f"(noCover 还在且缩略图指纹没动,比对基线 "
+            f"{str(settle_before.get('fingerprint') or '')[:60]!r}"
             + (f";当场过渡文案 {marks}" if marks else "")
             + ");**不当成功**",
             close_modal=False,
             fingerprint_before=before.get("fingerprint"),
+            **settle_extra,
         )
     logger.info("[note_components] 封面已在编辑器内换上(待提交生效)")
     return {"status": "done", "cover_path": cover_path,
             "no_cover_before": before.get("no_cover"),
             "fingerprint_before": before.get("fingerprint"),
-            "fingerprint_after": after.get("fingerprint")}
+            "fingerprint_after": after.get("fingerprint"),
+            **settle_extra}
 
 
 def _find_upload_tab(modal):
