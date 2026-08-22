@@ -79,6 +79,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 # 已到点的发布任务积压到几条就告警(只告警,绝不据此改任务状态,理由见 _warn_publish_backlog)
 PUBLISH_BACKLOG_ALERT = 3
 
+# 派发心跳的最大静默轮数:数字没变化时每这么多轮记一行(5s 一轮 → 约一分钟一行)。
+# 为什么要限频:5s 一轮全记就是 720 行/小时的同样内容,刷屏的日志没人读,
+# 真出事那几行会被埋掉。数字一有变化立刻记(见 _log_heartbeat)。
+_HEARTBEAT_EVERY_ROUNDS = 12
+
 
 def _sqlite_db_path() -> str:
     """从 ``settings.DATABASE_URL`` 提取 sqlite 文件路径(供 sync 侧台账直连与子进程 --db)。"""
@@ -150,6 +155,10 @@ class Supervisor:
             else configured_operator_session_cap()
         )
         self._worker_tag = f"supervisor-{os.getpid()}"
+        # 派发心跳:轮次自增计数 + 上次记过的那组数字(限频判据,见 _log_heartbeat)
+        self._scan_round = 0
+        self._last_heartbeat: tuple | None = None
+        self._last_heartbeat_round = 0
         # account_id → 存活子进程(派生登记,子进程退出即回收移除)
         self._procs: dict[int, asyncio.subprocess.Process] = {}
         # 账号公平轮转表:本轮派过的账号移到队尾,单账号大批量不饿死其他账号
@@ -390,7 +399,8 @@ class Supervisor:
     # ---------------- 扫描与派发 ----------------
 
     async def scan_once(self) -> None:
-        """单轮扫描:僵死恢复 → 取可派发工作 → op_images 进程内执行 → 账号公平派发。"""
+        """单轮扫描:僵死恢复 → 取可派发工作 → op_images 进程内执行 → 账号公平派发 → 记心跳。"""
+        self._scan_round += 1
         # a. browser_jobs 僵死恢复(repo 缺席 = P1 未集成,跳过)
         if self._repo is not None:
             try:
@@ -423,7 +433,16 @@ class Supervisor:
             else:
                 account_rows.append(row)
         # c+d. 账号公平轮转派发子进程
-        await self._dispatch_accounts(publish_rows, account_rows)
+        dispatched = await self._dispatch_accounts(publish_rows, account_rows)
+        # f. 派发心跳:本轮扫到什么、派出去几个。**这一行是 8-22 事故的直接产物** ——
+        #    派发循环 08:13–09:09 停摆,journal 里一行痕迹都没有,只能靠发布失败倒推,
+        #    连"停在哪一轮"都无从判断。轮次号让"循环还在转但派不出去"与"循环整个停了"
+        #    一眼可分(前者轮次在涨,后者最后一行的轮次就是它咽气的地方)。
+        self._log_heartbeat(
+            queued=len(publish_rows) + len(browser_rows),
+            running=len(self._procs) + len(self._op_inflight),
+            dispatched=dispatched,
+        )
 
     async def _recover_stale_publish(self) -> int:
         """publishing 且 started_at 超 PUBLISH_JOB_TIMEOUT 的僵死发布复位 pending。
@@ -451,6 +470,29 @@ class Supervisor:
         if res.rowcount:
             logger.warning(f"[supervisor] 复位僵死 publishing 发布任务 {res.rowcount} 条")
         return res.rowcount
+
+    def _log_heartbeat(self, *, queued: int, running: int, dispatched: int) -> None:
+        """记一行派发心跳(轮次/待派/在跑/本轮派出);**数字有变化立刻记,否则限频**。
+
+        为什么是 INFO 不是 DEBUG:生产 LOG_LEVEL 就是 INFO,记成 DEBUG 等于不记 ——
+        而这一行存在的全部意义就是"事故当时 journal 里有东西可看"(2026-08-22:
+        僵死 56 分钟,日志里一个字都没有,连"循环还在不在转"都要靠猜)。
+
+        为什么限频而不是每轮都记:5s 一轮 × 一整天 = 一万七千行同样的 idle 心跳,
+        真正有信息量的那几行会被埋掉。所以**变化即记、不变则每 12 轮(约一分钟)记一行**,
+        既压得住量,又保证"卡住不动"这种"数字恒定"的形态每分钟都留下一个时间锚点。
+        """
+        signature = (queued, running, dispatched)
+        changed = signature != self._last_heartbeat
+        overdue = self._scan_round - self._last_heartbeat_round >= _HEARTBEAT_EVERY_ROUNDS
+        if not (changed or overdue):
+            return
+        self._last_heartbeat = signature
+        self._last_heartbeat_round = self._scan_round
+        logger.info(
+            f"[supervisor] 派发心跳 轮次={self._scan_round} 待派={queued} "
+            f"在跑={running} 本轮派出={dispatched}"
+        )
 
     def _warn_publish_backlog(self, rows: list) -> None:
         """**已到点**却积压的发布任务超阈值就告警;绝不据此改任何任务状态。
@@ -510,13 +552,15 @@ class Supervisor:
 
     async def _dispatch_accounts(
         self, publish_rows: list[tuple], account_rows: list[dict]
-    ) -> None:
+    ) -> int:
         """按账号分组 + 轮转排序,每账号一批(oldest first,封顶 batch)派 1 个子进程。
 
         - 同账号已有存活子进程 → 跳过(同账号严格串行);
         - 全局子进程数达 ``max_procs`` → 本轮停派(排队等下轮);
         - 同号一小时会话总闸(``_apply_session_cap``)可能滤掉本批任务(系统层严、运营层宽);
         - 派过的账号移到轮转表尾:单账号灌大批量不饿死其他账号。
+
+        返回本轮真正派出去的子进程数(派发心跳用)。
         """
         work: dict[int, list[tuple[datetime, str, object, int]]] = {}
         for job_id, account_id, created, created_by in publish_rows:
@@ -537,7 +581,7 @@ class Supervisor:
                 )
             )
         if not work:
-            return
+            return 0
 
         recent = await self._recent_session_counts(list(work.keys()))
         dispatched: list[int] = []
@@ -559,6 +603,7 @@ class Supervisor:
         for acc in dispatched:
             self._rotation.remove(acc)
             self._rotation.append(acc)
+        return len(dispatched)
 
     # ---------------- 同号会话频次总闸 ----------------
 
