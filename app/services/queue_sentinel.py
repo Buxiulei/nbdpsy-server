@@ -5,9 +5,12 @@
 派发循环死了,它内部的任何自检也一起死。所以哨兵必须站在**另一个进程**里看着它。
 api 进程是天然人选:它秒级起停、不碰浏览器、不吃账号会话闸。
 
-**两个检查都是纯台账口径,零浏览器、零写库**:
+**三个检查都是纯台账口径,零浏览器、零写库**:
 
-- ``check_queue_stall``:queued 行等太久 + 该号没有任何在跑任务 → 判派发侧僵死;
+- ``check_zombie_running``:在跑行过了回收门槛还没被回收 → 判 worker/回收侧已死。
+  **它是另两项的前置**:队列僵死那项信任"该号有活在跑"这类解释,而僵尸行能永远提供
+  这种解释(0.24.17 审查 P0);
+- ``check_queue_stall``:queued 行等太久 + 派发层解释不了这次等待(连续两轮)→ 判派发侧僵死;
 - ``check_bare_cover``:已发布的带封面视频笔记,过了阈值仍拿不出"封面真挂上"的凭据
   → 判素脸(2026-08-22 实测:历史带封面视频发布 43 篇,发布侧回执 43/43 全 error,
   近 7 天 18 篇全靠事后补救单救回 —— 封面此刻完全悬在补救那条路上)。
@@ -19,6 +22,16 @@ api 进程是天然人选:它秒级起停、不碰浏览器、不吃账号会话
    影响 api 主功能;
 3. **不误报**:读失败 ≠ "零在跑"(A 族错误 —— 缺席当证据)。查询挂了就当本轮没看过,
    不是当作"没有在跑的任务"然后报僵死;文案也绝不写单一可能性,不知道就写不知道。
+
+**已知盲区(如实记,别让后来人以为这三项覆盖全了)**:
+
+- worker 死时若**恰好只有发布在飞**(没有任何 browser_jobs running 行),僵尸那项要等
+  ``_zombie_publishing_after_s()``(约 100 分钟)才响 —— publish_jobs 没有心跳列,只有
+  ``started_at``,而合法的大视频发布本就能跑很久,分不开;
+- ``publish_jobs`` 的 **pending 积压**完全不在射程内(队列僵死只查 browser_jobs),
+  它目前只有 worker 进程内的 ``_warn_publish_backlog`` 日志告警 —— 那还是"被监控者
+  自证"的形状(DEBT #57);
+- ``op_images`` 的活着判据是"还有同类 running",若长期只剩 1 条在跑而其余饿死,看不出来。
 """
 
 import asyncio
@@ -34,14 +47,39 @@ from app.models.publish_job import PublishJob
 from app.models.xhs_account import XhsAccount
 from app.services import ops_notify as _ops_notify
 from app.services import queue_status
+from app.services.browser_jobs_repo import STALE_AFTER_SECONDS
 from app.services.queue_status import not_before_of
 
 # 事件族(dedupe_key 前缀同名;recovered 用同一 event_type + 不同 key,见 _push 注释)
 EVENT_QUEUE_STALL = "xhs.queue_stall"
 EVENT_BARE_COVER = "xhs.bare_cover"
+EVENT_ZOMBIE_RUNNING = "xhs.zombie_running"
 
 # 北京时间(给人看的时刻一律 +8:老板不读 UTC)
 _TZ_BEIJING = timezone(timedelta(hours=8))
+
+
+def _zombie_publishing_after_s() -> float:
+    """``publishing`` 行判僵尸的门槛 = **子进程合法寿命的上界** + 一个巡检周期的余量。
+
+    ⚠️ 这里**刻意不用 ``PUBLISH_JOB_TIMEOUT``(600s)**,尽管 worker 的
+    ``_recover_stale_publish`` 用的就是它 —— 那个复位带一个本哨兵**复制不了**的护栏:
+    「排除仍有存活子进程的账号」。子进程表是 worker 的进程内状态,只读台账里看不见。
+
+    而子进程的合法寿命本就远超 600s:``_spawn_timeout_for`` 会按视频体积把硬超时抬到
+    ``ACCOUNT_PROC_TIMEOUT + media_timeout_s(...)``,封顶 1800 + 3600 = 5400s(用户会传
+    GB 级视频,一条传 30 分钟很正常)。拿 600s 当判据 = **每条大视频发布都报一次僵尸**。
+
+    取上界 + ``QUEUE_STALL_AFTER_S`` 余量:过了这个点,supervisor 早该 SIGKILL 掉子进程
+    并复位该行,它还在 = 回收侧没在跑。代价是 publish 那支的发现窗口比心跳那支慢
+    (见模块 docstring 的"已知盲区")—— 但 worker 一死,``browser_jobs`` 的心跳行 900s
+    内必然先响,这一支只是补上"死时恰好只有发布在飞"的那种形态。
+    """
+    return (
+        settings.ACCOUNT_PROC_TIMEOUT
+        + settings.VIDEO_UPLOAD_TIMEOUT_CAP_S
+        + settings.QUEUE_STALL_AFTER_S
+    )
 
 
 def _bj(value: datetime | None) -> str:
@@ -68,9 +106,12 @@ def _fit_line(items: list[str], prefix: str, unit: str) -> str:
     以为只有它一个。⛔ 账号一律写名称不写编号(老板明确要求:他脑子里只有名字)。
     """
     line = prefix + "、".join(items)
-    if len(line) > _ops_notify.FIELD_MAX:
-        return f"{prefix}{len(items)} {unit}"
-    return line
+    if len(line) <= _ops_notify.FIELD_MAX:
+        return line
+    # 只有一项时先试着把前缀让出来:那个名字本身就是全部信息,降成"1 个号"等于全丢
+    if len(items) == 1 and len(items[0]) <= _ops_notify.FIELD_MAX:
+        return items[0]
+    return f"{prefix}{len(items)} {unit}"
 
 
 class QueueSentinel:
@@ -129,6 +170,10 @@ class QueueSentinel:
         self._events_path = events_path
         # 队列僵死事故的首检时刻(unix 秒);None = 当前无在办事故
         self._stall_since: int | None = None
+        # 僵尸在跑行事故的首检时刻(同上,独立一族)
+        self._zombie_since: int | None = None
+        # 上一轮"派发层解释不了"的 job id:连续两轮命中才出声(躲瞬时空窗,见 check_queue_stall)
+        self._unexplained_prev: set[str] = set()
         # 已报过素脸的 dedupe_key(见类 docstring 的重启取舍)
         self._bare_alerted: set[str] = set()
         self._stop_event: asyncio.Event | None = None
@@ -152,7 +197,16 @@ class QueueSentinel:
             await self._sleep(self._interval)
 
     async def check_once(self) -> dict:
-        """跑一轮两项检查;单项异常不拖累另一项。返回两项各自的结论(供测试与排查)。"""
+        """跑一轮三项检查;单项异常不拖累其余。返回各自结论(供测试与排查)。
+
+        **僵尸行检查排在队列僵死之前**,不是顺手排的:队列僵死那一项会把「该号有活在跑」
+        当正常等待放过,而僵尸行恰恰能永远提供这个"解释"。两项一起看才不漏。
+        """
+        try:
+            zombie = await self.check_zombie_running()
+        except Exception:  # noqa: BLE001
+            logger.exception("[queue_sentinel] 僵尸行检查异常")
+            zombie = {"checked": False, "error": "exception"}
         try:
             stall = await self.check_queue_stall()
         except Exception:  # noqa: BLE001
@@ -163,7 +217,143 @@ class QueueSentinel:
         except Exception:  # noqa: BLE001
             logger.exception("[queue_sentinel] 素脸检查异常")
             bare = {"checked": False, "error": "exception"}
-        return {"queue_stall": stall, "bare_cover": bare}
+        return {"zombie_running": zombie, "queue_stall": stall, "bare_cover": bare}
+
+    # ---------------- 检查零:僵尸在跑行(整改 D 的 P0 补丁)----------------
+
+    async def check_zombie_running(self) -> dict:
+        """``running``/``publishing`` 行过了回收门槛还在,本身就是「worker 死了」的信号。
+
+        **为什么必须独立成一项**(0.24.17 审查 P0):队列僵死那一项信任 ``blocked_by``,
+        而 ``account_busy`` / ``global_concurrency`` 这两个"解释"的依据,正是 running /
+        publishing 行 —— 它们**只有 worker 自己回收**(api 侧无 janitor,见 server.py)。
+        worker 连同子进程一起死(crash-loop,本仓实发过)会留下一地 running 行,心跳永不
+        再动,却永远给得出解释:满载时死 → ``max_procs`` 条僵尸 → 全矩阵 queued 全被
+        ``global_concurrency`` "解释" → **整改 D 要抓的那场事故,哨兵整体不响**。
+
+        判据 casebook 的中间层族:**量具所信任的解释,正是它要抓的那场死亡留下的尸体。**
+        所以不能靠"给 blocked_by 逐条验心跳"补,那只是把同一个信任链再拉长一节;要另起
+        一个不依赖它的信号 —— 正常 worker 5s 一轮回收,尸体存在本身就是回收侧停摆的证据。
+        队列为空时它照样能响,这是比队列僵死更早、更干净的信号。
+
+        两族门槛不同(心跳有正向存活证据,发布没有):
+
+        - ``browser_jobs``:``coalesce(heartbeat_at, updated_at)`` 超 ``STALE_AFTER_SECONDS``
+          (900s,与 ``recover_stale`` 同一把尺)。心跳 300s 一次,三倍容错;
+          ⚠️ 用 coalesce 而非 ``recover_stale`` 的"心跳为 NULL 即僵死":那边是**处置**
+          (幂等类重置一下很便宜),这边是**告警**(误报烧的是人的注意力),成本不对称,
+          故对刚认领还没写心跳的那一瞬取 ``updated_at`` 兜底,不抢跑。
+        - ``publish_jobs``:``started_at`` 超 ``_zombie_publishing_after_s()``(理由见该函数)。
+
+        DB 读失败**不判定**(与其余两项同一条纪律)。
+        """
+        now = datetime.utcnow()
+        hb_cutoff = now - timedelta(seconds=STALE_AFTER_SECONDS)
+        pub_cutoff = now - timedelta(seconds=_zombie_publishing_after_s())
+        alive_at = func.coalesce(BrowserJob.heartbeat_at, BrowserJob.updated_at)
+        try:
+            async with self._session_factory() as session:
+                browser_rows = (
+                    await session.execute(
+                        select(BrowserJob.id, BrowserJob.account_id, BrowserJob.kind, alive_at)
+                        .where(BrowserJob.status == "running")
+                        .where(alive_at < hb_cutoff)
+                    )
+                ).all()
+                publish_rows = (
+                    await session.execute(
+                        select(PublishJob.id, PublishJob.account_id, PublishJob.started_at)
+                        .where(PublishJob.status == "publishing")
+                        .where(PublishJob.started_at.is_not(None))
+                        .where(PublishJob.started_at < pub_cutoff)
+                    )
+                ).all()
+                accounts = [r[1] for r in browser_rows] + [r[1] for r in publish_rows]
+                names = await self._account_names(session, accounts)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[queue_sentinel] 僵尸行检查读库失败,本轮不判定(不误报): {exc}")
+            return {"checked": False, "error": str(exc)}
+
+        zombies = [
+            {"id": jid, "account_id": acc, "kind": kind, "idle": (now - ts).total_seconds()}
+            for jid, acc, kind, ts in browser_rows
+        ] + [
+            {"id": f"publish{jid}", "account_id": acc, "kind": "publish",
+             "idle": (now - ts).total_seconds()}
+            for jid, acc, ts in publish_rows
+        ]
+        if zombies:
+            return await self._on_zombie(zombies, names, now)
+        return await self._on_zombie_clear(now)
+
+    async def _on_zombie(self, zombies: list[dict], names: dict[int, str], now: datetime) -> dict:
+        """有僵尸行:首检出一次声,持续期间冻结同 key(与队列僵死同一套状态机)。"""
+        first_seen = self._zombie_since
+        if first_seen is not None:
+            logger.warning(
+                f"[queue_sentinel] 僵尸在跑行持续中(已报过 key={EVENT_ZOMBIE_RUNNING}:"
+                f"{first_seen}):{len(zombies)} 条"
+            )
+            return {"checked": True, "zombies": len(zombies), "alerted": False,
+                    "incident_ts": first_seen}
+        first_seen = int(now.replace(tzinfo=timezone.utc).timestamp())
+        self._zombie_since = first_seen
+        longest = max(z["idle"] for z in zombies)
+        accounts = sorted({names.get(z["account_id"], f"号{z['account_id']}")
+                           for z in zombies if z["account_id"] is not None})
+        logger.error(
+            f"[queue_sentinel] ⚠️ {len(zombies)} 条在跑行过了回收门槛还没被回收"
+            f"(最久 {int(longest // 60)} 分钟无心跳),涉及账号 {accounts}。"
+            f"回收只有 worker 自己做,它停摆本身就说明 worker/派发循环已死;"
+            f"⚠️ 此时队列僵死那一项会被这些僵尸行「解释」掉而静默,别拿它的沉默当正常"
+        )
+        self._zombie_since = first_seen
+        await self._alert(
+            EVENT_ZOMBIE_RUNNING,
+            f"{EVENT_ZOMBIE_RUNNING}:{first_seen}",
+            {
+                "first": "worker 疑似已死",
+                "keyword1": f"僵尸在跑 {len(zombies)} 条",
+                "keyword2": f"最久 {int(longest // 60)} 分钟无心跳",
+                "keyword3": _fit_line(accounts, "涉及:", "个号") if accounts else "无账号任务",
+                "keyword4": "回收没在跑",
+                "remark": "查 worker 进程与 systemd",
+            },
+            subject=(
+                f"worker 疑似已死:{len(zombies)} 条在跑行过了回收门槛未被回收,"
+                f"最久 {int(longest // 60)} 分钟无心跳,涉及账号 {accounts}"
+                f"(此时队列僵死告警会被这些行「解释」掉而静默)"
+            ),
+            evidence=[str(z["id"]) for z in zombies[:5]],
+            next_="查 worker 进程/systemd 与派发心跳日志;回收停摆=worker 侧已停",
+        )
+        return {"checked": True, "zombies": len(zombies), "alerted": True,
+                "incident_ts": first_seen}
+
+    async def _on_zombie_clear(self, now: datetime) -> dict:
+        """没有僵尸行:在办事故则推 ``:recovered`` 并清内存态。"""
+        first_seen = self._zombie_since
+        if first_seen is None:
+            return {"checked": True, "zombies": 0, "alerted": False, "incident_ts": None}
+        self._zombie_since = None
+        lasted = int(now.replace(tzinfo=timezone.utc).timestamp()) - first_seen
+        logger.info(f"[queue_sentinel] 僵尸在跑行已清空(持续 {lasted // 60} 分钟)")
+        await self._alert(
+            EVENT_ZOMBIE_RUNNING,
+            f"{EVENT_ZOMBIE_RUNNING}:{first_seen}:recovered",
+            {
+                "first": "worker 回收已恢复",
+                "keyword1": "僵尸在跑行已清空",
+                "keyword2": f"持续 {lasted // 60} 分钟",
+                "keyword3": "无需处理",
+                "keyword4": "自动恢复",
+                "remark": "反复发生请查 worker 稳定性",
+            },
+            subject=f"worker 回收已恢复:僵尸在跑行清空,事故持续 {lasted // 60} 分钟",
+            evidence=[f"{EVENT_ZOMBIE_RUNNING}:{first_seen}"],
+            status="done",
+        )
+        return {"checked": True, "zombies": 0, "alerted": True, "incident_ts": None}
 
     # ---------------- 检查一:队列僵死(整改 D)----------------
 
@@ -186,6 +376,14 @@ class QueueSentinel:
           **到点时刻**起算不从建单时刻起算(``_warn_publish_backlog`` 同款教训:把定时稿
           当僵尸任务,差点做出"pending 超 30 分钟置 failed"这种杀死定时发布的处置);
         - 无账号的 ``op_images`` 由 supervisor 进程内直接执行,还有同类在跑就说明那条路活着。
+
+        **连续两轮成立才出声**:审查两镜头各抓到一个瞬时空窗(supervisor spawn→claim
+        的秒级窗、长任务 done→下轮派发的 ≤5s 窗),那一刻确实"没有解释",但下一轮就没了。
+        真僵死等得起 240s,空窗撑不过第二轮。
+
+        ⚠️ 本项有一个**它自己看不见的盲区**:``account_busy`` / ``global_concurrency``
+        这两个"解释"的依据是 running/publishing 行,而僵尸行能永远提供它们
+        (见 ``check_zombie_running`` 的 P0 说明)。所以那一项是本项的前置,不是备份。
 
         DB 读失败**不判定**(返回 ``checked=False``):读不到不等于"没有在跑的任务"。
         """
@@ -219,9 +417,24 @@ class QueueSentinel:
             logger.warning(f"[queue_sentinel] 队列检查读库失败,本轮不判定(不误报): {exc}")
             return {"checked": False, "error": str(exc)}
 
-        if stalled:
-            return await self._on_stall(stalled, names, now)
-        return await self._on_stall_clear(now)
+        # 连续两轮命中才出声(0.24.17 审查:两镜头各抓到一个瞬时空窗误报——supervisor
+        # spawn→claim 的秒级窗、长任务 done→下轮派发的 ≤5s 窗。两者都撑不过第二轮,
+        # 而真僵死等得起这 240s)。判据按 **job id 逐条**比对:上轮 A 卡、这轮 B 卡,
+        # 是两个瞬时窗不是一场持续事故,不该凑成"连续两轮"。
+        confirmed = [x for x in stalled if x["id"] in self._unexplained_prev]
+        self._unexplained_prev = {x["id"] for x in stalled}
+        if not stalled:
+            # 一条都不剩才算恢复。**不能拿 confirmed 为空当恢复** —— 事故期间新卡住
+            # 一条别的(confirmed 空、stalled 非空)会被误判成"好了",把在办事故销号。
+            return await self._on_stall_clear(now)
+        if confirmed:
+            return await self._on_stall(confirmed, names, now)
+        logger.info(
+            f"[queue_sentinel] {len(stalled)} 条等待暂无解释,等下一轮复核再定"
+            f"(瞬时空窗撑不过第二轮)"
+        )
+        return {"checked": True, "stalled": len(stalled), "confirmed": 0,
+                "alerted": False, "incident_ts": self._stall_since}
 
     async def _unexplained(self, session, rows, op_running: int, now: datetime) -> list[dict]:
         """从 queued 行里挑出"等太久且派发层解释不了"的那些(判据见 check_queue_stall)。"""
@@ -267,8 +480,8 @@ class QueueSentinel:
                 f"[queue_sentinel] 队列僵死持续中(已报过 key={EVENT_QUEUE_STALL}:{first_seen}):"
                 f"积压 {len(stalled)} 单"
             )
-            return {"checked": True, "stalled": len(stalled), "alerted": False,
-                    "incident_ts": first_seen}
+            return {"checked": True, "stalled": len(stalled), "confirmed": len(stalled),
+                    "alerted": False, "incident_ts": first_seen}
         first_seen = int(now.replace(tzinfo=timezone.utc).timestamp())
         self._stall_since = first_seen
         longest = max(s["waited"] for s in stalled)
@@ -302,14 +515,15 @@ class QueueSentinel:
             evidence=[s["id"] for s in stalled[:5]],
             next_="查 worker 进程与派发心跳日志(原因未知:进程死/循环卡住/写锁均可能)",
         )
-        return {"checked": True, "stalled": len(stalled), "alerted": True,
-                "incident_ts": first_seen}
+        return {"checked": True, "stalled": len(stalled), "confirmed": len(stalled),
+                "alerted": True, "incident_ts": first_seen}
 
     async def _on_stall_clear(self, now: datetime) -> dict:
         """没有僵死行:在办事故则推 ``:recovered`` 并清内存态;本来就没事故则什么都不做。"""
         first_seen = self._stall_since
         if first_seen is None:
-            return {"checked": True, "stalled": 0, "alerted": False, "incident_ts": None}
+            return {"checked": True, "stalled": 0, "confirmed": 0, "alerted": False,
+                    "incident_ts": None}
         self._stall_since = None
         lasted = int(now.replace(tzinfo=timezone.utc).timestamp()) - first_seen
         logger.info(f"[queue_sentinel] 队列已恢复(事故持续 {lasted // 60} 分钟)")
@@ -328,7 +542,8 @@ class QueueSentinel:
             evidence=[f"{EVENT_QUEUE_STALL}:{first_seen}"],
             status="done",
         )
-        return {"checked": True, "stalled": 0, "alerted": True, "incident_ts": None}
+        return {"checked": True, "stalled": 0, "confirmed": 0, "alerted": True,
+                "incident_ts": None}
 
     # ---------------- 检查二:视频笔记素脸(整改 E)----------------
 
@@ -381,11 +596,23 @@ class QueueSentinel:
         healthy_keys: list[str] = []
         for job_id, account_id, note_id, title, result_json, done_at in rows:
             note_id = (note_id or "").strip()
-            key = f"{EVENT_BARE_COVER}:{note_id}" if note_id else f"{EVENT_BARE_COVER}:job{job_id}"
+            # dedupe key **恒定用 publish_job id**:note_id 会被台账联动事后回填,拿它
+            # 当 key 会在回填那一刻漂移 —— 同一篇按新 key 再报一次,而 recovered 又对
+            # 不上已经报过的旧 key(0.24.17 审查 P1)。job id 从建单起就不再变。
+            key = f"{EVENT_BARE_COVER}:job{job_id}"
             receipt = ((_loads(result_json).get("components") or {}).get("cover") or {})
             if receipt.get("status") == "done" or (note_id and note_id in remediated):
                 healthy_keys.append(key)
                 continue
+            if not note_id:
+                # DEBT #56 裂行:发布行没落到 note_id,补救单**永远连不上**这篇 ——
+                # 封面早补好了也照样查不到凭据。这不是"没封面",是"无法核对";
+                # 写成没封面会指人去做一件可能已经做过的事,而真正该修的是台账联动。
+                evidence_class = "台账缺note_id"
+            elif receipt:
+                evidence_class = "回执失败"
+            else:
+                evidence_class = "回执缺失"
             bare.append({
                 "key": key,
                 "job_id": job_id,
@@ -393,8 +620,9 @@ class QueueSentinel:
                 "title": title or "",
                 "account": names.get(account_id, f"号{account_id}"),
                 "done_at": done_at,
-                # 回执缺失 ≠ 回执说失败:两者都要人看一眼,但不能写成同一句话
-                "evidence_class": "回执失败" if receipt else "回执缺失",
+                # 三态互不通用:确认没挂上 / 不知道挂没挂 / 根本没法查
+                "evidence_class": evidence_class,
+                "checkable": bool(note_id),
             })
         return await self._settle_bare(bare, healthy_keys, now)
 
@@ -447,61 +675,99 @@ class QueueSentinel:
             "recovered": len(recovered),
         }
 
+    @staticmethod
+    def _bare_copy(item: dict) -> dict:
+        """一篇的告警文案。**能不能核对决定它说什么** —— 三态各有各的下一步动作。
+
+        note_id 缺失那一档绝不说"没封面/去补封面":补救单是按 note_id 连回来的,连不上
+        就等于查不到凭据,封面很可能早补好了。指人去补一遍已经做过的事,还把真正该修的
+        台账联动盖过去 —— 缺席不是证据,这是同一条纪律在文案层的落法(0.24.17 审查 P1)。
+        """
+        if not item["checkable"]:
+            return {
+                "first": "笔记封面无法核对",
+                "keyword2": item["title"] or "(无标题)",
+                "remark": "先修台账联动 DEBT#56",
+                "subject": (
+                    f"封面无法核对:{item['account']}《{item['title'][:20]}》"
+                    f"发布 {_bj(item['done_at'])},台账没落到 note_id,补救单连不上这篇"
+                    f"(不等于没封面,DEBT #56)"
+                ),
+                "next_": "先修 note_id 台账联动(DEBT #56);在那之前这篇封面无从核对",
+            }
+        return {
+            "first": "视频笔记没封面",
+            "keyword2": item["title"] or "(无标题)",
+            "remark": "去后台给这篇补封面",
+            "subject": (
+                f"视频笔记素脸:{item['account']}《{item['title'][:20]}》"
+                f"发布 {_bj(item['done_at'])} 后仍无封面凭据({item['evidence_class']})"
+            ),
+            "next_": "给这篇挂封面(note-components 带 cover),或核对是否真素脸",
+        }
+
     async def _push_bare(self, new_bare: list[dict], now: datetime) -> None:
         """逐篇出声;单轮超过上限就合并成一条(events 仍逐篇留全量,不因合并丢证据)。"""
         for item in new_bare:
             logger.error(
-                f"[queue_sentinel] ⚠️ 视频笔记素脸:账号 {item['account']} "
-                f"《{item['title'][:20]}》 note_id={item['note_id'] or '(空)'} "
-                f"job={item['job_id']} 证据={item['evidence_class']}"
+                f"[queue_sentinel] ⚠️ 封面异常({item['evidence_class']}):账号 "
+                f"{item['account']} 《{item['title'][:20]}》 "
+                f"note_id={item['note_id'] or '(空)'} job={item['job_id']}"
             )
         if len(new_bare) <= self._max_alerts:
             for item in new_bare:
+                copy = self._bare_copy(item)
                 await self._alert(
                     EVENT_BARE_COVER,
                     item["key"],
                     {
-                        "first": "视频笔记没封面",
-                        "keyword1": f"账号 {item['account']}",
-                        "keyword2": item["title"] or "(无标题)",
+                        "first": copy["first"],
+                        # ⛔ 账号名过 _fit_line:截断出来的名字既认不出是谁、又像只有一个
+                        "keyword1": _fit_line([item["account"]], "账号:", "个号"),
+                        "keyword2": copy["keyword2"],
                         "keyword3": f"发布 {_bj(item['done_at'])}",
                         "keyword4": item["evidence_class"],
-                        "remark": "去后台给这篇补封面",
+                        "remark": copy["remark"],
                     },
-                    subject=(
-                        f"视频笔记素脸:{item['account']}《{item['title'][:20]}》"
-                        f"发布 {_bj(item['done_at'])} 后仍无封面凭据({item['evidence_class']})"
-                    ),
+                    subject=copy["subject"],
                     evidence=[
                         f"publish_job={item['job_id']}",
                         f"note_id={item['note_id'] or '(空,见 DEBT #56)'}",
                     ],
-                    next_="给这篇挂封面(note-components 带 cover),或核对是否真素脸",
+                    next_=copy["next_"],
                 )
             return
         # 合并:十几条同时炸只会把人刷屏,刷屏的告警等于没有告警
         accounts = sorted({b["account"] for b in new_bare})
         earliest = min(b["done_at"] for b in new_bare)
-        for item in new_bare:  # 逐篇进事故台账,合并只合并"推送"这一层
-            self._notifier.append_event(
-                f"视频笔记素脸:{item['account']}《{item['title'][:20]}》({item['evidence_class']})",
+        # 逐篇进事故台账(合并只合并"推送"这一层)。**丢线程里做**:这是同步文件 IO,
+        # 洪峰时刻正是条数最多的时候,串在 api 事件循环上等于挑最坏的时刻卡住它。
+        for item in new_bare:
+            copy = self._bare_copy(item)
+            await asyncio.to_thread(
+                self._notifier.append_event,
+                f"{copy['first']}:{item['account']}《{item['title'][:20]}》"
+                f"({item['evidence_class']})",
                 type_="incident", status="failed",
-                evidence=[f"publish_job={item['job_id']}", f"note_id={item['note_id'] or '(空)'}"],
-                next_="给这篇挂封面(note-components 带 cover)",
+                evidence=[f"publish_job={item['job_id']}",
+                          f"note_id={item['note_id'] or '(空)'}"],
+                next_=copy["next_"],
                 path=self._events_path,
             )
         await self._alert(
             EVENT_BARE_COVER,
             f"{EVENT_BARE_COVER}:batch:{int(now.replace(tzinfo=timezone.utc).timestamp())}",
             {
-                "first": f"视频笔记没封面 {len(new_bare)} 篇",
+                # 合并档不说"没封面":这批里可能混着"无法核对"那一档,一句话盖两种处境
+                # 就把其中一种说错了
+                "first": f"笔记封面异常 {len(new_bare)} 篇",
                 "keyword1": _fit_line(accounts, "涉及:", "个号"),
                 "keyword2": f"最早 {_bj(earliest)}",
                 "keyword3": "逐篇见事故台账",
                 "keyword4": "疑发布侧封面回归",
                 "remark": "先查发布链封面步再逐篇补",
             },
-            subject=f"视频笔记素脸 {len(new_bare)} 篇(单轮超上限已合并推送,逐篇明细见上)",
+            subject=f"笔记封面异常 {len(new_bare)} 篇(单轮超上限已合并推送,逐篇明细见事故台账)",
             evidence=[b["key"] for b in new_bare[:5]],
             next_="先查发布链封面步是否整体回归,再逐篇补封面",
         )

@@ -412,9 +412,13 @@ class Settings(BaseSettings):
     # 事故台账(NBDpsy 秘书状态层,只追加;跨仓绝对路径,写不进去只 warning 不影响主流程)
     OPS_EVENTS_PATH: str = "/home/roots/NBDpsy/docs/secretary/state/events.jsonl"
     # 哨兵巡检周期(秒,0=关闭)。**住 api 进程**:worker 是被监控者,自己证明不了自己活着。
+    # 它同时是「连续两轮才出声」的节拍:120s × 2 = 4 分钟确认期,真僵死等得起,
+    # 派发的秒级空窗撑不到第二轮。
     QUEUE_SENTINEL_INTERVAL: int = 120
-    # 队列僵死阈值(秒):queued 行等待超过此值、且所属账号没有任何在跑任务 → 判派发侧僵死。
+    # 队列僵死阈值(秒):queued 行等待超过此值、且**派发层解释不了**这次等待 → 判僵死。
     # 2026-08-22 事故里派发循环停了 56 分钟,20 单零认领;600s 足够躲开正常排队的抖动。
+    # ⚠️ 它管不了「worker 死后留下的僵尸在跑行永远提供解释」那一族 —— 那由哨兵的
+    # zombie_running 独立检查兜(判据取 browser_jobs 心跳与子进程寿命上界,不吃本字段)。
     QUEUE_STALL_AFTER_S: int = 600
     # 素脸阈值(秒):视频笔记发布完成超此时长仍无「封面真挂上」的凭据 → 判素脸。
     # 给的是补救单跑完的余量(改封面走更新页,一次会话几分钟,再算上排队)。

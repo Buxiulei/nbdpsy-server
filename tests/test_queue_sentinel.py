@@ -66,10 +66,11 @@ def _queued(job_id="j1", account_id=1, minutes_ago=30, kind="note_components", p
 
 
 async def test_stalled_queue_triggers_one_alert(db_factory, notifier):
-    """queued 等超阈值 + 该号无在跑任务 → 出一次声,key 带事故首检时刻。"""
+    """queued 等超阈值 + 该号无在跑任务 + **连续两轮**都没解释 → 出一次声。"""
     await _add(db_factory, _account(), _queued(minutes_ago=30))
     s = _sentinel(db_factory, notifier, stall_after=600)
 
+    await s.check_queue_stall()          # 第一轮只记不报(可能是瞬时空窗)
     res = await s.check_queue_stall()
 
     assert res["stalled"] == 1 and res["alerted"] is True
@@ -89,13 +90,14 @@ async def test_persistent_stall_does_not_realert(db_factory, notifier):
     s = _sentinel(db_factory, notifier, stall_after=600)
 
     await s.check_queue_stall()
+    await s.check_queue_stall()          # 第二轮出声
     first_key = notifier.alerts[0]["dedupe_key"]
-    r2 = await s.check_queue_stall()
     r3 = await s.check_queue_stall()
+    r4 = await s.check_queue_stall()
 
     assert len(notifier.alerts) == 1
-    assert r2["alerted"] is False and r3["alerted"] is False
-    assert r2["incident_ts"] == int(first_key.split(":")[-1])
+    assert r3["alerted"] is False and r4["alerted"] is False
+    assert r3["incident_ts"] == int(first_key.split(":")[-1])
 
 
 async def test_recovery_pushes_recovered_with_same_incident_ts(db_factory, notifier):
@@ -103,6 +105,7 @@ async def test_recovery_pushes_recovered_with_same_incident_ts(db_factory, notif
     await _add(db_factory, _account(), _queued(job_id="j1", minutes_ago=30))
     s = _sentinel(db_factory, notifier, stall_after=600)
     await s.check_queue_stall()
+    await s.check_queue_stall()          # 连续两轮才出声
     incident_key = notifier.alerts[0]["dedupe_key"]
 
     # 那条被认领了(转 running)
@@ -190,6 +193,7 @@ async def test_operator_triggered_job_over_system_cap_still_stalls(db_factory, n
     await _add(db_factory, *objs)
     s = _sentinel(db_factory, notifier, stall_after=600)
 
+    await s.check_queue_stall()
     assert (await s.check_queue_stall())["stalled"] == 1
 
 
@@ -239,6 +243,7 @@ async def test_op_images_queued_alerts_only_when_none_running(db_factory, notifi
     """无账号的 op_images:有同类在跑就不算僵死,一条都没在跑才报。"""
     await _add(db_factory, _queued(job_id="img1", account_id=None, kind="op_images", minutes_ago=30))
     s = _sentinel(db_factory, notifier, stall_after=600)
+    await s.check_queue_stall()
     assert (await s.check_queue_stall())["stalled"] == 1
 
     s2 = _sentinel(db_factory, FakeNotifier(), stall_after=600)
@@ -287,7 +292,7 @@ async def test_bare_cover_alerts_when_no_evidence(db_factory, notifier):
     assert res["bare"] == 1 and res["new_alerts"] == 1
     a = notifier.alerts[0]
     assert a["event_type"] == "xhs.bare_cover"
-    assert a["dedupe_key"] == "xhs.bare_cover:note-abc"
+    assert a["dedupe_key"] == "xhs.bare_cover:job1"   # 恒定用 job id,note_id 会漂
     assert "NBDpsy聊心理" in a["fields"]["keyword1"]
     assert a["fields"]["keyword4"] == "回执失败"
 
@@ -359,7 +364,7 @@ async def test_bare_cover_alerts_once_then_recovers(db_factory, notifier):
     res = await s.check_bare_cover()
 
     assert res["recovered"] == 1
-    assert notifier.alerts[-1]["dedupe_key"] == "xhs.bare_cover:note-abc:recovered"
+    assert notifier.alerts[-1]["dedupe_key"] == "xhs.bare_cover:job1:recovered"
     assert s._bare_alerted == set()
 
 
@@ -371,6 +376,7 @@ async def test_empty_note_id_falls_back_to_job_id(db_factory, notifier):
     await s.check_bare_cover()
 
     assert notifier.alerts[0]["dedupe_key"] == "xhs.bare_cover:job77"
+    assert notifier.alerts[0]["fields"]["keyword4"] == "台账缺note_id"
     assert any("note_id" in e for e in notifier.alerts[0]["evidence"])
 
 
@@ -529,8 +535,331 @@ async def test_long_field_degrades_to_count_not_truncated_name(db_factory, notif
     s = _sentinel(db_factory, notifier, stall_after=600)
 
     await s.check_queue_stall()
+    await s.check_queue_stall()
 
     fields = notifier.alerts[0]["fields"]
     assert fields["keyword3"] == "涉及:2 个号"
     assert fields["keyword4"] == "类型:2 类"      # 两个 kind 名字拼起来远超 20 字
     assert len(fields["keyword3"]) <= 20 and len(fields["keyword4"]) <= 20
+
+
+# ---------------- P0:僵尸在跑行(worker 死了,而"解释"还活着)----------------
+
+
+def _running(job_id="z1", account_id=1, kind="matrix_interact", heartbeat_minutes_ago=None,
+             updated_minutes_ago=5):
+    """一条 running 行;heartbeat_minutes_ago=None 表示心跳列为空(退回 updated_at 判)。"""
+    now = datetime.utcnow()
+    job = BrowserJob(
+        id=job_id, kind=kind, account_id=account_id, operator_id=0, payload="{}",
+        status="running", claimed_by="supervisor-1",
+        created_at=now - timedelta(minutes=updated_minutes_ago),
+        updated_at=now - timedelta(minutes=updated_minutes_ago),
+    )
+    if heartbeat_minutes_ago is not None:
+        job.heartbeat_at = now - timedelta(minutes=heartbeat_minutes_ago)
+    return job
+
+
+async def test_worker_death_at_full_load_no_longer_silent(db_factory, notifier):
+    """**P0 的牙**:worker 满载死亡 → 旧逻辑整体零告警,新逻辑必响。
+
+    形态:worker 连子进程一起死,留下一地 running 行(心跳永不再动),queued 全被
+    account_busy「解释」。旧实现只有队列僵死一项,而它信任 blocked_by —— 尸体永远
+    给得出解释,于是整改 D 要抓的那场事故**一声不吭**。本用例把这个沉默钉成断言:
+    queue_stall 确实静默(判据本身的盲区,如实承认)，但 zombie 那项必须响。
+    """
+    objs = [_account()]
+    for i in range(3):   # 三条僵尸在跑行(心跳 30 分钟没动,门槛 900s)
+        objs.append(_running(job_id=f"z{i}", heartbeat_minutes_ago=30))
+    objs.append(_queued(job_id="waiting", minutes_ago=40, operator_id=0))
+    await _add(db_factory, *objs)
+    s = _sentinel(db_factory, notifier, stall_after=600)
+
+    res = await s.check_once()
+    await s.check_once()   # 再跑一轮:证明连"两轮确认"也救不了队列那一项
+
+    assert res["queue_stall"]["stalled"] == 0, "queued 被僵尸行解释掉——这正是盲区"
+    assert res["zombie_running"]["zombies"] == 3
+    assert res["zombie_running"]["alerted"] is True
+    zombie_alerts = [a for a in notifier.alerts if a["event_type"] == "xhs.zombie_running"]
+    assert len(zombie_alerts) == 1
+    assert "worker" in zombie_alerts[0]["fields"]["first"]
+    # 文案必须点破"队列那项此刻的沉默不算好消息"，否则读的人会被它误导
+    assert "解释" in zombie_alerts[0]["subject"]
+
+
+async def test_fresh_heartbeat_is_not_zombie(db_factory, notifier):
+    """心跳还在跳的 running 行不是僵尸(正常长任务不许被判死)。"""
+    await _add(db_factory, _account(), _running(heartbeat_minutes_ago=2))
+    s = _sentinel(db_factory, notifier)
+
+    assert (await s.check_zombie_running())["zombies"] == 0
+    assert not notifier.alerts
+
+
+async def test_null_heartbeat_just_claimed_is_not_zombie(db_factory, notifier):
+    """心跳列为空但**刚认领**(updated_at 很新)不算僵尸。
+
+    recover_stale 把"心跳为 NULL"直接当僵死,那边是**处置**(幂等类重置很便宜);
+    这边是**告警**,误报烧的是人的注意力。成本不对称，故取 updated_at 兜底不抢跑。
+    """
+    await _add(db_factory, _account(), _running(heartbeat_minutes_ago=None, updated_minutes_ago=1))
+    s = _sentinel(db_factory, notifier)
+
+    assert (await s.check_zombie_running())["zombies"] == 0
+
+
+async def test_null_heartbeat_and_stale_updated_is_zombie(db_factory, notifier):
+    """心跳为空 **且** updated_at 也老掉了 → 仍是僵尸(别让空心跳成为免死金牌)。"""
+    await _add(db_factory, _account(), _running(heartbeat_minutes_ago=None, updated_minutes_ago=40))
+    s = _sentinel(db_factory, notifier)
+
+    assert (await s.check_zombie_running())["zombies"] == 1
+
+
+async def test_long_video_publishing_is_not_zombie(db_factory, notifier):
+    """**发给 lead 的反证据**:publishing 超 PUBLISH_JOB_TIMEOUT(600s)不能判僵尸。
+
+    子进程硬超时会按视频体积抬到 ACCOUNT_PROC_TIMEOUT + media_timeout_s(封顶
+    1800+3600=5400s),用户传 GB 级视频时一条传 30 分钟很正常;拿 600s 当判据 =
+    每条大视频发布都报一次「worker 死了」。故门槛取子进程合法寿命上界 + 余量。
+    """
+    await _add(
+        db_factory, _account(),
+        PublishJob(id=1, account_id=1, title="t", content="c", images_json="[]",
+                   topics_json="[]", status="publishing",
+                   started_at=datetime.utcnow() - timedelta(minutes=25)),   # 1500s > 600s
+    )
+    s = _sentinel(db_factory, notifier)
+
+    assert (await s.check_zombie_running())["zombies"] == 0, "大视频发布被误判为僵尸"
+    assert not notifier.alerts
+
+
+async def test_publishing_past_child_lifetime_bound_is_zombie(db_factory, notifier):
+    """超过子进程合法寿命上界仍在 publishing → supervisor 没在杀也没在复位 = 僵尸。"""
+    await _add(
+        db_factory, _account(),
+        PublishJob(id=1, account_id=1, title="t", content="c", images_json="[]",
+                   topics_json="[]", status="publishing",
+                   started_at=datetime.utcnow() - timedelta(hours=3)),
+    )
+    s = _sentinel(db_factory, notifier)
+
+    assert (await s.check_zombie_running())["zombies"] == 1
+
+
+async def test_zombie_alerts_once_then_recovers(db_factory, notifier):
+    """僵尸事故:持续期间冻结同 key,清空后推 :recovered。"""
+    await _add(db_factory, _account(), _running(job_id="z1", heartbeat_minutes_ago=30))
+    s = _sentinel(db_factory, notifier)
+    await s.check_zombie_running()
+    key = notifier.alerts[0]["dedupe_key"]
+    assert (await s.check_zombie_running())["alerted"] is False   # 冻结
+
+    async with db_factory() as session:      # worker 活过来,回收掉了
+        job = await session.get(BrowserJob, "z1")
+        job.status = "queued"
+        await session.commit()
+    res = await s.check_zombie_running()
+
+    assert res["alerted"] is True
+    assert notifier.alerts[-1]["dedupe_key"] == f"{key}:recovered"
+    assert s._zombie_since is None
+
+
+async def test_zombie_db_failure_does_not_alert(db_factory, notifier):
+    """僵尸检查读库失败 → 不判定、不告警(与其余两项同一条纪律)。"""
+
+    class _Boom:
+        def __call__(self):
+            raise RuntimeError("database is locked")
+
+    s = QueueSentinel(_Boom(), notifier=notifier)
+    assert (await s.check_zombie_running())["checked"] is False
+    assert not notifier.alerts
+
+
+# ---------------- ③ 连续两轮才出声 ----------------
+
+
+async def test_single_round_gap_does_not_alert(db_factory, notifier):
+    """**③ 的牙**:只命中一轮不出声(spawn→claim 的秒级空窗撑不过第二轮)。"""
+    await _add(db_factory, _account(), _queued(job_id="j1", minutes_ago=30))
+    s = _sentinel(db_factory, notifier, stall_after=600)
+
+    res = await s.check_queue_stall()
+
+    assert res["stalled"] == 1 and res["confirmed"] == 0 and res["alerted"] is False
+    assert not notifier.alerts
+
+    # 空窗关上(任务被认领)→ 第二轮什么都不该发生
+    async with db_factory() as session:
+        job = await session.get(BrowserJob, "j1")
+        job.status = "running"
+        job.heartbeat_at = datetime.utcnow()
+        await session.commit()
+    assert (await s.check_queue_stall())["alerted"] is False
+    assert not notifier.alerts
+
+
+async def test_two_rounds_must_be_the_same_job(db_factory, notifier):
+    """两轮命中的必须是**同一条** job:上轮 A 卡、这轮 B 卡是两个瞬时窗,不是一场事故。"""
+    await _add(db_factory, _account(), _queued(job_id="A", minutes_ago=30))
+    s = _sentinel(db_factory, notifier, stall_after=600)
+    await s.check_queue_stall()                       # 看到 A
+
+    async with db_factory() as session:               # A 被领走,B 冒出来
+        a = await session.get(BrowserJob, "A")
+        a.status = "running"
+        a.heartbeat_at = datetime.utcnow()
+        session.add(_queued(job_id="B", account_id=2, minutes_ago=30))
+        session.add(_account(2, "NBDpsy-咪问"))
+        await session.commit()
+    res = await s.check_queue_stall()
+
+    assert res["stalled"] == 1 and res["confirmed"] == 0 and res["alerted"] is False
+    assert not notifier.alerts
+
+
+async def test_new_job_stuck_during_incident_does_not_false_recover(db_factory, notifier):
+    """在办事故期间「老的被领走、新的又卡住」,不许被读成"恢复了"。
+
+    恢复的判据必须是「一条没有解释的都不剩」(stalled 为空),**不能**是「本轮没有连续
+    两轮确认的」(confirmed 为空)——后者在这个交接形态下会给还没结束的事故销号,
+    而销号意味着这场事故此后再也不会报。
+
+    构造:第三轮 A 被领走、B 同轮新卡住 → confirmed 空但 stalled 非空,正好落在
+    两个判据分岔的那一格上(第一版用例让 A 一直卡着,confirmed 非空,压根没走到这里,
+    变异测试当场抓出这颗牙是空转的)。
+    """
+    await _add(db_factory, _account(), _account(2, "NBDpsy-咪问"),
+               _queued(job_id="A", minutes_ago=30, operator_id=0))
+    s = _sentinel(db_factory, notifier, stall_after=600)
+    await s.check_queue_stall()
+    await s.check_queue_stall()                       # 事故成立,报了一次
+    assert len(notifier.alerts) == 1
+    incident_ts = s._stall_since
+
+    async with db_factory() as session:               # A 被领走,同轮 B 新卡住
+        a = await session.get(BrowserJob, "A")
+        a.status = "running"
+        a.heartbeat_at = datetime.utcnow()
+        session.add(_queued(job_id="B", account_id=2, minutes_ago=30, operator_id=0))
+        await session.commit()
+    res = await s.check_queue_stall()
+
+    assert res["stalled"] == 1 and res["confirmed"] == 0
+    assert res["alerted"] is False, "队列里还有没解释的等待,不该宣布恢复"
+    assert s._stall_since == incident_ts, "在办事故被误销号"
+    assert not any("recovered" in a["dedupe_key"] for a in notifier.alerts)
+
+    # B 也被领走 → 一条不剩,这时才是真恢复
+    async with db_factory() as session:
+        b = await session.get(BrowserJob, "B")
+        b.status = "running"
+        b.heartbeat_at = datetime.utcnow()
+        await session.commit()
+    res = await s.check_queue_stall()
+
+    assert res["alerted"] is True
+    assert notifier.alerts[-1]["dedupe_key"].endswith(":recovered")
+
+
+# ---------------- ② note_id 缺失语义 + key 不漂 ----------------
+
+
+async def test_missing_note_id_says_uncheckable_not_bare(db_factory, notifier):
+    """**② 的牙之一**:note_id 缺失 → 文案是「无法核对」,**绝不**是「没封面/去补封面」。
+
+    补救单按 note_id 连回来,连不上就等于查不到凭据 —— 封面很可能早补好了。写成
+    「没封面」会指人去做一件可能已经做过的事,还把真正该修的台账联动盖过去。
+    """
+    await _add(db_factory, _account(), _video_job(job_id=57, note_id="", cover_receipt=None))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800)
+
+    await s.check_bare_cover()
+
+    a = notifier.alerts[0]
+    assert a["fields"]["first"] == "笔记封面无法核对"
+    assert a["fields"]["keyword4"] == "台账缺note_id"
+    assert "补封面" not in a["fields"]["remark"]
+    assert "补封面" not in a["next_"]
+    assert "DEBT #56" in a["next_"]
+    assert "不等于没封面" in a["subject"]
+
+
+async def test_note_id_backfill_does_not_double_alert(db_factory, notifier):
+    """**② 的牙之二**:note_id 空→回填→补救 的时间线,只该一次告警 + 一次恢复。
+
+    旧实现 key 用 note_id(空时退回 job id):回填那一刻 key 从 job57 漂成 note-xyz,
+    同一篇按新 key 再报一次,而 recovered 又对不上已经报过的旧 key —— 双响 + 失联。
+    """
+    await _add(db_factory, _account(), _video_job(job_id=57, note_id="", cover_receipt=None))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800)
+    await s.check_bare_cover()
+    assert len(notifier.alerts) == 1
+    first_key = notifier.alerts[0]["dedupe_key"]
+
+    async with db_factory() as session:        # 台账联动补上了 note_id
+        job = await session.get(PublishJob, 57)
+        job.note_id = "note-xyz"
+        await session.commit()
+    res = await s.check_bare_cover()
+
+    assert res["new_alerts"] == 0, "回填 note_id 后又报了一次(key 漂了)"
+    assert len(notifier.alerts) == 1
+
+    await _add(db_factory, _cover_fix(note_id="note-xyz", applied=True))
+    res = await s.check_bare_cover()
+
+    assert res["recovered"] == 1
+    assert notifier.alerts[-1]["dedupe_key"] == f"{first_key}:recovered"
+    assert len(notifier.alerts) == 2
+
+
+# ---------------- ④⑥ 隔离与字段 ----------------
+
+
+async def test_merged_path_writes_events_off_the_event_loop(db_factory, notifier):
+    """**④ 的牙**:合并路径逐篇写 events 必须在**线程里**跑,不占 api 的事件循环。
+
+    洪峰时刻正是条数最多的时候,把同步文件 IO 串在事件循环上等于挑最坏的时刻卡住它 ——
+    这与本模块自己的隔离契约相悖。断言记录到的线程不是主线程。
+    """
+    import threading
+
+    main_thread = threading.get_ident()
+    threads: list[int] = []
+
+    class _ThreadRecordingNotifier(FakeNotifier):
+        def append_event(self, subject, **kwargs):
+            threads.append(threading.get_ident())
+            return super().append_event(subject, **kwargs)
+
+    objs = [_account()]
+    for i in range(1, 6):
+        objs.append(_video_job(job_id=i, note_id=f"note-{i}", cover_receipt={"status": "error"}))
+    await _add(db_factory, *objs)
+    rec = _ThreadRecordingNotifier()
+    s = _sentinel(db_factory, rec, bare_cover_after=1800, max_alerts_per_cycle=3)
+
+    await s.check_bare_cover()
+
+    assert len(threads) == 5
+    assert all(t != main_thread for t in threads), "append_event 跑在事件循环上"
+
+
+async def test_single_bare_alert_account_name_not_truncated(db_factory, notifier):
+    """**⑥ 的牙**:单篇告警的账号名也过 _fit_line,长名不许截成半个。"""
+    long_name = "NBDpsy-非常长的账号名称占满整格还要多"
+    await _add(db_factory, _account(1, long_name),
+               _video_job(cover_receipt={"status": "error"}))
+    s = _sentinel(db_factory, notifier, bare_cover_after=1800)
+
+    await s.check_bare_cover()
+
+    kw1 = notifier.alerts[0]["fields"]["keyword1"]
+    assert "…" not in kw1 and not kw1.startswith("账号:NBDpsy-非常长")
+    assert kw1 == "账号:1 个号"      # 名字本身也超格 → 只能降级成计数,但绝不给半个名字

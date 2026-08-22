@@ -231,3 +231,35 @@ def test_raise_alert_no_extra_event_when_delivered(tmp_path, monkeypatch, notify
 
     assert res["ok"] is True
     assert len(target.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_not_configured_does_not_write_a_fake_failed_event(tmp_path, monkeypatch):
+    """推送**没配**不是故障:只留事故那一行,不补写「告警推送未送达」。
+
+    三键出厂即空(开发/测试环境本就不该外发)。给配置态也补一条 failed,等于每出一次
+    真事故就往共享台账多写一行假事故,还指人去查一个刻意留空的配置——台账从此不再是
+    可信的事故计数。
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "NBDPSY_WECHAT_NOTIFY_SECRET", "")
+    target = tmp_path / "events.jsonl"
+
+    res = ops_notify.raise_alert("t", "k", {"first": "x"}, subject="事故", events_path=str(target))
+
+    assert res["error"] == "notify_not_configured"
+    rows = target.read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 1
+    assert json.loads(rows[0])["subject"] == "事故"
+
+
+def test_real_push_failure_still_writes_the_failed_event(tmp_path, monkeypatch, notify_configured):
+    """配了但发不出去 = 真故障,那一行必须照写(别把上面那条修成一刀切的沉默)。"""
+    target = tmp_path / "events.jsonl"
+    monkeypatch.setattr(ops_notify.httpx, "post", lambda *a, **k: _FakeResponse(502, {}))
+
+    ops_notify.raise_alert("t", "k", {"first": "x"}, subject="事故", events_path=str(target))
+
+    rows = target.read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 2
+    assert "告警推送未送达" in json.loads(rows[1])["subject"]

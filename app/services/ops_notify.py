@@ -188,8 +188,11 @@ def raise_alert(
         evidence=evidence, next_=next_, path=events_path,
     )
     result = notify(event_type, dedupe_key, fields)
-    if not result.get("ok"):
-        # 告警失败本身也是事故:不写下来,"没人收到告警"就成了新的静默失败
+    if not result.get("ok") and result.get("error") != "notify_not_configured":
+        # 告警失败本身也是事故:不写下来,"没人收到告警"就成了新的静默失败。
+        # **但"推送没配"不是故障**(三键出厂即空,开发/测试环境本就该是这样):给它也补一条
+        # failed,等于每出一次真事故就往共享台账多写一行假事故,还指人去查一个刻意留空的
+        # 配置。配置态与故障态混写,台账就不再是可信的事故计数(0.24.17 审查 P2)。
         append_event(
             f"告警推送未送达({event_type}):{result.get('error')}",
             type_="incident", status="failed",
