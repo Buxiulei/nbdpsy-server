@@ -21,7 +21,6 @@ journal 里一行痕迹都没有,靠发布失败才暴露;而 egress_guard 那�
 import hashlib
 import hmac
 import json
-import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,14 +37,22 @@ REMARK_MAX = 30
 # `missing field keywordN`(2026-08-22 真发单变量实测)。clamp_fields 只截长不补缺,
 # 所以"少给一个槽"这种错在发出去之前没有任何人拦得住 —— 故有下面那道 compose。
 FIELD_KEYS = ("first", "keyword1", "keyword2", "keyword3", "keyword4", "remark")
-# ⚠️ **keyword3 是时间槽**:端点把它映到微信模板的 time6,格式不对回 47003
-# "data.time6.value invalid" → 502 all_delivery_failed。同日三发实测:
-# "链路验收" 连败两发,"2026-08-22 17:10" 一发即 200 delivered=1。
-# 换句话说,往这个槽里放文案 = 那条告警的微信腿静默死(events 腿照常,更难发现)。
+# 🩸 **老板手机上真正看得见的只有两格**(基建 2026-08-22 映射表,已对 wechat_notify.rs
+# ``build_alert_msg`` 复核):模板腿只渲染三个占位符 —— keyword1→thing11 /
+# keyword2→thing3 / keyword3→time6。**first / keyword4 / remark 只进兜底客服消息**,
+# 而那条腿受微信 48h 互动窗限制(45015),对运营告警收件人常态失效 ⇒ **等于不存在**。
+#
+# ⇒ 铁律:**任何关键信息不得只存在于 first / keyword4 / remark**。一条告警要在
+#   keyword1 + keyword2 两个 20 字格里把「出了什么事 + 量级 + 谁」讲完;细节进 events
+#   台账行(那是事后查的时候看的),告警只负责把人叫来。
+VISIBLE_KEYS = ("keyword1", "keyword2")
+# keyword3 恒传空串:端点见空自动填当前北京时间(``now_beijing_str``)。自己拼时间没有
+# 任何收益,只多一种拼错的方式 —— 时间语义该进 keyword2 或 events。
+# (端点 2026-08-22 已收紧:非时间格式的值也兜成「现在」并 warn,故 47003 不再是活风险;
+#  传空串仍是最干净的写法——少一个会漂的东西。)
 TIME_SLOT_KEY = "keyword3"
-TIME_SLOT_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
-# 槽缺值时的占位:空串没验过会不会也触发 47003/400,给个明确的字面值最稳
-_SLOT_PLACEHOLDER = "无"
+# 可见格空着 = 把人叫来了却什么都没说。真出现说明有路径漏接 compose_fields,填个刺眼的值。
+_VISIBLE_MISSING = "告警内容缺失"
 # 推送 HTTP 超时(秒):告警是旁路,不值得为它卡住哨兵循环
 _TIMEOUT_S = 10
 # events.jsonl 的 actor 标识(秘书状态层按它认哪条线写的)
@@ -64,62 +71,48 @@ def clamp(text, cap: int) -> str:
     return s if len(s) <= cap else s[: cap - 1] + "…"
 
 
-def slot_time(value: datetime | None = None) -> str:
-    """北京时间 ``YYYY-MM-DD HH:MM`` —— ``keyword3``(time6 槽)唯一合法的形状。
-
-    传 naive UTC 时刻(库里的时间都是这个口径)会被换算成北京时间;不传取此刻。
-    """
-    if value is None:
-        return datetime.now(_TZ_BEIJING).strftime("%Y-%m-%d %H:%M")
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(_TZ_BEIJING).strftime("%Y-%m-%d %H:%M")
-
-
 def compose_fields(
-    *, first: str, keyword1: str, keyword2: str, when, keyword4: str, remark: str
+    *, keyword1: str, keyword2: str, first: str = "", keyword4: str = "", remark: str = ""
 ) -> dict:
-    """构造六槽齐全、``keyword3`` 恒为时间的 fields。**所有告警路径只准走这里。**
+    """构造六槽齐全的 fields。**所有告警路径只准走这里。**
 
-    存在的理由是把两类"发出去才知道"的错挡在编译期一侧:①少给一个槽 → 400;
-    ②``keyword3`` 放文案 → 47003 静默死。两者都不会在本地测出来,只会在真发时暴露,
-    而告警恰恰是那种"平时不发、要发的时候必须成"的东西。
+    参数顺序刻意把 ``keyword1`` / ``keyword2`` 放最前、且**只有它们没有默认值**:
+    它们是模板腿上唯一渲染的两格,写告警时必须先想清楚"这两格说什么",而不是像以前那样
+    先起个 ``first`` 再把处置指引堆进 ``remark`` —— 那些字老板一个也看不到。
 
-    ``when``:该告警的代表时刻(naive UTC 或 datetime;``None`` = 此刻)。语义由调用方
-    按告警类型定 —— 新事故给事发/首检时刻,恢复给恢复时刻,素脸给那篇的发布时刻。
+    ``keyword3`` 由本函数恒置空串,调用方**传不了**:那一格是 time6,端点见空自填北京时间。
+    ``first`` / ``keyword4`` / ``remark`` 仍如实填(自文档 + 万一兜底窗恰好活着),
+    但**不许承载任何关键信息**。
     """
     return {
         "first": first,
         "keyword1": keyword1,
         "keyword2": keyword2,
-        TIME_SLOT_KEY: slot_time(when),
+        TIME_SLOT_KEY: "",
         "keyword4": keyword4,
         "remark": remark,
     }
 
 
 def _ensure_slots(fields: dict, event_type: str) -> dict:
-    """发送前最后一道:补齐缺的槽、修掉不合法的时间槽,**并大声记 ERROR**。
+    """发送前最后一道:六槽齐全 / ``keyword3`` 恒空 / 两个可见格非空,**并大声记 ERROR**。
 
     为什么是"修"不是"拒发":修完那条告警至少还能到人,拒发就只剩没人读的 events 腿
     (DEBT #54 的老病)。**修本身是 bug 的证据**,所以日志按 ERROR 记、结构牙在 CI 里
     盯着 —— 真出现"被修过"的告警,说明有条路径绕开了 compose_fields。
     """
-    fixed = dict(fields or {})
-    missing = [k for k in FIELD_KEYS if not str(fixed.get(k) or "").strip()]
-    for key in missing:
-        fixed[key] = _SLOT_PLACEHOLDER
-    slot = str(fixed.get(TIME_SLOT_KEY) or "")
-    bad_slot = not TIME_SLOT_RE.match(slot)
-    if bad_slot:
-        fixed[TIME_SLOT_KEY] = slot_time()
-    if missing or bad_slot:
+    fixed = {k: str((fields or {}).get(k) or "").strip() for k in FIELD_KEYS}
+    missing_visible = [k for k in VISIBLE_KEYS if not fixed[k]]
+    for key in missing_visible:
+        fixed[key] = _VISIBLE_MISSING
+    dirty_slot = bool(fixed[TIME_SLOT_KEY])
+    fixed[TIME_SLOT_KEY] = ""
+    if missing_visible or dirty_slot:
         logger.error(
             f"[ops_notify] 告警字段不合契约已就地修补(有路径绕开了 compose_fields):"
-            f"event_type={event_type} 缺槽={missing} 时间槽非法={bad_slot!r}"
+            f"event_type={event_type} 可见格空={missing_visible} keyword3 非空={dirty_slot}"
         )
-    # 槽是固定六个:多出来的键一律丢掉(端点严格反序列化,多一个也可能 400)
-    return {k: fixed[k] for k in FIELD_KEYS}
+    return fixed
 
 
 def clamp_fields(fields: dict) -> dict:

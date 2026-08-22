@@ -121,17 +121,47 @@ def _loads(raw) -> dict:
         return {}
 
 
-def _fit_line(items: list[str], prefix: str, unit: str) -> str:
-    """一串名字拼成一行,20 字格装不下就降级成计数("涉及:3 个号")。
+def _who(account: str, title: str = "") -> str:
+    """把「谁」压进一个 20 字格:账号名优先完整,余量才给标题。
+
+    名字不可截、标题可截 —— 截半个账号名既认不出是谁又像只有一个(0.24.17 定的禁令);
+    标题是散文,截了仍认得出是哪篇。名字本身就超格时退回 ``_fit_line`` 的降级。
+    """
+    cap = _ops_notify.FIELD_MAX
+    if len(account) > cap:
+        return _fit_line([account], "", "个号")
+    rest = cap - len(account) - 1
+    # 少于 4 个字的标题残段没有信息量("EMD"),不如把整格让给名字
+    if title and rest >= 4:
+        return f"{account} {title[:rest]}"
+    return account
+
+
+def _with_tail(head: str, tail: str) -> str:
+    """尾巴装得下才接上,装不下就只留头 —— 头是不能丢的那部分(通常是账号名)。
+
+    比给每一段算预算更好:预算算错了是**各段各自没超、拼起来超**(结构牙抓到过),
+    而这里只有一次判断,且丢的永远是次要信息。
+    """
+    return head + tail if len(head) + len(tail) <= _ops_notify.FIELD_MAX else head
+
+
+def _fit_line(items: list[str], prefix: str, unit: str, cap: int | None = None) -> str:
+    """一串名字拼成一行,装不下就降级成计数("涉及:3 个号")。
 
     宁可给个数也不给半个名字:被截断的名字("NBDpsy-亲密关…")既认不出是谁,又让人
     以为只有它一个。⛔ 账号一律写名称不写编号(老板明确要求:他脑子里只有名字)。
+
+    ``cap`` 是**这一段**的字数预算,不是整格上限 —— 它常常要和别的内容共用一格
+    (如 "最久38分 " + 账号段)。默认按整格算;调用方拼接时必须显式扣掉自己那部分,
+    否则各段各自"没超"、拼起来照样超(结构牙 0.24.18 首轮就抓到这个)。
     """
+    limit = _ops_notify.FIELD_MAX if cap is None else cap
     line = prefix + "、".join(items)
-    if len(line) <= _ops_notify.FIELD_MAX:
+    if len(line) <= limit:
         return line
     # 只有一项时先试着把前缀让出来:那个名字本身就是全部信息,降成"1 个号"等于全丢
-    if len(items) == 1 and len(items[0]) <= _ops_notify.FIELD_MAX:
+    if len(items) == 1 and len(items[0]) <= limit:
         return items[0]
     return f"{prefix}{len(items)} {unit}"
 
@@ -348,10 +378,9 @@ class QueueSentinel:
             EVENT_ZOMBIE_RUNNING,
             f"{EVENT_ZOMBIE_RUNNING}:{first_seen}",
             _ops_notify.compose_fields(
+                keyword1="worker疑似已死",
+                keyword2=f"僵尸{len(zombies)}条 最久{int(longest // 60)}分无心跳",
                 first="worker 疑似已死",
-                keyword1=f"僵尸在跑 {len(zombies)} 条",
-                keyword2=f"最久 {int(longest // 60)} 分钟无心跳",
-                when=now,                       # 事发(首检)时刻
                 keyword4=_fit_line(accounts, "涉及:", "个号") if accounts else "无账号任务",
                 remark="回收停摆,查 worker 与 systemd",
             ),
@@ -378,10 +407,9 @@ class QueueSentinel:
             EVENT_ZOMBIE_RUNNING,
             f"{EVENT_ZOMBIE_RUNNING}:{first_seen}:recovered",
             _ops_notify.compose_fields(
+                keyword1="worker回收已恢复",
+                keyword2=f"僵尸行清空 持续{lasted // 60}分",
                 first="worker 回收已恢复",
-                keyword1="僵尸在跑行已清空",
-                keyword2=f"持续 {lasted // 60} 分钟",
-                when=now,                       # 恢复时刻
                 keyword4="自动恢复,无需处理",
                 remark="反复发生请查 worker 稳定性",
             ),
@@ -523,10 +551,15 @@ class QueueSentinel:
         longest = max(s["waited"] for s in stalled)
         kinds = sorted({s["kind"] for s in stalled})
         accounts = sorted({s["account_id"] for s in stalled if s["account_id"] is not None})
-        account_line = (
-            _fit_line([names.get(a, f"号{a}") for a in accounts], "涉及:", "个号")
+        # keyword2 只有 20 格,要装「谁 + 多久」。**谁优先**:名字是老板动手的依据,
+        # 而"最久 N 分"在 k1 已经说了是僵死、量级也在 k1 —— 装不下就丢时长,绝不丢名字
+        # (单账号时降级成"1 个号"等于把唯一有用的信息扔了,那是 0.24.18 预览时抓到的)。
+        who = (
+            _fit_line([names.get(a, f"号{a}") for a in accounts], "", "个号")
             if accounts else "无账号任务"
         )
+        tail = f" 最久{int(max(s['waited'] for s in stalled) // 60)}分"
+        account_line = who + tail if len(who) + len(tail) <= _ops_notify.FIELD_MAX else who
         logger.error(
             f"[queue_sentinel] ⚠️ 队列疑似僵死:{len(stalled)} 单 queued 无人认领,"
             f"最久等待 {int(longest // 60)} 分钟,类型 {kinds},涉及账号 {accounts}。"
@@ -536,13 +569,13 @@ class QueueSentinel:
             EVENT_QUEUE_STALL,
             f"{EVENT_QUEUE_STALL}:{first_seen}",
             _ops_notify.compose_fields(
+                # 可见面只有这两格:第一格说"出了什么事 + 量级",第二格说"多久 + 谁"
+                keyword1=f"队列僵死积压{len(stalled)}单",
+                keyword2=account_line,
                 first="小红书队列疑似僵死",
-                keyword1=f"积压 {len(stalled)} 单",
-                keyword2=f"最久等 {int(longest // 60)} 分钟",
-                when=now,                       # 事发(首检)时刻
-                keyword4=account_line,
-                # 判据纪律:原因未知就写未知,绝不在告警里替人押一个单一可能性。
-                # 任务类型让位给账号(人按名字认号),类型进 subject 与 events。
+                keyword4=_fit_line(kinds, "类型:", "类"),
+                # 判据纪律:原因未知就写未知,绝不替人押一个单一可能性。
+                # ⚠️ 这两格看不见,处置指引真正的落点是 events 的 next 与 subject。
                 remark="原因未知,先查 worker 活没活",
             ),
             subject=(
@@ -568,10 +601,9 @@ class QueueSentinel:
             EVENT_QUEUE_STALL,
             f"{EVENT_QUEUE_STALL}:{first_seen}:recovered",
             _ops_notify.compose_fields(
+                keyword1="小红书队列已恢复",
+                keyword2=f"积压清空 持续{lasted // 60}分",
                 first="小红书队列已恢复",
-                keyword1="积压已被认领",
-                keyword2=f"持续 {lasted // 60} 分钟",
-                when=now,                       # 恢复时刻
                 keyword4="自动恢复,无需处理",
                 remark="如反复发生请查 worker 稳定性",
             ),
@@ -805,10 +837,9 @@ class QueueSentinel:
                 EVENT_AUTO_PRIVATE_FAILED,
                 f"{EVENT_AUTO_PRIVATE_FAILED}:{vis_job}",
                 _ops_notify.compose_fields(
+                    keyword1="转私密失败仍公开",
+                    keyword2=_who(item["account"], item["title"]),
                     first="自动转私密失败",
-                    keyword1=_fit_line([item["account"]], "账号:", "个号"),
-                    keyword2=item["title"] or "(无标题)",
-                    when=item["done_at"],
                     keyword4="笔记仍公开素脸",
                     remark="需人工转私密并补封面",
                 ),
@@ -832,10 +863,10 @@ class QueueSentinel:
         """
         privated = key in self._auto_privated
         return _ops_notify.compose_fields(
+            keyword1="笔记封面已补上",
+            # 可见面必须自己说清"还没完":只说"已补上"会让人以为一切复原
+            keyword2="仍私密 待人工转公开" if privated else "已确认挂上 自动核销",
             first="笔记封面已补上",
-            keyword1="此前报过素脸",
-            keyword2="仍是仅自己可见" if privated else "已确认挂上",
-            when=now,
             keyword4="待人工转公开" if privated else "自动核销",
             remark="补封面后请人工转回公开" if privated else "凭据来自补救单回读",
         )
@@ -905,6 +936,7 @@ class QueueSentinel:
         """
         if not item["checkable"]:
             return {
+                "headline": "笔记封面无法核对",
                 "first": "笔记封面无法核对",
                 "keyword2": item["title"] or "(无标题)",
                 "remark": "先修台账联动 DEBT#56",
@@ -919,6 +951,8 @@ class QueueSentinel:
         # 说"已转仅自己可见"是把行动当成效果宣布,而它可能失败(失败另有一声告警)。
         privated = item.get("vis_status") in ("queued", "running", "done")
         return {
+            # 可见面第一格:已排队转私密的要在这一格就说出来(它是处置结果,不是细节)
+            "headline": "素脸已排队转私密" if privated else "视频笔记没封面",
             "first": "视频笔记没封面",
             "keyword2": "已排队转仅自己可见" if privated else (item["title"] or "(无标题)"),
             "remark": "补封面后人工转回公开" if privated else "去后台给这篇补封面",
@@ -948,11 +982,10 @@ class QueueSentinel:
                     EVENT_BARE_COVER,
                     item["key"],
                     _ops_notify.compose_fields(
+                        keyword1=copy["headline"],
+                        # 「谁」:账号名不可截,余量给标题
+                        keyword2=_who(item["account"], item["title"]),
                         first=copy["first"],
-                        # ⛔ 账号名过 _fit_line:截断出来的名字既认不出是谁、又像只有一个
-                        keyword1=_fit_line([item["account"]], "账号:", "个号"),
-                        keyword2=copy["keyword2"],
-                        when=item["done_at"],   # 这篇的发布时刻(最有信息量的那个时间)
                         keyword4=item["evidence_class"],
                         remark=copy["remark"],
                     ),
@@ -987,10 +1020,12 @@ class QueueSentinel:
             _ops_notify.compose_fields(
                 # 合并档不说"没封面":这批里可能混着"无法核对"那一档,一句话盖两种处境
                 # 就把其中一种说错了
+                keyword1=f"笔记封面异常{len(new_bare)}篇",
+                # 同理:名字优先,"最早MM-DD HH:MM" 装得下才带
+                keyword2=_with_tail(
+                    _fit_line(accounts, "", "个号"), f" 最早{_bj(earliest)}"
+                ),
                 first=f"笔记封面异常 {len(new_bare)} 篇",
-                keyword1=_fit_line(accounts, "涉及:", "个号"),
-                keyword2="逐篇见事故台账",
-                when=earliest,                  # 最早那篇的发布时刻
                 keyword4="疑发布侧封面回归",
                 remark="先查发布链封面步再逐篇补",
             ),
@@ -1016,10 +1051,11 @@ class QueueSentinel:
             EVENT_BARE_COVER,
             f"{EVENT_BARE_COVER}:batch:{int(now.replace(tzinfo=timezone.utc).timestamp())}:recovered",
             _ops_notify.compose_fields(
+                keyword1=f"笔记封面已补{len(recovered)}篇",
+                keyword2=("其中有仍私密待转公开"
+                          if any(k in self._auto_privated for k in recovered)
+                          else "已确认挂上 自动核销"),
                 first=f"笔记封面已补 {len(recovered)} 篇",
-                keyword1="此前报过素脸",
-                keyword2="已确认挂上",
-                when=now,                       # 恢复时刻
                 keyword4="自动核销",
                 remark=("其中转过私密的仍需人工转回公开"
                         if any(k in self._auto_privated for k in recovered)
