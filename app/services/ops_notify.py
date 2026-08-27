@@ -30,7 +30,10 @@ from loguru import logger
 
 from app.core.config import settings
 
-# 微信模板字段实测长度上限:keyword 每格 20 字,remark 30 字(超了端点不报错,是**静默截断**)
+# 端点 validate_fields 的字段上限(wechat_notify.rs:680):first/keyword1-4 各 20 字、remark 30 字,
+# 按 Unicode 字符数计(汉字=1,不是字节)。⛔ 超限是**整条 400 field_too_long 拒发**,不是截断 ——
+# 所以必须自己在发前截(clamp_fields)。接入方必读:
+# NBDpsy/docs/后端交付-服务号告警端点字段约束-接入方必读-20260827.md
 FIELD_MAX = 20
 REMARK_MAX = 30
 # 模板的六个槽,**一个都不能少**:端点严格反序列化,缺一个直接 400
@@ -64,8 +67,8 @@ _TZ_BEIJING = timezone(timedelta(hours=8))
 def clamp(text, cap: int) -> str:
     """按模板格上限截断(超长补省略号);None/非串归一成空串。
 
-    截断而不是报错:**告警宁可缺尾巴也不能断更**(端点对超长是静默截断,我们自己截
-    至少能保证"要你做什么"那半句留在前面)。
+    截断而不是报错:**告警宁可缺尾巴也不能断更**(端点对超长是整条 400 拒发、不截;
+    自己截至少能保证"要你做什么"那半句留在前面)。
     """
     s = "" if text is None else str(text)
     return s if len(s) <= cap else s[: cap - 1] + "…"
