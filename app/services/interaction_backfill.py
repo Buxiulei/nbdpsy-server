@@ -538,19 +538,16 @@ async def plan_round(
     ]
 
     # ── 暂缓派单(人工名单,与熔断无关)──
-    # 在熔断判据**之前**就把它们摘掉:熔断的票数/曝光判据一个字都不受影响,台账也不动
-    # (这些篇照旧计入 pending 与完成率分母)。理由与解除条件见 ``INTERACTION_NOTE_HOLD_IDS``。
+    # 名单只挡**派单**,不挡**报数**:熔断判据与下面两个诊断清单一律跑在全量 ``notes``上,
+    # 被 hold 的篇照常出现在 ``locate_gap_notes`` / ``suppressed_notes`` 里。
+    # ⚠️ **这一条是踩过坑改的(2026-09-03)**:最初把 hold 写在熔断之前直接从 ``notes`` 里摘掉,
+    # 于是被 hold 的篇结构上不可能再进那两个清单——`locate_gap_notes` 当场从 9 篇变成 0,
+    # 而 DEBT #3/#14 明写"这条债的量就看 `locate_gap_notes`"、#58 的解除条件是"修好即清空
+    # hold 名单"。读到 0 的人会得出"定位缺口没了"→ 清空名单 → 优先级倒置立刻复发。
+    # **止血带不能顺手把警报灯一起关掉**:挡派单的东西绝不该改变观测口径。
     held = {
         s.strip() for s in (settings.INTERACTION_NOTE_HOLD_IDS or "").split(",") if s.strip()
     }
-    if held:
-        before = len(notes)
-        notes = [n for n in notes if n.note_id not in held]
-        if before != len(notes):
-            logger.info(
-                f"[interaction_backfill] 暂缓派单跳过 {before - len(notes)} 篇"
-                f"(名单共 {len(held)} 条)"
-            )
 
     # ── 断路器B:笔记熔断(只数有资格 actor 的票,资格已由断路器A 结算过) ──
     # 曝光判据的分母只取本轮候选篇 —— 不在候选里的篇本来就不会被下面那两行过滤到。
@@ -571,6 +568,15 @@ async def plan_round(
     # (DEBT #3 同族),不放行等于把自己的债记到笔记头上;不报数则没人知道有多少篇卡在这。
     locate_gap = sorted({n.note_id for n in notes if n.note_id in locate_gap_all})
     notes = [n for n in notes if n.note_id not in suppressed_all]
+    # 报数取完了才摘 hold(理由见上面那段):这两行之后 ``notes`` 才是真正要派单的集合。
+    if held:
+        before = len(notes)
+        notes = [n for n in notes if n.note_id not in held]
+        if before != len(notes):
+            logger.info(
+                f"[interaction_backfill] 暂缓派单跳过 {before - len(notes)} 篇"
+                f"(名单共 {len(held)} 条;它们仍照常计入下面的诊断清单与完成率分母)"
+            )
     if not notes:
         return _no_plan(
             "没有符合条件的公开笔记(只互动 permission_code=0 且已知 note_id 的笔记)"

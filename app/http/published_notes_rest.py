@@ -47,8 +47,19 @@ _FIELD_NOTES = {
         "平台原值,**不是**我们自造的 public/private 枚举:0=公开可见,1=仅自己可见,"
         "**null=未知(不等于公开)**——台账行还没同步到平台可见性时就是 null。"
         "另有三档(仅互关好友可见/部分人可见/部分人不可见)语义未验证,真出现会原样落这里。"
-        "判断一篇笔记是否公开必须写 `permission_code == 0`,写 `not permission_code` "
-        "会把 null(未知)误判成公开。"
+        "写 `not permission_code` 会把 null(未知)误判成公开。"
+        "⚠️ **但 `permission_code == 0` 单独判不出「访客看得到」**——平台判审核未通过的笔记"
+        "`permission_code` 仍是 0(平台视角「权限是公开的,只是没过审」),访客却根本看不到。"
+        "**要判「访客能不能看到」必须同时看 `tab_status`**:`permission_code == 0 and "
+        "tab_status != 3`(2026-09-03 实锤:主号「心理咨询|招募来访」被判医疗资质类违规,"
+        "`tab_status=3` 而 `permission_code=0`,只认 permission_code 会把它当公开笔记)。"
+    ),
+    "tab_status": (
+        "平台审核状态原值:1=已发布 / 2=审核中 / 3=**未通过**(带 punish_reason,访客看不到)。"
+        "**与 permission_code 是两条独立的轴**——未通过的笔记 permission_code 仍是 0。"
+        "**null=未知**(该号还没跑过台账同步),⚠️ 未知**不等于**已过审:目前只有同步过的号有值,"
+        "读到 null 只能说「不知道」,不能当「过审了」。3 的运营动作是改内容或走申诉,"
+        "与 permission_code=1(我们自己设的私密)完全不同。"
     ),
     "deleted_at": (
         "非空=本系统确认这篇已删(删除链落账或人工核实补记),别再把它当锚点/编辑目标/"
@@ -115,7 +126,7 @@ MANIFEST_ENTRIES = [
         },
         "returns": "{notes:[{id,account_id,note_id,title,note_url,note_type,published_at,"
                    "platform_published_at,generated_at,deleted_at(0.24.13 起;空≠活着,"
-                   "语义见 meta.field_notes),permission_code,permission_msg,"
+                   "语义见 meta.field_notes),permission_code,permission_msg,tab_status,"
                    "visibility_changed_at,visibility_changed_by,sync_status,protected,"
                    "source_publish_job_id,content_archive_id,operator_id,"
                    "related_counselor,note_purpose,purpose_source,content_fetched_at,"
@@ -125,7 +136,8 @@ MANIFEST_ENTRIES = [
                    "meta:{field_notes(三个歧义字段的口径 + 排序口径)}}",
         "errors": "403=无该号授权",
         "notes": "台账**永不清理**:我们发过的每一篇都在,平台上被删/被限流的也留着(只记录不删)。"
-                 "按 published_at 降序。⚠️ permission_code 的 null 是**未知不是公开**;"
+                 "按 published_at 降序。⚠️ permission_code 的 null 是**未知不是公开**,且它单独"
+                 "判不出「访客看得到」——审核未通过(tab_status=3)的笔记 permission_code 仍是 0;"
                  "sync_status 三态 pending_id/linked/orphan 含义见 meta.field_notes;"
                  "published_at 永不为空(本机记录)而 platform_published_at 可能为空(平台权威)。"
                  "note_url 带 xsec 时效参数,**不保证永远可打开**,失效即重新同步。"
@@ -305,6 +317,7 @@ def _note_view(row: PublishedNote, *, include_content: bool = False) -> dict:
         "generated_at": _utc(row.generated_at),
         "permission_code": row.permission_code,
         "permission_msg": row.permission_msg,
+        "tab_status": row.tab_status,
         "visibility_changed_at": _utc(row.visibility_changed_at),
         "visibility_changed_by": row.visibility_changed_by,
         "sync_status": row.sync_status,

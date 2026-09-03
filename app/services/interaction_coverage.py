@@ -72,15 +72,20 @@ COVERED_STATUSES = ("done", "skipped")
 
 COVERAGE_NOTE = (
     "完成率 = 已覆盖格子 / 应做格子;一格 = (一篇公开笔记, 一个非作者的池内号)。"
-    "分母笔记 = 未删除 + 有 note_id + permission_code=0(NULL 是未知不算公开);"
+    "分母笔记 = 未删除 + 有 note_id + permission_code=0(NULL 是未知不算公开)"
+    "**且 tab_status 不是 3**(平台判审核未通过——它 permission_code 仍是 0,访客却看不到;"
+    "反过来 tab_status 为 NULL 照旧算公开,那是「还没同步过」不是「没过审」);"
     "已覆盖 = 该格在 note_interactions 有 done/skipped 行(skipped = 平台上本来就是目标态,"
     "与补量调度同口径,只数 done 会少算一大半)。"
     "**completion_pct 在 combos_total=0 时是 null**(不是 100 也不是 0):没有分母就没有"
     "完成率,排序时要单独归到「算不出来」一组,别当 0 也别当满分。"
     "池含全部账号(cookie 失效的号照样算欠账,但调度只派给 valid 号,失效号的 pending "
     "谁也接不走 —— 那是运维动作)。"
-    "unschedulable 的两类不进分母:ledger_no_note_id 要去同步台账,nonpublic 是按「公开」"
-    "口径主动排除。unowned_notes 是作者号已退出矩阵的笔记,不进任何账号行也不进 totals。"
+    "unschedulable 的三类都不进分母:ledger_no_note_id 要去同步台账,nonpublic 是按「公开」"
+    "口径主动排除,rejected 是平台判审核未通过(与 nonpublic 分开报:成因与运营动作不同,"
+    "前者要改内容/申诉,后者是我们自己设的私密)。"
+    "⚠️ **删除/转私密/判未通过的笔记会同时退出分子与分母**,所以完成率的日环比变化可能来自"
+    "台账口径变动而不是产能变化——看到掉点先查当天有没有删过笔记(2026-09-03 删 34 篇即掉 0.9pt)。unowned_notes 是作者号已退出矩阵的笔记,不进任何账号行也不进 totals。"
 )
 
 
@@ -201,7 +206,7 @@ async def compute_coverage(
                 # 不进任何账号行 —— 但**不能悄悄吞掉**,顶层单独报数
                 unowned_notes += 1
             continue  # 池内但不在可见范围:本次查询不关心
-        # 先判 note_id 缺失再判非公开,一行只进一类 —— 两个 unschedulable 相加 = 不可调度总数
+        # 先判 note_id 缺失、再判非公开、再判未过审,一行只进一类 —— 三个 unschedulable 相加 = 不可调度总数
         if note_id is None:
             bucket["ledger_no_note_id"] += 1
             continue

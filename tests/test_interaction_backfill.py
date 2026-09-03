@@ -839,6 +839,33 @@ async def test_note_breaker_spares_note_with_healthy_views(wired_db, monkeypatch
     assert plan["locate_gap_notes"] == ["翻不到但活着的老笔记"]
 
 
+async def test_held_note_still_reported_in_locate_gap(wired_db, monkeypatch):
+    """被 hold 的篇**不派单,但照常进 locate_gap_notes**。
+
+    ⚠️ 这条钉的是一个真踩过的坑(2026-09-03):最初 hold 写在熔断判据之前直接从候选里摘掉,
+    于是被 hold 的篇结构上不可能再进诊断清单,`locate_gap_notes` 当场由 9 篇变 0。
+    而 DEBT #3/#14 明写"这条债的量就看 locate_gap_notes"、#58 的解除条件是"修好即清空 hold"
+    —— 读到 0 的人会得出"缺口没了"→清空名单→优先级倒置立刻复发。
+    **止血带不许把警报灯一起关掉**:挡派单的东西不能改变观测口径。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "被hold的翻不到篇", views=520)
+    await _add_note(1, "正常篇", views=100)
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "被hold的翻不到篇")
+
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_HOLD_IDS", "被hold的翻不到篇")
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+
+    # 不派单
+    assert [t["note_id"] for t in plan["targets"]] == ["正常篇"]
+    # 但照常报数 —— 这一行就是防回归的那颗牙
+    assert plan["locate_gap_notes"] == ["被hold的翻不到篇"]
+
+
 async def test_note_breaker_still_suppresses_zero_view_note(wired_db, monkeypatch):
     """曝光为 0 的篇照旧熔断:从来没人到达过 + 多个号翻不到,继续派单没有意义。
 

@@ -350,11 +350,31 @@ class SyncClient:
                         f"XAUTHORITY={resolved[1]}"
                     )
                 else:
-                    logger.warning(
-                        "[SyncClient] 未找到 roots 真实图形会话(可能掉回 gdm greeter);"
-                        f"沿用环境 DISPLAY={os.environ.get('DISPLAY', '?')}——"
-                        "若是 :99/greeter,headed 接 4090 会失败,请检查 autologin 会话"
-                    )
+                    # 回落值**也要验一次**:探测值验了、回落值不验,等于只堵了一半。
+                    # 2026-09-03 实测过这一格怎么被绕开的:supervisor 常驻进程里
+                    # EgressGuard 每 6h 起一次 headed 会话,上面那行 os.environ 赋值
+                    # **没有还原点**——:0 活着时它把 environ 改成 :0 并持续到下次重启,
+                    # 之后派生的每个 account_worker 都继承 :0;等 :0 再崩,子进程这里
+                    # 正确地拿不到 resolved,却"沿用"了继承来的**死 :0**,于是 camoufox
+                    # 报 cannot open display —— 与 9/01-9/03 全瘫那次同一形态。
+                    env_disp = (os.environ.get("DISPLAY") or "").strip()
+                    if env_disp and not _display_alive(
+                        env_disp, os.environ.get("XAUTHORITY", "")
+                    ):
+                        logger.error(
+                            f"[SyncClient] 环境里的 DISPLAY={env_disp} **也连不上**"
+                            "(多半是进程 environ 里残留的死 display),清掉它交给 camoufox "
+                            "自己按 systemd 配置来;若仍失败请查 worker 的 DISPLAY 配置"
+                        )
+                        os.environ.pop("DISPLAY", None)
+                        os.environ.pop("XAUTHORITY", None)
+                    else:
+                        logger.warning(
+                            "[SyncClient] 未找到 roots 真实图形会话(可能掉回 gdm greeter);"
+                            f"沿用环境 DISPLAY={env_disp or '?'}(已验连通)——"
+                            "若要恢复真屏 4090 硬件渲染,修好 :0 图形会话后**必须重启 worker**"
+                            "(本进程 environ 里的 DISPLAY 不会自己回退,见上面注释)"
+                        )
 
             # 从 UA 推断操作系统
             ua = fp.user_agent or ""
