@@ -526,6 +526,21 @@ async def plan_round(
         if (owner := by_id.get(n.account_id)) is not None and (owner.user_id or "").strip()
     ]
 
+    # ── 暂缓派单(人工名单,与熔断无关)──
+    # 在熔断判据**之前**就把它们摘掉:熔断的票数/曝光判据一个字都不受影响,台账也不动
+    # (这些篇照旧计入 pending 与完成率分母)。理由与解除条件见 ``INTERACTION_NOTE_HOLD_IDS``。
+    held = {
+        s.strip() for s in (settings.INTERACTION_NOTE_HOLD_IDS or "").split(",") if s.strip()
+    }
+    if held:
+        before = len(notes)
+        notes = [n for n in notes if n.note_id not in held]
+        if before != len(notes):
+            logger.info(
+                f"[interaction_backfill] 暂缓派单跳过 {before - len(notes)} 篇"
+                f"(名单共 {len(held)} 条)"
+            )
+
     # ── 断路器B:笔记熔断(只数有资格 actor 的票,资格已由断路器A 结算过) ──
     # 曝光判据的分母只取本轮候选篇 —— 不在候选里的篇本来就不会被下面那两行过滤到。
     # ⚠️ **曝光只能取台账 published_notes.views,绝不能改读 note_metrics**(2026-08-17):

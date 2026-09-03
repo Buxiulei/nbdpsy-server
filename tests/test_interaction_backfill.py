@@ -270,6 +270,39 @@ async def test_deleted_notes_excluded_from_candidates(wired_db):
     assert [t["note_id"] for t in plan["targets"]] == ["alive"]
 
 
+async def test_held_notes_are_not_dispatched(wired_db, monkeypatch):
+    """``INTERACTION_NOTE_HOLD_IDS`` 里的篇不派单;名单为空时一切照旧。
+
+    暂缓派单是**人工按外部核实结果按下的**,与熔断判据无关——所以只验"不派单"这一件事,
+    台账与分母都不该被它动到(那两处本来就不读这个配置)。
+    """
+    await _add_account(1)
+    await _add_account(2)
+    await _add_note(1, "keep", permission_code=0)
+    await _add_note(1, "held", permission_code=0)
+
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_HOLD_IDS", "held")
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert [t["note_id"] for t in plan["targets"]] == ["keep"]
+
+    # 名单为空 = 不生效(别让这个开关在没配的时候悄悄改变行为)
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_HOLD_IDS", "")
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert set(t["note_id"] for t in plan["targets"]) == {"keep", "held"}
+
+
+async def test_held_ids_tolerate_spaces_and_blanks(wired_db, monkeypatch):
+    """名单是人手写的:允许空格与多余逗号,不许因此漏挡或误挡。"""
+    await _add_account(1)
+    await _add_account(2)
+    await _add_note(1, "keep", permission_code=0)
+    await _add_note(1, "held", permission_code=0)
+
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_HOLD_IDS", " held , ,")
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert [t["note_id"] for t in plan["targets"]] == ["keep"]
+
+
 async def test_note_without_id_or_publisher_user_id_excluded(wired_db):
     """没有 note_id 的行(pending_id)进不去详情;作者没有 user_id 就无从进主页。"""
     await _add_account(1)
