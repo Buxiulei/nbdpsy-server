@@ -19,6 +19,7 @@
   返回契约**允许 success=True 但 note_id=""**(只有 note_url)。
 """
 import os
+import subprocess
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -104,10 +105,32 @@ def _resolve_headed_display() -> Optional[Tuple[str, str]]:
             disp = (env.get("DISPLAY") or "").strip()
             if disp and disp != ":99":  # 排除 Xvfb 虚拟屏
                 xauth = (env.get("XAUTHORITY") or "").strip() or f"/run/user/{uid}/gdm/Xauthority"
+                # gnome 进程活着 ≠ 它那块 X server 还活着:会话崩过(loginctl 显示 closing)
+                # 时 environ 里的 DISPLAY 是**死值**,交给 camoufox 就是
+                # "Error: cannot open display",且所有真号任务一起瘫。故握手验一次再用,
+                # 不通就当没找到——回落调用方环境(systemd 给的 :99),让业务继续跑。
+                if not _display_alive(disp, xauth):
+                    logger.warning(
+                        f"[SyncClient] 图形会话 DISPLAY={disp} 已不可连接(进程残留),"
+                        "回落调用方环境 DISPLAY"
+                    )
+                    continue
                 return (disp, xauth)
         except Exception:
             continue
     return None
+
+
+def _display_alive(disp: str, xauth: str) -> bool:
+    """该 X display 现在能不能真连上(不是"环境变量里有")。"""
+    try:
+        env = {**os.environ, "DISPLAY": disp, "XAUTHORITY": xauth}
+        return subprocess.run(
+            ["xdpyinfo"], env=env, timeout=5,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode == 0
+    except Exception:
+        return False
 
 
 @dataclass
