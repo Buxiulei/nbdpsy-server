@@ -36,12 +36,14 @@ async def _seed_note(
     *,
     permission_code: int | None = 0,
     deleted: bool = False,
+    tab_status: int | None = None,
 ) -> None:
     """一行发布台账。``note_id=None`` 复刻"台账行在、平台 id 还没同步回来"的形态。"""
     async with db_module.async_session() as s:
         s.add(PublishedNote(
             account_id=account_id, note_id=note_id, title=f"笔记-{note_id}",
             permission_code=permission_code,
+            tab_status=tab_status,
             published_at=_NOW - timedelta(days=30),
             deleted_at=_NOW - timedelta(days=1) if deleted else None,
             sync_status="linked",
@@ -224,8 +226,10 @@ async def test_nonpublic_and_missing_note_id_stay_out_of_denominator(
         row = _row(body, acc_a)
         assert row["public_notes"] == 1
         assert row["combos_total"] == 2
-        assert row["unschedulable"] == {"ledger_no_note_id": 1, "nonpublic": 2}
-        assert body["totals"]["unschedulable"] == {"ledger_no_note_id": 1, "nonpublic": 2}
+        assert row["unschedulable"] == {"ledger_no_note_id": 1, "nonpublic": 2, "rejected": 0}
+        assert body["totals"]["unschedulable"] == {
+            "ledger_no_note_id": 1, "nonpublic": 2, "rejected": 0
+        }
 
 
 async def test_deleted_notes_are_out_of_everything(tmp_path, monkeypatch):
@@ -239,7 +243,7 @@ async def test_deleted_notes_are_out_of_everything(tmp_path, monkeypatch):
 
         row = _row(body, acc_a)
         assert (row["public_notes"], row["combos_total"]) == (0, 0)
-        assert row["unschedulable"] == {"ledger_no_note_id": 0, "nonpublic": 0}
+        assert row["unschedulable"] == {"ledger_no_note_id": 0, "nonpublic": 0, "rejected": 0}
 
 
 async def test_notes_of_retired_account_reported_not_dropped(tmp_path, monkeypatch):
@@ -348,3 +352,31 @@ async def test_actor_attendance_counts_own_notes_out(tmp_path, monkeypatch):
         assert sum(a["done_skipped_combos"] for a in body["actors"]) == (
             body["totals"]["combos_covered"]
         )
+
+
+async def test_rejected_notes_bucket_separately_from_nonpublic(tmp_path, monkeypatch):
+    """审核未通过(tab_status=3)单独进 ``rejected``,不进 nonpublic、不进分母。
+
+    两者必须分开报:未通过的笔记 permission_code 仍是 0(平台视角「权限公开、只是没过审」),
+    混进 nonpublic 会让运营看到那个数涨就去查「谁把笔记设私密了」,而真相是平台判的,
+    运营动作完全不同(改内容/申诉 vs 我们自己设的私密)。
+
+    ⚠️ ``tab_status=None``(老行还没同步过审核状态)**照旧算公开** —— 把未知当未通过
+    会一口气误伤掉整个分母(生产 360+ 行在这列上全是 NULL)。
+    """
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc_a, _acc_b, _acc_c = await _seed_pool()
+        await _seed_note(acc_a, "n1", tab_status=1)            # 已发布 → 进分母
+        await _seed_note(acc_a, "n2", tab_status=None)         # 未知 → 照旧进分母
+        await _seed_note(acc_a, "n3", tab_status=3)            # 未通过 → rejected
+        await _seed_note(acc_a, "n4", permission_code=1)       # 私密 → nonpublic
+
+        body = (await c.get(_PATH, headers=bearer(ADMIN_KEY))).json()
+
+        row = _row(body, acc_a)
+        assert row["public_notes"] == 2
+        assert row["unschedulable"] == {
+            "ledger_no_note_id": 0, "nonpublic": 1, "rejected": 1
+        }
+        # 逐号相加必须等于总计:少聚合一个键就会出现静默分叉
+        assert body["totals"]["unschedulable"]["rejected"] == 1

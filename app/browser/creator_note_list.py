@@ -218,6 +218,18 @@ def permission_code_of(raw: Dict[str, Any]) -> Optional[int]:
     return value
 
 
+def tab_status_of(raw: Dict[str, Any]) -> Optional[int]:
+    """列表项的 ``tab_status``(实测 1=已发布 / 2=审核中 / 3=未通过)。
+
+    **与 permission_code 是两条独立的轴**——未通过的笔记 permission_code 仍是 0。
+    同上:存平台原值不自造枚举;读不到 / 不是整数 → None = **未知**(未知不等于已发布)。
+    """
+    value = (raw or {}).get("tab_status")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def permission_msg_of(raw: Dict[str, Any]) -> Optional[str]:
     """列表项的 ``permission_msg`` 平台原文案(公开笔记实测是空串);非字符串 → None。"""
     value = (raw or {}).get("permission_msg")

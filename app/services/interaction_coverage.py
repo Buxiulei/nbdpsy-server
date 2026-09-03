@@ -13,9 +13,10 @@
   pending 谁也接不走 —— 那是运维要处理的事,不是把它从总账里抹掉的理由);
 - **每篇的应互动方** = 池内除作者外全部号(``pool_size - 1``)。自己给自己点赞不算数,
   对应 plan_round 里那句 ``n.account_id != aid``;
-- **分母笔记** = ``deleted_at IS NULL`` 且 ``note_id IS NOT NULL`` 且 ``permission_code == 0``。
-  permission_code **必须显式等于 0**:NULL 是"未知"不是公开(plan_round 同款注释,写成
-  ``!= 1`` 就会把未知当公开);
+- **分母笔记** = ``deleted_at IS NULL`` 且 ``note_id IS NOT NULL`` 且 ``permission_code == 0``
+  且 ``tab_status`` 不是 3(审核未通过)。permission_code **必须显式等于 0**:NULL 是"未知"
+  不是公开(plan_round 同款注释,写成 ``!= 1`` 就会把未知当公开);``tab_status`` 反过来,
+  **NULL 照旧算公开**(老行还没同步过审核状态,把未知当未通过会一口气误伤掉整个分母);
 - **已覆盖** = 该 (笔记, actor) 在 ``note_interactions`` 里有 ``done`` / ``skipped`` 行,
   且 actor 在池内。``skipped`` 的语义是"去点的时候平台上已经是目标态" —— 对那个号来说赞
   就在那篇笔记上,只是不是这一次点的。与 ``interaction_backfill._COMPLETE_STATUSES`` /
@@ -24,9 +25,12 @@
 
 ## 四处"看不出来的坑",都在结构里显式给了数
 
-1. **不进分母的笔记不能悄悄消失**。没 note_id(台账行在、平台 id 还没同步回来)和非公开
-   (permission_code ≠ 0)这两类都盘在 ``unschedulable`` 里:前者是"去同步台账"的运维动作,
-   后者是按老板"公开"口径主动排除的。不列出来的话,运营看到"公开笔记 40 篇"却数不清
+1. **不进分母的笔记不能悄悄消失**。没 note_id(台账行在、平台 id 还没同步回来)、非公开
+   (permission_code ≠ 0)、审核未通过(``tab_status=3``)这三类都盘在 ``unschedulable`` 里:
+   第一类是"去同步台账"的运维动作,第二类是按老板"公开"口径主动排除的,第三类是平台判了
+   不过审(2026-09-03 实测两篇,``permission_code`` 仍是 0 却谁也看不到)。
+   ⚠️ **第三类必须与第二类分开报**:混在一起会让 ``nonpublic`` 这个数读不懂——运营看到它
+   涨了会去查"谁把笔记设私密了",而真相是平台判了未通过,两者的运营动作完全不同。不列出来的话,运营看到"公开笔记 40 篇"却数不清
    平台上那 48 篇卡片去哪了,就会怀疑整张表;
 2. **作者号已退出矩阵的笔记不属于任何账号行**。生产真实存在(号9 的账号行被移出系统,
    10 篇笔记与 364 条互动行还留在库里)。它们的作者不在池内 → plan_round 也永远不会再
@@ -57,6 +61,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.note_interaction import NoteInteraction
 from app.models.published_note import PublishedNote
 from app.models.xhs_account import XhsAccount
+# 判据与派单侧同源:两处对"审核未通过"用同一个常量,避免口径各写各的悄悄分叉。
+from app.services.interaction_backfill import (
+    TAB_STATUS_REJECTED as _TAB_STATUS_REJECTED,
+)
 
 # 算作"这一格在平台上已经到位"的状态。**skipped 必须在内**(理由见模块 docstring),
 # error 不在内(那一下没成)。与 interaction_backfill._COMPLETE_STATUSES 同口径。
@@ -111,6 +119,9 @@ def _row(account_id: int, name: str, bucket: dict, pool_size: int) -> dict:
         "unschedulable": {
             "ledger_no_note_id": bucket["ledger_no_note_id"],
             "nonpublic": bucket["nonpublic"],
+            # 审核未通过:平台判了不过审,访客看不到。与 nonpublic(我方设了私密)
+            # **分开报**——成因不同、运营动作也不同(前者要改内容/申诉,后者是我们自己设的)。
+            "rejected": bucket["rejected"],
         },
         "zero_touch_notes": bucket["zero_touch_notes"],
     }
@@ -145,6 +156,7 @@ async def compute_coverage(
                 PublishedNote.account_id,
                 PublishedNote.note_id,
                 PublishedNote.permission_code,
+                PublishedNote.tab_status,
             ).where(PublishedNote.deleted_at.is_(None))
         )
     ).all()
@@ -170,6 +182,7 @@ async def compute_coverage(
             "covered": 0,
             "ledger_no_note_id": 0,
             "nonpublic": 0,
+            "rejected": 0,
             "zero_touch_notes": 0,
         }
         for aid in pool
@@ -180,7 +193,7 @@ async def compute_coverage(
     denominator_by_owner: dict[int, int] = {}
     unowned_notes = 0
 
-    for owner_id, note_id, permission_code in notes:
+    for owner_id, note_id, permission_code, tab_status in notes:
         bucket = buckets.get(owner_id)
         if bucket is None:
             if owner_id not in pool:
@@ -194,6 +207,13 @@ async def compute_coverage(
             continue
         if permission_code != 0:
             bucket["nonpublic"] += 1
+            continue
+        # 审核未通过是**独立于 permission_code 的一类**:它 permission_code 仍是 0,
+        # 混进 nonpublic 会让"私密"这个数变得读不懂(运营看到 nonpublic 涨了会去查
+        # 谁把笔记设私密了,而真相是平台判了未通过)。故单独一档,与 plan_round 的
+        # 候选判据同源(TAB_STATUS_REJECTED);None=未知照旧算公开,不误伤老行。
+        if tab_status == _TAB_STATUS_REJECTED:
+            bucket["rejected"] += 1
             continue
 
         bucket["public_notes"] += 1
@@ -245,6 +265,8 @@ async def compute_coverage(
                 r["unschedulable"]["ledger_no_note_id"] for r in rows
             ),
             "nonpublic": sum(r["unschedulable"]["nonpublic"] for r in rows),
+            # 与账号行同键聚合:少一个键就会出现"逐号相加 ≠ 总计"的静默分叉。
+            "rejected": sum(r["unschedulable"]["rejected"] for r in rows),
         },
         "zero_touch_notes": sum(r["zero_touch_notes"] for r in rows),
     }

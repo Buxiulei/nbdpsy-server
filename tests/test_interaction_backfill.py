@@ -93,6 +93,7 @@ async def _add_note(
     platform_published_at: datetime | None = None,
     deleted_at: datetime | None = None,
     views: int = 0,
+    tab_status: int | None = None,
 ) -> int:
     """造一行台账笔记;返回行 id。
 
@@ -109,6 +110,7 @@ async def _add_note(
             platform_published_at=platform_published_at or datetime(2026, 7, 1),
             first_seen_at=first_seen_at or datetime(2026, 7, 1),
             permission_code=permission_code,
+            tab_status=tab_status,
             sync_status="orphan",
         )
         s.add(row)
@@ -268,6 +270,32 @@ async def test_deleted_notes_excluded_from_candidates(wired_db):
 
     plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
     assert [t["note_id"] for t in plan["targets"]] == ["alive"]
+
+
+async def test_rejected_notes_are_not_dispatched(wired_db):
+    """``tab_status=3``(平台判未通过)不派单——它 permission_code 仍是 0,只认
+    permission_code 会把一篇访客根本看不到的笔记当公开笔记,每号每天白开一次页。"""
+    await _add_account(1)
+    await _add_account(2)
+    await _add_note(1, "ok", permission_code=0, tab_status=1)
+    await _add_note(1, "rejected", permission_code=0, tab_status=3)
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert [t["note_id"] for t in plan["targets"]] == ["ok"]
+
+
+async def test_unknown_tab_status_still_dispatched(wired_db):
+    """``tab_status=None``(老行还没同步过)照旧派单。
+
+    ⚠️ 这条是防 SQL 陷阱的:``tab_status != 3`` 在 SQL 里会把 NULL 一起排掉,而 NULL 是
+    **未知**不是未通过 —— 写错了会一口气把绝大多数笔记误伤出候选(生产 360+ 行全是 NULL)。
+    """
+    await _add_account(1)
+    await _add_account(2)
+    await _add_note(1, "legacy", permission_code=0, tab_status=None)
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert [t["note_id"] for t in plan["targets"]] == ["legacy"]
 
 
 async def test_held_notes_are_not_dispatched(wired_db, monkeypatch):

@@ -129,6 +129,14 @@ class PublishedNote(Base):
     # 裸 sqlite3 INSERT,新 NOT NULL 列在 DDL 里没有 DEFAULT 会让那条 INSERT 当场炸。
     protected: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
 
+    # 平台审核状态(实测 1=已发布 / 2=审核中 / 3=未通过),存原值不自造枚举。
+    # **与 permission_code 是两条独立的轴**:被判未通过的笔记 permission_code 仍是 0
+    # ("权限公开、只是没过审"),只看 permission_code 会把它当公开笔记派单,而访客
+    # 根本看不到它(2026-09-03 实测两篇:主号「招募来访」医疗资质类、号11「找心理咨询师
+    # 好难」诱导兼职类,都是 tab_status=3 + permission_code=0)。
+    # None = 未知(老行同步一次即补齐);⚠️ 未知不等于已发布,判据要显式区分。
+    tab_status: Mapped[int | None] = mapped_column(nullable=True)
+
     first_seen_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     last_synced_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 

@@ -51,7 +51,7 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.browser.account_locks import account_locks
 from app.browser.browser_gate import browser_slot
@@ -89,6 +89,9 @@ ROUND_BUDGET_SECONDS = 1200
 # error 行的冷却期(小时):一次渲染抖动不该让一篇笔记永久失去补量机会,但也不能每轮
 # 都拿它白开一次页。冷却期内不再选它,过期可再试一次。
 ERROR_RETRY_COOLDOWN_HOURS = 24
+# 平台审核状态里的「未通过」(``published_notes.tab_status``,实测 3)。这类笔记
+# permission_code 仍是 0,只认 permission_code 就会把它们当公开笔记派单。
+TAB_STATUS_REJECTED = 3
 
 # 笔记熔断认的那一种错:在发布者主页里翻不到这篇笔记卡。它与"按钮点不动"不同 ——
 # 后者是页内交互问题(卡片找到了),前者是**这篇根本没出现在主页上**。
@@ -509,6 +512,14 @@ async def plan_round(
                     # permission_code 必须**显式等于 0**:写 `!= 1` 或 `not permission_code`
                     # 会把 NULL(未知)当成公开,那正是设计点名不许犯的错
                     PublishedNote.permission_code == 0,
+                    # 审核未通过的不派单:它 permission_code 仍是 0(平台视角"权限公开、
+                    # 只是没过审"),但访客根本看不到,派单就是每号每天白开一次页。
+                    # ⚠️ NULL 必须显式放行——SQL 里 `!= 3` 会把 NULL 一起排掉,而 NULL 是
+                    # **未知**(老行还没同步过)不是未通过,那样会把绝大多数笔记误伤出候选。
+                    or_(
+                        PublishedNote.tab_status.is_(None),
+                        PublishedNote.tab_status != TAB_STATUS_REJECTED,
+                    ),
                 )
                 .order_by(
                     PublishedNote.first_seen_at.desc(),

@@ -29,7 +29,7 @@ MANIFEST_ENTRIES = [
         "returns": "{generated_at, pool_size, unowned_notes, "
                    "accounts:[{account_id, name, public_notes, combos_total, combos_covered, "
                    "combos_pending, completion_pct(float|**null**), "
-                   "unschedulable:{ledger_no_note_id, nonpublic}, zero_touch_notes}], "
+                   "unschedulable:{ledger_no_note_id, nonpublic, rejected}, zero_touch_notes}], "
                    "actors:[{account_id, name, done_skipped_combos, pending_combos}], "
                    "totals:{同 accounts 结构的聚合}, note}",
         "errors": "401=缺 apikey",
@@ -50,6 +50,10 @@ MANIFEST_ENTRIES = [
                  "④ **unschedulable 不进 combos_total 但要盯**:ledger_no_note_id 是台账行在、"
                  "平台 id 还没同步回来(运营动作 = 跑一次台账同步,同步完它们就进分母,"
                  "完成率会因此**下降**,那不是退步);nonpublic 是按「公开」口径主动排除;"
+                 "**rejected 是平台判审核未通过**(tab_status=3,它 permission_code 仍是 0 —— "
+                 "平台视角「权限公开、只是没过审」,而访客根本看不到)。⚠️ rejected 与 nonpublic "
+                 "**必须分开读**:成因与运营动作完全不同(前者要改内容/走申诉,后者是我们自己"
+                 "设的私密),混在一起会让人看到 nonpublic 涨就去查「谁把笔记设私密了」;"
                  "⑤ **zero_touch_notes 是分母内一格都没到位的篇**,它们在选篇队列尾部"
                  "(plan_round 按 first_seen_at 倒序,老笔记最后轮到),会被覆盖,不是漏了;"
                  "⑥ **completion_pct 在 combos_total=0 时是 null**,不是 100 也不是 0 —— "
