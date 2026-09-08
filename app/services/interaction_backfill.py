@@ -243,6 +243,44 @@ def _is_nav_error(detail: Optional[str]) -> bool:
     return _NAV_ERROR_MARK in (detail or "")
 
 
+# 多少个**不同号**都撞过 nav_error 才把这篇暂缓派单。
+# 取 2 的理由:一个号连不上可能是它自己的网络/出口,两个不同号都连不上才像是这篇
+# 笔记这条路有问题。⛔ 与笔记熔断的 ``INTERACTION_NOTE_BREAKER_ACTORS`` 共用阈值 ——
+# 两者数的是完全不同的东西(那个数"翻不到",这个数"连不上"),调一个不该动另一个。
+_NAV_ERROR_HOLD_ACTORS = 2
+
+
+def _nav_error_hold_notes(
+    rows: list[NoteInteraction], voters: set[int]
+) -> set[str]:
+    """≥``_NAV_ERROR_HOLD_ACTORS`` 个**不同号**都撞过 nav_error 的篇。
+
+    ⚠️ **量的是 ``COUNT(DISTINCT actor)``,不是行数**。一篇笔记的一次互动会落
+    ``like`` + ``collect`` **两行**,数行数会让阈值虚高一倍 —— 一个号失败一次就
+    "够两票"了。2026-09-08 实据:「专注创伤领域的咨询师李牧阳」那次失败正是
+    ``actor=6 like`` + ``actor=6 collect`` 两行,同一个号同一次失败。
+
+    ⚠️ **与笔记熔断分开一路,⛔ 混进熔断票**:熔断数的是 ``note_not_found``
+    (访客视角看不到这篇),这里数的是 ``nav_error``(我们这次没连上)。成因不同、
+    运营动作也不同 —— 混在一起会让"平台屏蔽"这个数变得读不懂。
+
+    ⚠️ 这里**数不出"同一个号失败过几次"**,永远只能数"几个号失败过":
+    ``note_interactions`` 上有 ``UNIQUE (actor_account_id, note_id, action)`` 且写入
+    是 upsert,同一个号重试会**覆盖**自己那行。想按"次数"定判据的话,得先有一张
+    append-only 的事件表(见 docs/DEBT.md 里那条"失败次数在数据模型里不存在")。
+    """
+    quorum = max(1, _NAV_ERROR_HOLD_ACTORS)
+    votes: dict[str, set[int]] = {}
+    for row in rows:
+        if (
+            row.actor_account_id in voters
+            and row.status == "error"
+            and _is_nav_error(row.detail)
+        ):
+            votes.setdefault(row.note_id, set()).add(row.actor_account_id)
+    return {note_id for note_id, actors in votes.items() if len(actors) >= quorum}
+
+
 def _error_kind(detail: Optional[str]) -> str:
     """从台账 ``detail`` 里取错误类别:``note_not_found: 主页没有这篇 | forensics=...``
     → ``note_not_found``。
@@ -425,6 +463,7 @@ def _no_plan(
     reason: str,
     suppressed: Optional[list[str]] = None,
     locate_gap: Optional[list[str]] = None,
+    nav_error: Optional[list[str]] = None,
 ) -> dict:
     """挑不出东西来时的统一返回形状(**不是错误**,补完了就是补完了)。"""
     return {
@@ -433,6 +472,8 @@ def _no_plan(
         "reason": reason,
         "suppressed_notes": suppressed or [],
         "locate_gap_notes": locate_gap or [],
+        # 挡执行就必须同时报数 —— 被摘掉的篇不露出来,就没人知道它们卡在这。
+        "nav_error_notes": nav_error or [],
     }
 
 
@@ -649,8 +690,24 @@ async def plan_round(
     # 曝光正常那批**留在候选里照常派单**,只是单独报数:它们大概率是我方翻页深度不够
     # (DEBT #3 同族),不放行等于把自己的债记到笔记头上;不报数则没人知道有多少篇卡在这。
     locate_gap = sorted({n.note_id for n in notes if n.note_id in locate_gap_all})
+    # ── 断路器C:网络层反复够不着(与 B 并列,⛔ 混票)──────────────────
+    # ≥2 个不同号直开都撞 nav_error ⇒ 这条路一直连不上,先别再白烧会话。
+    # 与 B 的区别:B 数"翻不到"(访客看不到这篇),C 数"连不上"(我们这边的事)。
+    nav_error_all = _nav_error_hold_notes(
+        ledger, {aid for aid in valid_ids if aid not in tripped}
+    )
+    nav_error_notes = sorted({n.note_id for n in notes if n.note_id in nav_error_all})
     notes = [n for n in notes if n.note_id not in suppressed_all]
-    # 报数取完了才摘 hold(理由见上面那段):这两行之后 ``notes`` 才是真正要派单的集合。
+    # 报数取完了才摘(理由见上面那段):这几行之后 ``notes`` 才是真正要派单的集合。
+    if nav_error_all:
+        before = len(notes)
+        notes = [n for n in notes if n.note_id not in nav_error_all]
+        if before != len(notes):
+            logger.info(
+                f"[interaction_backfill] 网络层反复够不着,暂缓派单 {before - len(notes)} 篇"
+                f"(≥{_NAV_ERROR_HOLD_ACTORS} 个不同号直开都撞 nav_error;"
+                f"它们仍照常计入诊断清单与完成率分母)"
+            )
     if held:
         before = len(notes)
         notes = [n for n in notes if n.note_id not in held]
@@ -665,6 +722,7 @@ async def plan_round(
             + _breaker_detail(suppressed, locate_gap),
             suppressed,
             locate_gap,
+            nav_error_notes,
         )
 
     # ── 选篇顺序(2026-08-14 老板指令:「从新到老,永远优先最新的,没有赞和藏的先互动」)──
@@ -764,6 +822,7 @@ async def plan_round(
         "reason": None,
         "suppressed_notes": suppressed,
         "locate_gap_notes": locate_gap,
+        "nav_error_notes": nav_error_notes,
     }
 
 

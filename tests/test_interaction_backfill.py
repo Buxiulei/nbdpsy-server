@@ -1733,7 +1733,13 @@ async def _vote_nav_error(actor: int, note_id: str) -> None:
 
 
 async def test_nav_error_rows_do_not_count_as_breaker_votes(wired_db, monkeypatch):
-    """K 个号全是网络层失败 ⇒ **不熔断**,那篇照常派单。"""
+    """K 个号全是网络层失败 ⇒ **不进熔断那一路**(走断路器C,两个清单别串味)。
+
+    ⚠️ 本用例的后半段在 2026-09-08 晚随断路器C 上线改过:原来断言"照常派单",
+    那是**断路器C 之前**的正确行为;现在 ≥2 个不同号撞 nav_error 会被 C 摘出候选。
+    保留的原意图是**它不该出现在 suppressed/locate_gap 里** —— 那两个清单说的是
+    "访客看不到这篇",而这里的成因是"我们没连上",混进去会让运营照着错的方向去核实。
+    """
     monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
     await _add_account(1)
     for actor in (2, 3, 4):
@@ -1745,7 +1751,7 @@ async def test_nav_error_rows_do_not_count_as_breaker_votes(wired_db, monkeypatc
     plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
     assert plan["suppressed_notes"] == [], "网络层失败不该把这篇熔断掉"
     assert plan["locate_gap_notes"] == []
-    assert "网络抖动篇" in [t["note_id"] for t in plan["targets"]], "它应当照常被派"
+    assert plan["nav_error_notes"] == ["网络抖动篇"], "该由断路器C 单独报出来"
 
 
 async def test_real_not_found_still_counts_after_nav_error_filter(wired_db, monkeypatch):
@@ -1777,3 +1783,61 @@ async def test_mixed_votes_only_real_ones_count(wired_db, monkeypatch):
 
     plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
     assert plan["suppressed_notes"] == [], "只有 2 张有效票,达不到 K=3"
+
+
+# ── 断路器C:网络层反复够不着 ⇒ 自动暂缓派单(2026-09-08 锁定)──────────
+#
+# ⚠️ 量的是 COUNT(DISTINCT actor),不是行数 —— 一次互动落 like+collect 两行。
+# ⚠️ 与笔记熔断分开一路:那个数"翻不到",这个数"连不上"。
+
+
+async def test_nav_error_two_distinct_actors_triggers_hold(wired_db, monkeypatch):
+    """正对照:两个**不同号**各撞一次 nav_error(每号 like+collect 两行)⇒ 暂缓派单。"""
+    await _add_account(1)
+    for actor in (2, 3):
+        await _add_account(actor)
+    await _add_note(1, "连不上篇")
+    await _add_note(1, "正常篇")
+    await _vote_nav_error(2, "连不上篇")
+    await _vote_nav_error(3, "连不上篇")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["nav_error_notes"] == ["连不上篇"]
+    assert [t["note_id"] for t in plan["targets"]] == ["正常篇"]
+    assert plan["suppressed_notes"] == [], "⛔ 混进熔断票那一路"
+
+
+async def test_nav_error_same_actor_two_rows_does_not_hold(wired_db, monkeypatch):
+    """阴性 A:**同一个号**的 like+collect 两行 = 一次失败 ⇒ 不暂缓。
+
+    这正是「数行数」会踩的坑:2026-09-08「专注创伤领域的咨询师李牧阳」那次失败就是
+    actor=6 的 like + collect 两行,按行数早就"够两票"了。
+    """
+    await _add_account(1)
+    await _add_account(2)
+    await _add_note(1, "只有一个号连不上")
+    await _vote_nav_error(2, "只有一个号连不上")  # 落 like + collect 两行
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["nav_error_notes"] == [], "一个号两行只算一票"
+    assert "只有一个号连不上" in [t["note_id"] for t in plan["targets"]]
+
+
+async def test_nav_error_mixed_with_not_found_does_not_hold(wired_db, monkeypatch):
+    """阴性 B:一个号 nav_error + 一个号真 404 ⇒ 两路各自只有一票,都不触发。
+
+    两类失败**分开计票**:404 走笔记熔断那一路,nav_error 走这一路。合并计票会让
+    "平台屏蔽"和"我们没连上"混成一个读不懂的数。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 2)
+    await _add_account(1)
+    for actor in (2, 3):
+        await _add_account(actor)
+    await _add_note(1, "混合失败篇")
+    await _vote_nav_error(2, "混合失败篇")
+    await _vote_not_found(3, "混合失败篇")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["nav_error_notes"] == [], "nav_error 只有 1 票"
+    assert plan["suppressed_notes"] == [], "note_not_found 也只有 1 票"
+    assert "混合失败篇" in [t["note_id"] for t in plan["targets"]]
