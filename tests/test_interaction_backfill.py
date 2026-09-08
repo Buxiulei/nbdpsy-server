@@ -1660,3 +1660,47 @@ async def test_breaker_still_trips_when_a_real_failure_mixed_in(wired_db, monkey
     monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_HOLD_IDS", "坏篇A,坏篇B")
     plan = await _plan(svc.SCOPE_ACCOUNT, target=1, actor=2)
     assert plan["actor_account_id"] is None, "真失败篇的连败必须照常熔断"
+
+
+async def test_paused_actor_gets_no_work(wired_db, monkeypatch):
+    """暂停名单里的号不派活,其余号照常。
+
+    2026-09-08:号8 疑软风控(9/06 撞过 rate_limit、之后 14 条动作全败、错误形态是
+    `profile_not_loaded` = 打开任何主页都渲染不出卡片),每轮白烧一次真号会话。
+    ⛔ **不改 cookie_status 来达到同样效果** —— 那是"探测到的真实登录态",写假值以后
+    没人分得清"真失效"与"我们手动关的"。
+    """
+    await _add_account(1)
+    await _add_account(2)
+    await _add_account(3)
+    await _add_note(1, "n1")
+
+    monkeypatch.setattr(svc.settings, "INTERACTION_PAUSED_ACTOR_IDS", "2")
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["actor_account_id"] == 3, "被暂停的号2 不该拿到活"
+
+    monkeypatch.setattr(svc.settings, "INTERACTION_PAUSED_ACTOR_IDS", "")
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["actor_account_id"] in (2, 3), "名单清空即恢复"
+
+
+async def test_paused_actor_still_counts_for_note_breaker(wired_db, monkeypatch):
+    """被暂停的号**仍保留笔记熔断的投票资格**——只摘派活,不动 valid_ids。
+
+    ⚠️ 这条钉的是设计意图:若把号从 valid_ids 里拿掉,笔记熔断的"有资格 actor 票数"
+    会跟着少一票,K=3 的门槛变相被抬高,影响面远超"让这个号别干活"的本意。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for a in (2, 3, 4):
+        await _add_account(a)
+    await _add_note(1, "零曝光坏篇", views=0)
+    for a in (2, 3, 4):
+        await _vote_not_found(a, "零曝光坏篇")
+
+    # 号4 被暂停,但它那一票仍该算数 ⇒ 3 票齐 ⇒ 该篇仍被熔断
+    monkeypatch.setattr(svc.settings, "INTERACTION_PAUSED_ACTOR_IDS", "4")
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["suppressed_notes"] == ["零曝光坏篇"], (
+        "被暂停的号丢了投票资格 ⇒ 票数不足 ⇒ 该熔断的篇没被熔断"
+    )

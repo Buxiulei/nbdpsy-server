@@ -505,6 +505,20 @@ async def plan_round(
 
     actor_pool = [actor_account_id] if actor_account_id is not None else list(valid_ids)
     actor_pool = [aid for aid in actor_pool if aid in valid_ids]
+    # 暂停派活的号:只摘**派活资格**,⛔ 不动 valid_ids(笔记熔断要数"有资格 actor 的票",
+    # 从 valid_ids 拿掉会连带改判那道判据的票数)。理由与解除条件见 INTERACTION_PAUSED_ACTOR_IDS。
+    paused = {
+        int(x) for x in (settings.INTERACTION_PAUSED_ACTOR_IDS or "").split(",")
+        if x.strip().isdigit()
+    }
+    if paused:
+        before = len(actor_pool)
+        actor_pool = [aid for aid in actor_pool if aid not in paused]
+        if before != len(actor_pool):
+            logger.info(
+                f"[interaction_backfill] 暂停派活跳过 {before - len(actor_pool)} 个号"
+                f"(名单 {sorted(paused)};它们仍计入笔记熔断的投票资格与完成率分母)"
+            )
     if not actor_pool:
         return _no_plan("没有可用的互动账号(需 cookie_status=valid 且有 cookie)")
 
