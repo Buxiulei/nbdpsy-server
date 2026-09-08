@@ -1880,3 +1880,72 @@ def test_direct_open_verdict_is_recorded_in_note_not_found_reason():
 
     assert exc.value.reason.startswith("note_not_found")
     assert "直开判定=gone" in exc.value.reason
+
+
+class _FlakyNavHuman(_TracingHuman):
+    """前 ``fail_times`` 次导航抛异常,之后正常 —— 复刻偶发 HTTP3 协议错误。"""
+
+    def __init__(self, page=None, fail_times=1):
+        super().__init__(page=page)
+        self._left = fail_times
+
+    def navigate(self, url, **kw):
+        self.navigations.append(url)
+        if self._left > 0:
+            self._left -= 1
+            raise RuntimeError("Page.goto: NS_ERROR_NET_HTTP3_PROTOCOL_ERROR")
+        _FakeHuman.navigate(self, url, **kw)
+        if self._page is not None and hasattr(self._page, "goto_effect"):
+            self._page.goto_effect(url)
+
+
+def test_direct_open_retries_once_on_nav_error():
+    """导航层偶发错误(HTTP3)重试一次就能成 —— 别为了一次抖动就退回翻页。
+
+    实据:2026-09-08 一天撞三次 NS_ERROR_NET_HTTP3_PROTOCOL_ERROR,重试后都成了;
+    其中一次(「专注创伤领域的咨询师李牧阳」,主页位次 71)因为没重试而回落翻页,
+    翻满 30 张卡仍够不着 —— 白烧一次真号会话。
+    """
+    page = _DirectOpenPage(cards=[])  # 主页没卡:一旦回落就必然失败
+    human = _FlakyNavHuman(page=page, fail_times=1)
+
+    url = browser_mi._open_note_by_title(
+        page, human, "u123", "标题", note_id="abc123", xsec_token="TOK"
+    )
+
+    assert url == page.url, "重试后应当直开成功"
+    assert len(human.navigations) == 2, "正好重试一次"
+    assert not any("/user/profile/" in u for u in human.navigations), "没有回落"
+
+
+def test_direct_open_gives_up_after_two_nav_failures():
+    """连续两次导航失败才放弃 —— 重试不是无限重试。"""
+    target = "边界感是练出来的"
+    page = _DirectOpenPage(cards=[_FakeElement(f"{target}\n1203")])
+    human = _FlakyNavHuman(page=page, fail_times=2)
+
+    url = browser_mi._open_note_by_title(
+        page, human, "u123", target, note_id="abc123", xsec_token="TOK"
+    )
+
+    assert url == page.url
+    direct_urls = [u for u in human.navigations if "explore/" in u]
+    assert len(direct_urls) == 2, "直开只试两次,不再多试"
+    assert any("/user/profile/" in u for u in human.navigations), "两次都失败后回落翻页"
+
+
+def test_risk_wall_is_not_retried():
+    """⚠️ 风控**不重试**:重试等于多撞一次墙。只有导航异常才重试。"""
+    page = _DirectOpenPage(
+        cards=[_FakeElement("边界感是练出来的\n1203")],
+        redirect_to="https://www.xiaohongshu.com/404?source=/404/sec_X&error_code=300031",
+    )
+    human = _TracingHuman(page=page)
+
+    with pytest.raises(browser_mi.MatrixInteractError) as exc:
+        browser_mi._open_note_by_title(
+            page, human, "u123", "边界感是练出来的", note_id="abc", xsec_token="TOK"
+        )
+
+    assert exc.value.reason.startswith("risk_wall_direct")
+    assert len(human.navigations) == 1, "撞墙后一次都不许再导航"

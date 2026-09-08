@@ -547,6 +547,11 @@ _GONE_CODES = ("errorcode=-510000", "errorcode=-510001")
 # 现有 login_detector.WALL_URL_MARKERS 只认 captcha/website-login,认不出它(DEBT #62)。
 _RISK_MARKS = ("error_code=300031", "/404/sec_", "verifymsg=")
 
+# 直开**网络层**失败的标记。写进 note_not_found 的 reason 里,让台账侧能把它摘出来 ——
+# ⛔ 让它计入笔记熔断票:网络抖动是我们这边的事,拿它当"这篇笔记有问题"的证据,
+# 会把无辜的篇投进熔断名单(判据见 interaction_backfill._NAV_ERROR_MARK)。
+_NAV_ERROR_KIND = "nav_error"
+
 
 def _direct_open_verdict(url: Optional[str]) -> str:
     """直开落地 URL → ``ok`` / ``gone`` / ``risk``。
@@ -575,11 +580,24 @@ def _try_direct_open(
     唯一例外是 ``risk``:撞上安全验证必须**当场抛**、不许回落。回落等于换条路再撞一次墙。
     """
     url = _NOTE_URL.format(note_id=note_id, token=xsec_token)
-    try:
-        human.navigate(url)
-    except Exception as exc:  # noqa: BLE001 — 导航失败不是笔记的错,回落
-        logger.info(f"[matrix_interact] 直开导航失败({exc!r:.80}),回落主页翻页")
-        return None, "nav_error"
+    # 导航层错误重试一次再放弃:实测 NS_ERROR_NET_HTTP3_PROTOCOL_ERROR 是**偶发**的
+    # (2026-09-08 一天撞三次,重试后都成了),而放弃的代价是回落去翻主页 ——
+    # 对位次深的老笔记那一翻本来就够不着,等于白烧一次会话。
+    # ⚠️ 只重试**导航异常**这一种:gone / risk / 互动栏没出来都不重试
+    #    (前两者重试也不会变,risk 更是多撞一次墙)。
+    for attempt in (1, 2):
+        try:
+            human.navigate(url)
+            break
+        except Exception as exc:  # noqa: BLE001 — 导航失败不是笔记的错
+            if attempt == 1:
+                logger.info(
+                    f"[matrix_interact] 直开导航失败({exc!r:.70}),重试一次"
+                )
+                continue
+            logger.info(f"[matrix_interact] 直开导航两次都失败({exc!r:.70}),回落主页翻页")
+            # 带上重试次数:台账里要能一眼看出"我们已经试过了",而不是只试了一下就放弃。
+            return None, f"{_NAV_ERROR_KIND}(重试1次)"
 
     verdict = _direct_open_verdict(page.url)
     if verdict == "risk":

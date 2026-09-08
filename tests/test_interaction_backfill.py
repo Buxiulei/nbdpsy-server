@@ -219,7 +219,11 @@ def no_browser(monkeypatch):
     sleeps: list[float] = []
     script: dict[str, object] = {}
 
-    def fake_interact(page, account_id, publisher_user_id, title, note_id=None):
+    def fake_interact(
+        page, account_id, publisher_user_id, title, note_id=None, xsec_token=""
+    ):
+        # xsec_token 是直开 fast-path(T312)透传下来的;这里只需签名对得上,
+        # 不参与断言 —— 直开本身的行为由 tests/test_matrix_interact.py 覆盖。
         calls.append(note_id)
         planned = script.get(note_id)
         if planned == "wall":
@@ -1704,3 +1708,72 @@ async def test_paused_actor_still_counts_for_note_breaker(wired_db, monkeypatch)
     assert plan["suppressed_notes"] == ["零曝光坏篇"], (
         "被暂停的号丢了投票资格 ⇒ 票数不足 ⇒ 该熔断的篇没被熔断"
     )
+
+
+# ── 网络层失败不许当熔断票(2026-09-08)────────────────────────────────────
+#
+# 直开撞 NS_ERROR_NET_* / 超时后回落主页翻页,翻不到照样落 note_not_found。
+# 但那说明的是"我们这次没连上",不是"这篇笔记有问题"。
+# 失效方向特别坏:网络越抖,无辜的篇越像坏了,越会被投进熔断/hold 名单。
+
+_NOT_FOUND_NAV_ERROR = (
+    "note_not_found: 发布者主页未找到 note_id='x' / 标题「y」的笔记卡"
+    "(已滚动加载 30 张卡,直开判定=nav_error(重试1次))"
+)
+
+
+async def _vote_nav_error(actor: int, note_id: str) -> None:
+    """某号因**网络层**失败而落的 note_not_found —— 这种不该算票。"""
+    await _mark_all_error(
+        actor,
+        note_id,
+        _NOT_FOUND_NAV_ERROR,
+        datetime.utcnow() - timedelta(hours=svc.ERROR_RETRY_COOLDOWN_HOURS + 1),
+    )
+
+
+async def test_nav_error_rows_do_not_count_as_breaker_votes(wired_db, monkeypatch):
+    """K 个号全是网络层失败 ⇒ **不熔断**,那篇照常派单。"""
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "网络抖动篇")
+    for actor in (2, 3, 4):
+        await _vote_nav_error(actor, "网络抖动篇")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["suppressed_notes"] == [], "网络层失败不该把这篇熔断掉"
+    assert plan["locate_gap_notes"] == []
+    assert "网络抖动篇" in [t["note_id"] for t in plan["targets"]], "它应当照常被派"
+
+
+async def test_real_not_found_still_counts_after_nav_error_filter(wired_db, monkeypatch):
+    """⚠️ 对照:真的"翻不到"照旧计票 —— 别把过滤写宽了,把熔断整个关掉。"""
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "真找不到篇")
+    await _add_note(1, "正常篇")
+    for actor in (2, 3, 4):
+        await _vote_not_found(actor, "真找不到篇")
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["suppressed_notes"] == ["真找不到篇"]
+    assert [t["note_id"] for t in plan["targets"]] == ["正常篇"]
+
+
+async def test_mixed_votes_only_real_ones_count(wired_db, monkeypatch):
+    """混合场景:2 票真找不到 + 1 票网络抖动 ⇒ 只有 2 票,不到 K=3,不熔断。"""
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_BREAKER_ACTORS", 3)
+    await _add_account(1)
+    for actor in (2, 3, 4):
+        await _add_account(actor)
+    await _add_note(1, "混合篇")
+    await _vote_not_found(2, "混合篇")
+    await _vote_not_found(3, "混合篇")
+    await _vote_nav_error(4, "混合篇")  # 这一票不算
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
+    assert plan["suppressed_notes"] == [], "只有 2 张有效票,达不到 K=3"

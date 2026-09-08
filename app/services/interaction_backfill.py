@@ -232,6 +232,17 @@ BREAKER_OPEN = "open"      # 熔断,本轮不派活
 BREAKER_PROBE = "probe"    # 半开,放行但**本轮只做一篇**
 
 
+# 直开走的是网络层,抖一下(HTTP3 协议错误 / 超时)会回落翻页,翻不到就落 note_not_found。
+# 执行器把这个标记写进 reason(``matrix_interact._NAV_ERROR_KIND``),台账侧靠它把这类行
+# 摘出投票 —— 用 ``in`` 匹配而不是全等:reason 里带着重试次数(``nav_error(重试1次)``)。
+_NAV_ERROR_MARK = "直开判定=nav_error"
+
+
+def _is_nav_error(detail: Optional[str]) -> bool:
+    """这条 error 行是不是**网络层**抖出来的(而非"这篇笔记找不到")。"""
+    return _NAV_ERROR_MARK in (detail or "")
+
+
 def _error_kind(detail: Optional[str]) -> str:
     """从台账 ``detail`` 里取错误类别:``note_not_found: 主页没有这篇 | forensics=...``
     → ``note_not_found``。
@@ -367,6 +378,12 @@ def _note_breaker_verdict(
             row.actor_account_id in voters
             and row.status == "error"
             and _error_kind(row.detail) == NOTE_MISSING_ERROR_KIND
+            # ⛔ 网络层失败不能当票:直开撞 NS_ERROR_NET_* / 超时后回落翻页,翻不到就
+            # 落 note_not_found,但那说明的是**我们这次没连上**,不是这篇笔记有问题。
+            # 拿它投票会把无辜的篇送进熔断/hold,而失效方向是"越抖动越像笔记坏了"。
+            # 2026-09-08 实据:「专注创伤领域的咨询师李牧阳」就是这么失败的
+            # (NS_ERROR_NET_HTTP3_PROTOCOL_ERROR),它的位次 71、主页本来就够不着。
+            and not _is_nav_error(row.detail)
         ):
             votes.setdefault(row.note_id, set()).add(row.actor_account_id)
     suppressed: set[str] = set()
