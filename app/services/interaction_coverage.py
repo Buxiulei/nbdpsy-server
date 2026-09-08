@@ -58,6 +58,7 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.note_interaction import NoteInteraction
 from app.models.published_note import PublishedNote
 from app.models.xhs_account import XhsAccount
@@ -65,6 +66,33 @@ from app.models.xhs_account import XhsAccount
 from app.services.interaction_backfill import (
     TAB_STATUS_REJECTED as _TAB_STATUS_REJECTED,
 )
+
+
+def _held_note_ids() -> set[str]:
+    """被 ``INTERACTION_NOTE_HOLD_IDS`` 摘出候选的篇。
+
+    ⚠️ 报数层**必须**知道执行层挡了什么。这些篇仍算在 ``combos_total`` 里,
+    但调度永远不会再派 —— 不报出来,读总账的人会把它们当成"还没轮到"的活。
+    (2026-09-03 踩过同族的坑:止血带把警报灯一起关掉;这次灯该装在 coverage 这一侧。)
+    """
+    return {
+        x.strip()
+        for x in (settings.INTERACTION_NOTE_HOLD_IDS or "").split(",")
+        if x.strip()
+    }
+
+
+def _paused_actor_ids() -> set[int]:
+    """被 ``INTERACTION_PAUSED_ACTOR_IDS`` 摘出 actor 池的号。
+
+    ⚠️ ``COVERAGE_NOTE`` 原本只说"cookie 失效的号 pending 谁也接不走",而这些号
+    ``cookie_status`` 全是 ``valid`` —— 只读 JSON 的人根本看不出它们的格子已经没人接。
+    """
+    return {
+        int(x)
+        for x in (settings.INTERACTION_PAUSED_ACTOR_IDS or "").split(",")
+        if x.strip().isdigit()
+    }
 
 # 算作"这一格在平台上已经到位"的状态。**skipped 必须在内**(理由见模块 docstring),
 # error 不在内(那一下没成)。与 interaction_backfill._COMPLETE_STATUSES 同口径。
@@ -81,6 +109,10 @@ COVERAGE_NOTE = (
     "完成率,排序时要单独归到「算不出来」一组,别当 0 也别当满分。"
     "池含全部账号(cookie 失效的号照样算欠账,但调度只派给 valid 号,失效号的 pending "
     "谁也接不走 —— 那是运维动作)。"
+    "⚠️ **接不走 ≠ 只有 cookie 失效这一种**:看 totals.frozen —— held(篇进了 hold 名单)"
+    "与 paused(接单号被摘出 actor 池)这两类格子照样算在 combos_pending 里,"
+    "但调度不会派。这些号的 cookie_status 可能全是 valid,只读本段会以为 pending 全部可派。"
+    "held_combos 与 paused_combos ⛔ 相加(一格可能两条都占),总量看 frozen.combos。"
     "unschedulable 的三类都不进分母:ledger_no_note_id 要去同步台账,nonpublic 是按「公开」"
     "口径主动排除,rejected 是平台判审核未通过(与 nonpublic 分开报:成因与运营动作不同,"
     "前者要改内容/申诉,后者是我们自己设的私密)。"
@@ -129,6 +161,9 @@ def _row(account_id: int, name: str, bucket: dict, pool_size: int) -> dict:
             "rejected": bucket["rejected"],
         },
         "zero_touch_notes": bucket["zero_touch_notes"],
+        # 其中**已放弃派单**的(在 hold 名单里)。zero_touch_notes 仍是总数(不破坏既有
+        # 消费方),这一档单独报:两者相等就意味着"没动过的全是我们自己不派的"。
+        "zero_touch_frozen": bucket["zero_touch_frozen"],
     }
 
 
@@ -187,6 +222,8 @@ async def compute_coverage(
     }
 
     visible = None if account_ids is None else set(account_ids)
+    held_notes = _held_note_ids()
+    paused_actors = _paused_actor_ids()
     buckets: dict[int, dict] = {
         aid: {
             "public_notes": 0,
@@ -195,6 +232,7 @@ async def compute_coverage(
             "nonpublic": 0,
             "rejected": 0,
             "zero_touch_notes": 0,
+            "zero_touch_frozen": 0,
         }
         for aid in pool
         if visible is None or aid in visible
@@ -203,6 +241,10 @@ async def compute_coverage(
     actor_done: dict[int, int] = {aid: 0 for aid in pool}
     denominator_by_owner: dict[int, int] = {}
     unowned_notes = 0
+    # 未覆盖且派不出去的格子。三个数分开累,**并集单独算**(理由见下面循环里的注释)。
+    frozen_held = 0
+    frozen_paused = 0
+    frozen_union = 0
 
     for owner_id, note_id, permission_code, tab_status in notes:
         bucket = buckets.get(owner_id)
@@ -230,17 +272,34 @@ async def compute_coverage(
         bucket["public_notes"] += 1
         denominator_by_owner[owner_id] = denominator_by_owner.get(owner_id, 0) + 1
         actors_done_here = 0
+        note_held = note_id in held_notes
         for actor_id in pool:
             if actor_id == owner_id:
                 continue  # 不给自己点赞:这一格根本不存在,既不算应做也不算已做
             if (actor_id, note_id) in covered_pairs:
                 actors_done_here += 1
                 actor_done[actor_id] += 1
+                continue
+            # 这一格**没做且派不出去**。两种原因各记一次,并集只记一次 ——
+            # ⛔ 事后把两个数相加当总量:一格可能同时满足两条(篇在 hold + 接单方被暂停)。
+            actor_paused = actor_id in paused_actors
+            if note_held:
+                frozen_held += 1
+            if actor_paused:
+                frozen_paused += 1
+            if note_held or actor_paused:
+                frozen_union += 1
         bucket["covered"] += actors_done_here
         if actors_done_here == 0:
-            # 一格都没到位:这些篇在选篇队列尾部(按 first_seen_at 倒序,老笔记最后轮到),
-            # 会被覆盖,不是"漏了"
+            # 一格都没到位。⚠️ 这里**必须分两态**,原来只报一个数会把人读反:
+            # - 还在派的:在选篇队列尾部(按 first_seen_at 倒序,老笔记最后轮到),
+            #   会被覆盖,不是"漏了"——这是本字段设计时的原意;
+            # - 已放弃派的(在 hold 名单里):调度**不会**再碰它们,上面那句话对它们是**假的**。
+            # 2026-09-08 实据:zero_touch_notes=4,而这 4 篇 **100% 都在 hold 名单里** ⇒
+            # 运营看到 4/288 会读成"几乎都动过了",真相是"唯一没动过的正是我们放弃派的那批"。
             bucket["zero_touch_notes"] += 1
+            if note_id in held_notes:
+                bucket["zero_touch_frozen"] += 1
 
     rows = [
         _row(aid, pool[aid].name, bucket, pool_size)
@@ -280,6 +339,22 @@ async def compute_coverage(
             "rejected": sum(r["unschedulable"]["rejected"] for r in rows),
         },
         "zero_touch_notes": sum(r["zero_touch_notes"] for r in rows),
+        "zero_touch_frozen": sum(r["zero_touch_frozen"] for r in rows),
+        # ⚠️ **我们自己挡住的格子**,报数层必须如实给出。这些格算在 combos_pending 里,
+        # 但调度**不会**再派——不报出来,读总账的人会把它们当成"还没干的活"。
+        # held/paused 两档必须**分开且给并集**:一个笔记在 hold 名单、同时接单方又被暂停,
+        # 会被两边各数一次,相加就把冻结量夸大(2026-09-08 实测重叠 11 格,相加会高估约 8 倍)。
+        "frozen": {
+            "held_notes": len(held_notes),
+            "held_combos": frozen_held,
+            "paused_actors": sorted(paused_actors),
+            "paused_combos": frozen_paused,
+            "combos": frozen_union,
+            # 全部冻结格都补上后能到的完成率上限。⚠️ 它是**配置层上限**,不是
+            # "把名单清空就能到 100%":被暂停的号往往本身就做不动(见 DEBT #62),
+            # 解除后只会从"不派单"变成"派了必败"。
+            "ceiling_pct": _pct(combos_total - frozen_union, combos_total),
+        },
     }
     return {
         "pool_size": pool_size,

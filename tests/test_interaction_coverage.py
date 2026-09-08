@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 
 import app.core.db as db_module
 from app.models import NoteInteraction, PublishedNote
+from app.services import interaction_coverage as coverage_mod
 from app.services import operator_service
 from tests.rest_helpers import (
     ADMIN_KEY, bearer, make_operator, rest_client, seed_account,
@@ -380,3 +381,108 @@ async def test_rejected_notes_bucket_separately_from_nonpublic(tmp_path, monkeyp
         }
         # 逐号相加必须等于总计:少聚合一个键就会出现静默分叉
         assert body["totals"]["unschedulable"]["rejected"] == 1
+
+
+# ── 「我们自己挡住的格子」必须报出来(2026-09-08)────────────────────────────
+#
+# 背景:hold 名单与 paused 名单挡的是**执行**,但这些格子照样算在 combos_pending 里。
+# 报数层不说,读总账的人就会把它们当成"还没干的活" —— 挡执行不许把报数一起挡掉。
+
+
+async def test_frozen_reports_held_and_paused_without_double_counting(
+    tmp_path, monkeypatch
+):
+    """held 与 paused **分开报且给并集**;⛔ 相加 —— 一格可能两条都占。"""
+    monkeypatch.setattr(coverage_mod.settings, "INTERACTION_NOTE_HOLD_IDS", "n1")
+    monkeypatch.setattr(coverage_mod.settings, "INTERACTION_PAUSED_ACTOR_IDS", "")
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc_a, acc_b, acc_c = await _seed_pool()
+        await _seed_note(acc_a, "n1")
+        # 池 3 个号 ⇒ n1 有 2 格(乙、丙),两格都没做且都被 hold 挡住
+        monkeypatch.setattr(
+            coverage_mod.settings, "INTERACTION_PAUSED_ACTOR_IDS", str(acc_b)
+        )
+
+        r = await c.get(_PATH, headers=bearer(ADMIN_KEY))
+        frozen = r.json()["totals"]["frozen"]
+
+        assert frozen["held_combos"] == 2, "n1 的两格都被 hold 挡"
+        assert frozen["paused_combos"] == 1, "乙被暂停,只占其中一格"
+        assert frozen["combos"] == 2, (
+            "并集仍是 2 —— 乙那一格被两条同时挡住,只能记一次;"
+            "相加会得出 3,比总格数还多"
+        )
+        assert frozen["paused_actors"] == [acc_b]
+        assert frozen["held_notes"] == 1
+
+
+async def test_frozen_excludes_already_covered_cells(tmp_path, monkeypatch):
+    """已经做完的格子**不算冻结** —— 冻结说的是"还欠着且派不出去",不是"碰过 hold 名单"。"""
+    monkeypatch.setattr(coverage_mod.settings, "INTERACTION_NOTE_HOLD_IDS", "n1")
+    monkeypatch.setattr(coverage_mod.settings, "INTERACTION_PAUSED_ACTOR_IDS", "")
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc_a, acc_b, acc_c = await _seed_pool()
+        await _seed_note(acc_a, "n1")
+        await _seed_interaction(acc_b, "n1")  # 乙已经做完了
+
+        frozen = (await c.get(_PATH, headers=bearer(ADMIN_KEY))).json()["totals"]["frozen"]
+        assert frozen["held_combos"] == 1, "只剩丙那一格还欠着"
+        assert frozen["combos"] == 1
+
+
+async def test_zero_touch_splits_still_queued_from_given_up(tmp_path, monkeypatch):
+    """zero_touch 分两态:仍在派的 vs 已放弃派的。
+
+    只报总数会把人读反 —— 2026-09-08 实测 zero_touch_notes=4 而 4 篇全在 hold 名单里,
+    读者据字段说明("在队列尾部、会被覆盖")得出"不用管",而正确动作是去修定位能力。
+    """
+    monkeypatch.setattr(coverage_mod.settings, "INTERACTION_NOTE_HOLD_IDS", "n_held")
+    monkeypatch.setattr(coverage_mod.settings, "INTERACTION_PAUSED_ACTOR_IDS", "")
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc_a, _acc_b, _acc_c = await _seed_pool()
+        await _seed_note(acc_a, "n_held")     # 零覆盖 + 已放弃派
+        await _seed_note(acc_a, "n_queued")   # 零覆盖 + 仍在派
+
+        totals = (await c.get(_PATH, headers=bearer(ADMIN_KEY))).json()["totals"]
+        assert totals["zero_touch_notes"] == 2, "总数仍是两篇(不破坏既有消费方)"
+        assert totals["zero_touch_frozen"] == 1, "其中只有 1 篇是我们放弃派的"
+
+
+async def test_ceiling_pct_shows_100_is_unreachable_while_frozen(tmp_path, monkeypatch):
+    """有冻结格时 ceiling_pct **必须低于 100** —— 那正是"100% 数学上到不了"这件事本身。"""
+    monkeypatch.setattr(coverage_mod.settings, "INTERACTION_NOTE_HOLD_IDS", "n1")
+    monkeypatch.setattr(coverage_mod.settings, "INTERACTION_PAUSED_ACTOR_IDS", "")
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc_a, _b, _c = await _seed_pool()
+        await _seed_note(acc_a, "n1")
+        await _seed_note(acc_a, "n2")
+
+        frozen = (await c.get(_PATH, headers=bearer(ADMIN_KEY))).json()["totals"]["frozen"]
+        # 4 格里 2 格冻结 ⇒ 上限 50%
+        assert frozen["ceiling_pct"] == 50.0
+
+
+async def test_no_frozen_lists_means_ceiling_is_100(tmp_path, monkeypatch):
+    """两份名单都空 ⇒ 冻结 0 格、上限回到 100%(不会凭空扣分)。"""
+    monkeypatch.setattr(coverage_mod.settings, "INTERACTION_NOTE_HOLD_IDS", "")
+    monkeypatch.setattr(coverage_mod.settings, "INTERACTION_PAUSED_ACTOR_IDS", "")
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc_a, _b, _c = await _seed_pool()
+        await _seed_note(acc_a, "n1")
+
+        frozen = (await c.get(_PATH, headers=bearer(ADMIN_KEY))).json()["totals"]["frozen"]
+        assert frozen["combos"] == 0
+        assert frozen["held_notes"] == 0
+        assert frozen["paused_actors"] == []
+        assert frozen["ceiling_pct"] == 100.0
+
+
+async def test_manifest_lists_new_fields():
+    """manifest 是契约:新字段不同步进去,字段级漂移没有任何测试能发现。"""
+    from app.http import interaction_coverage_rest as rest
+    entry = next(
+        e for e in rest.MANIFEST_ENTRIES if e["path"] == "/api/interaction-coverage"
+    )
+    assert "zero_touch_frozen" in entry["returns"]
+    assert "frozen:{held_notes" in entry["returns"].replace(" ", "")
+    assert "ceiling_pct" in entry["returns"]
