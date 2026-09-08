@@ -92,6 +92,10 @@ ERROR_RETRY_COOLDOWN_HOURS = 24
 # 平台审核状态里的「未通过」(``published_notes.tab_status``,实测 3)。这类笔记
 # permission_code 仍是 0,只认 permission_code 就会把它们当公开笔记派单。
 TAB_STATUS_REJECTED = 3
+# error 降权开关(配置见 ``INTERACTION_NOTE_ERROR_DEMOTE_N``)。
+# 取 <=0 视为关闭这一层(与本仓其它 "0=关闭" 开关同款语义)。
+def _demote_on() -> bool:
+    return int(getattr(settings, "INTERACTION_NOTE_ERROR_DEMOTE_N", 1) or 0) > 0
 
 # 笔记熔断认的那一种错:在发布者主页里翻不到这篇笔记卡。它与"按钮点不动"不同 ——
 # 后者是页内交互问题(卡片找到了),前者是**这篇根本没出现在主页上**。
@@ -148,6 +152,26 @@ def _used_today(rows: list[NoteInteraction], actor_id: int, now: datetime) -> in
             for row in rows
             if row.actor_account_id == actor_id and row.done_at >= start
         }
+    )
+
+
+def _has_failed(rows: list[NoteInteraction], actor_id: int, note_id: str) -> bool:
+    """这篇对这个 actor 当前是否处于 **error 态**(上一次尝试失败了)。
+
+    ⚠️ **不能按"累计失败几次"判**:``note_interactions`` 有
+    ``(actor_account_id, note_id, action)`` 唯一约束,重试是 **UPSERT 覆盖**同一行 ——
+    每个 (号, 篇, 动作) 永远只有一行,"累计 N 次" 这个数在数据模型里**根本不存在**
+    (2026-09-08 写这段时按"累计次数"设计,被唯一约束当场证伪)。
+    能读到的只有"最近一次尝试的结果",所以判据就用它。
+
+    生产实据(2026-09-08):处于 error 态的 (号,篇) 组合 196 个,其中"一个动作败、
+    另一个成"的 **0 组** —— 失败是整篇的,拿任一动作判都一样。
+    """
+    return any(
+        row.actor_account_id == actor_id
+        and row.note_id == note_id
+        and row.status == "error"
+        for row in rows
     )
 
 
@@ -631,6 +655,11 @@ async def plan_round(
         ]
         if not eligible:
             continue
+        # ── 连续 error 降权(2026-09-08)──
+        # 对**这个 actor** 累计失败够多的篇沉到队尾。⛔ 不移出候选:可做的篇做完了照样
+        # 轮到它们(翻页能力修好后自然复活),只是不再挡在前面。稳定排序,同权内部次序不变。
+        if _demote_on():
+            eligible.sort(key=lambda n: _has_failed(ledger, aid, n.note_id))
         if best is None or used < best[0]:
             best = (used, aid, eligible)
 
@@ -649,6 +678,14 @@ async def plan_round(
         # 半开探测只做一篇:一轮上限是 5 篇,让半死的号一次探 5 篇等于每个冷却周期照旧
         # 白开 5 次页 —— 断路器就只剩一半意义了。探成了下一轮自然复位,照常做满一轮。
         take = 1
+        # ⚠️ **半开这一篇必须从"没失败过"的篇里挑**(2026-09-08 实证):否则探测每次都
+        # 抽到那批永远翻不到的老篇 → 必败 → 重新熔断 → 12h 后再抽到它 → **永不复位**。
+        # 号11 实测:09-07 07:21 半开成功复位 → 07:51 放满轮 5 篇全是翻不到的 → 当场
+        # 再次熔断。**探测的意义是"这个号还能不能用",不是"这篇能不能补"**,拿注定失败
+        # 的篇去探,测的是笔记不是号。全都失败过就维持原序(至少让它继续按老办法探)。
+        fresh = [n for n in eligible if not _has_failed(ledger, actor_id, n.note_id)]
+        if fresh:
+            eligible = fresh
     targets = [
         {
             "note_row_id": n.id,

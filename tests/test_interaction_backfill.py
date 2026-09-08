@@ -1541,3 +1541,67 @@ async def test_rest_poll_404_on_wrong_kind(tmp_path, monkeypatch, api_role):
             f"/api/interaction-backfills/{other}", headers=bearer(ADMIN_KEY)
         )
         assert r.status_code == 404
+
+
+async def test_failed_note_is_demoted_to_tail(wired_db, monkeypatch):
+    """某号上次失败过的篇沉到**该号**队尾,队首必须是可做篇。
+
+    ⛔ 不移出候选:可做的篇做完了照样轮到它(翻页能力修好后自然复活),只是不再挡在前面。
+    ⚠️ 判据是「当前处于 error 态」不是「累计失败 N 次」——``note_interactions`` 有
+    ``(actor, note, action)`` 唯一约束、重试覆盖同一行,"失败过几次"在数据模型里不存在。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_ERROR_DEMOTE_N", 1)
+    monkeypatch.setattr(svc.settings, "NOTE_INTERACTION_ROUND_LIMIT", 5)
+    await _add_account(1)
+    await _add_account(2)
+    # 「坏篇」更新,按「零互动浮顶 + 新到老」的原序它本该排在最前
+    await _add_note(1, "坏篇", platform_published_at=datetime(2026, 8, 20))
+    await _add_note(1, "好篇", platform_published_at=datetime(2026, 8, 1))
+    stale = datetime.utcnow() - timedelta(hours=svc.ERROR_RETRY_COOLDOWN_HOURS + 1)
+    await _mark_all_error(2, "坏篇", _NOT_FOUND, stale)
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1, actor=2)
+    ids = [t["note_id"] for t in plan["targets"]]
+    assert ids[0] == "好篇", f"降权失效:队首仍是失败过的篇 {ids}"
+    assert "坏篇" in ids, "⛔ 不该被移出候选,只该排到后面"
+
+
+async def test_demote_off_when_flag_zero(wired_db, monkeypatch):
+    """置 0 = 关掉这一层(与本仓其它 0=关闭 开关同款),原序不变。"""
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_ERROR_DEMOTE_N", 0)
+    monkeypatch.setattr(svc.settings, "NOTE_INTERACTION_ROUND_LIMIT", 5)
+    await _add_account(1)
+    await _add_account(2)
+    await _add_note(1, "坏篇", platform_published_at=datetime(2026, 8, 20))
+    await _add_note(1, "好篇", platform_published_at=datetime(2026, 8, 1))
+    stale = datetime.utcnow() - timedelta(hours=svc.ERROR_RETRY_COOLDOWN_HOURS + 1)
+    await _mark_all_error(2, "坏篇", _NOT_FOUND, stale)
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1, actor=2)
+    assert [t["note_id"] for t in plan["targets"]][0] == "坏篇"
+async def test_half_open_probe_never_picks_a_failed_note(wired_db, monkeypatch):
+    """半开探测那一篇必须从**没失败过**的篇里挑,命中 error 篇 = 0。
+
+    ⚠️ 这条钉的是 2026-09-08 实测的死锁:半开只放 1 篇,而「零互动浮顶」让永远翻不到的
+    老篇恒在队首 ⇒ 探测每次都抽到它 → 必败 → 重新熔断 → 12h 后再抽到它 → **永不复位**。
+    号11 实证:09-07 07:21 半开成功复位 → 07:51 放满轮 5 篇全是翻不到的 → 当场再次熔断。
+    **探测测的是「这个号还能不能用」,不是「这篇能不能补」**。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_ACTOR_BREAKER_N", 4)
+    monkeypatch.setattr(svc.settings, "INTERACTION_ACTOR_BREAKER_COOLDOWN_H", 12)
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_ERROR_DEMOTE_N", 1)
+    await _add_account(1)
+    await _add_account(2)
+    await _add_note(1, "屡败篇", platform_published_at=datetime(2026, 8, 20))
+    await _add_note(1, "干净篇", platform_published_at=datetime(2026, 8, 1))
+    stale = datetime.utcnow() - timedelta(hours=svc.ERROR_RETRY_COOLDOWN_HOURS + 1)
+    await _mark_all_error(2, "屡败篇", _NOT_FOUND, stale)
+    # 把号2 打成半开:最近 N 条全 error 且最新一条已过冷却窗
+    probe_stale = datetime.utcnow() - timedelta(hours=13)
+    for i in range(2):
+        await _mark_all_error(2, f"dead{i}", _PROFILE_DEAD, probe_stale - timedelta(minutes=i))
+
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1, actor=2)
+    ids = [t["note_id"] for t in plan["targets"]]
+    assert len(ids) == 1, f"半开应只放 1 篇,实得 {ids}"
+    assert ids[0] == "干净篇", f"半开抽到了失败过的篇:{ids}"
