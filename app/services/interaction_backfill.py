@@ -243,7 +243,8 @@ def _error_kind(detail: Optional[str]) -> str:
 
 
 def _actor_breaker_state(
-    rows: list[NoteInteraction], actor_id: int, now: datetime
+    rows: list[NoteInteraction], actor_id: int, now: datetime,
+    excluded_notes: Optional[set[str]] = None,
 ) -> tuple[str, Optional[str]]:
     """这个 actor 的断路器状态 → ``(closed/open/probe, 最近的错误类别)``。
 
@@ -257,10 +258,19 @@ def _actor_breaker_state(
     来复位。探测成功即**自然复位**(最近 N 条不再全 error);再失败则从新的那条 error
     重新计时。半开这一轮**只做一篇**(见 ``plan_round`` 里 take 的收窄):一轮上限是 5 篇,
     真让半死的号一次探 5 篇,等于每个冷却周期照旧白开 5 次页,断路器就只剩一半意义了。
+
+    ⚠️ **``excluded_notes`` 里那些篇的失败不计入连败**(2026-09-08 事故驱动):
+    这道判据要回答的是「**这个号还能不能用**」,而 hold 名单与 platform_missing 的篇是
+    **我方翻不到 / 平台已删** —— 拿它们的失败去判号,测的是笔记不是号。
+    实据:当天 9 个号里 **7 个**熔断,其中号1/6/8/11 的最新失败**集中在同一篇**
+    `6a852711`(当天 09:44 已进 hold 名单)。hold 是**选篇层**的跳过,挡得住未来派单,
+    却挡不住**已经记进台账的失败继续把号钉在熔断里** —— 选篇层与记账层是两层,补一层不够。
     """
     window = max(1, int(settings.INTERACTION_ACTOR_BREAKER_N))
+    skip = excluded_notes or set()
     mine = sorted(
-        (row for row in rows if row.actor_account_id == actor_id),
+        (row for row in rows
+         if row.actor_account_id == actor_id and row.note_id not in skip),
         key=lambda row: (row.done_at, row.id or 0),
         reverse=True,
     )[:window]
@@ -274,7 +284,8 @@ def _actor_breaker_state(
 
 
 def _settle_actor_breaker(
-    rows: list[NoteInteraction], actor_ids: list[int], now: datetime
+    rows: list[NoteInteraction], actor_ids: list[int], now: datetime,
+    excluded_notes: Optional[set[str]] = None,
 ) -> tuple[set[int], set[int]]:
     """结算 actor 熔断 → ``(熔断的, 半开待探的)``。
 
@@ -286,7 +297,7 @@ def _settle_actor_breaker(
     tripped: set[int] = set()
     probing: set[int] = set()
     for actor_id in actor_ids:
-        state, kind = _actor_breaker_state(rows, actor_id, now)
+        state, kind = _actor_breaker_state(rows, actor_id, now, excluded_notes)
         if state == BREAKER_OPEN:
             tripped.add(actor_id)
             if _last_breaker_log.get(actor_id) != kind:
@@ -511,8 +522,22 @@ async def plan_round(
         .all()
     )
 
+    # ── 不计入「号半死」连败的篇(2026-09-08)──
+    # hold 名单 = 我方翻页够不着;platform_missing = 平台上已经没了。
+    # 两者的失败都**不是这个号的问题**,拿它们判号等于测笔记不是测号(详见
+    # ``_actor_breaker_state`` 的 docstring 与当天 7/9 号集体熔断的实据)。
+    # ⚠️ 这里要的是**全量** hold ∪ platform_missing,不限本轮候选:熔断看的是历史台账行,
+    # 而那些行可能落在早已出候选的篇上 —— 只用本轮候选去排除会漏掉它们。
+    held_for_breaker = {
+        s.strip() for s in (settings.INTERACTION_NOTE_HOLD_IDS or "").split(",") if s.strip()
+    }
+    missing_rows = (await session.execute(
+        select(PublishedNote.note_id).where(PublishedNote.platform_missing_at.is_not(None))
+    )).scalars().all()
+    breaker_excluded = held_for_breaker | {n for n in missing_rows if n}
+
     # ── 断路器A:actor 熔断(**先于笔记熔断结算**,它的结果是后者的投票资格) ──
-    tripped, probing = _settle_actor_breaker(ledger, valid_ids, now)
+    tripped, probing = _settle_actor_breaker(ledger, valid_ids, now, breaker_excluded)
     blocked = [aid for aid in actor_pool if aid in tripped]
     actor_pool = [aid for aid in actor_pool if aid not in tripped]
     if not actor_pool:

@@ -1605,3 +1605,58 @@ async def test_half_open_probe_never_picks_a_failed_note(wired_db, monkeypatch):
     ids = [t["note_id"] for t in plan["targets"]]
     assert len(ids) == 1, f"半开应只放 1 篇,实得 {ids}"
     assert ids[0] == "干净篇", f"半开抽到了失败过的篇:{ids}"
+
+
+async def test_breaker_ignores_failures_on_held_notes(wired_db, monkeypatch):
+    """连败**全部落在 hold 篇**上 ⇒ 不熔断(那测的是笔记不是号)。
+
+    ⚠️ 2026-09-08 事故驱动:当天 9 个号里 7 个熔断,其中四个号的最新失败集中在**同一篇**
+    已进 hold 名单的笔记。hold 是**选篇层**的跳过,挡得住未来派单,却挡不住**已记进台账
+    的失败继续把号钉在熔断里** —— 选篇层与记账层是两层,只补一层不够。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_ACTOR_BREAKER_N", 6)
+    await _add_account(1)
+    await _add_account(2)
+    await _add_note(1, "可做篇")
+    await _add_note(1, "坏篇A")
+    await _add_note(1, "坏篇B")
+    await _add_note(1, "坏篇C")
+    # ⚠️ 用**新鲜** error(未过 12h 半开冷却)才是 OPEN 态;过了冷却是 probe,照样派得出,
+    # 那样测不出熔断本身(这一格我第一次就写错了,靠断言失败才发现)。
+    fresh = datetime.utcnow() - timedelta(minutes=5)
+    for i, n in enumerate(("坏篇A", "坏篇B", "坏篇C")):     # 3 篇 × 2 行 = 6 条全 error
+        await _mark_all_error(2, n, _NOT_FOUND, fresh - timedelta(minutes=i))
+
+    # 不排除时:6 条全 error 且最新一条很新 ⇒ OPEN,号2 派不出活
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_HOLD_IDS", "")
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1, actor=2)
+    assert plan["actor_account_id"] is None, "缺陷版:应当因熔断而派不出"
+
+    # 把那 3 篇放进 hold ⇒ 它们的失败不算数 ⇒ 窗口不满,不熔断,照常派「可做篇」
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_HOLD_IDS", "坏篇A,坏篇B,坏篇C")
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1, actor=2)
+    assert plan["actor_account_id"] == 2, "hold 篇的失败不该把号钉在熔断里"
+    assert [t["note_id"] for t in plan["targets"]] == ["可做篇"]
+
+
+async def test_breaker_still_trips_when_a_real_failure_mixed_in(wired_db, monkeypatch):
+    """混入 1 条**非 hold 篇**的失败 ⇒ 按旧规则照常熔断。
+
+    排除的是"我方翻不到/平台已删"那类,**不是**放宽熔断本身 —— 号真半死时必须照样拦住。
+    """
+    monkeypatch.setattr(svc.settings, "INTERACTION_ACTOR_BREAKER_N", 6)
+    await _add_account(1)
+    await _add_account(2)
+    await _add_note(1, "可做篇")
+    for n in ("坏篇A", "坏篇B", "真失败篇"):
+        await _add_note(1, n)
+    fresh = datetime.utcnow() - timedelta(minutes=5)
+    for i, n in enumerate(("坏篇A", "坏篇B", "真失败篇")):
+        await _mark_all_error(2, n, _NOT_FOUND, fresh - timedelta(minutes=i))
+
+    # 只 hold 两篇,留一篇真失败 ⇒ 剩余 error 行仍够 6 条? 不够则窗口不满也不熔断,
+    # 故这里把窗口收到 2:两条真失败行就该熔断。
+    monkeypatch.setattr(svc.settings, "INTERACTION_ACTOR_BREAKER_N", 2)
+    monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_HOLD_IDS", "坏篇A,坏篇B")
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1, actor=2)
+    assert plan["actor_account_id"] is None, "真失败篇的连败必须照常熔断"
