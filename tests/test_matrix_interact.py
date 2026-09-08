@@ -1734,3 +1734,149 @@ def test_failed_action_carries_api_calls_even_when_empty():
 
     assert actions["like"]["status"] == "error"
     assert actions["like"]["forensics"]["api_calls"] == []
+
+
+# ── T312 / DEBT #58:按 note_id 直开(免受主页翻页深度限制)────────────────────
+#
+# 背景实据(2026-09-08 直开取证):主页位次 ≤16 的笔记都翻得到,≥44 的一篇都翻不到,
+# 于是 6 篇活得好好的笔记(浏览 1602/912/552/377/304/222)被永久挡在覆盖率外。
+
+
+class _DirectOpenPage(_FakePage):
+    """假 page:导航到哪就落地到哪(可指定重定向),用来驱动直开的三类判定。"""
+
+    def __init__(self, cards=(), redirect_to=None, engage_ok=True):
+        super().__init__(cards=cards, locator_ok=engage_ok)
+        self._redirect_to = redirect_to
+        self.url = "https://www.xiaohongshu.com/"
+
+    def goto_effect(self, url: str) -> None:
+        self.url = self._redirect_to or url
+
+
+class _TracingHuman(_FakeHuman):
+    """记录**每一次**导航(基类只留最后一次,断言不出「主页一次都没去过」)。"""
+
+    def __init__(self, page=None):
+        super().__init__(page=page)
+        self.navigations = []
+
+    def navigate(self, url, **kw):
+        self.navigations.append(url)
+        super().navigate(url, **kw)
+        if self._page is not None and hasattr(self._page, "goto_effect"):
+            self._page.goto_effect(url)
+
+
+def test_direct_open_verdict_risk_wins_over_404():
+    """⚠️ 风控页 URL **也带 /404?** —— risk 必须先判,否则「我们被拦」被读成「笔记没了」。
+
+    这是本次改造里最容易写反的一处:判反了会把活笔记误杀,方向正好是最坏的那种。
+    """
+    risk_url = (
+        "https://www.xiaohongshu.com/404?source=/404/sec_tKMgIHFH"
+        "?redirectPath=https%3A%2F%2Fwww.xiaohongshu.com%2Fexplore%2Fabc"
+        "&error_code=300031&error_msg=%E5%BD%93%E5%89%8D%E7%AC%94%E8%AE%B0"
+        "%E6%9A%82%E6%97%B6%E6%97%A0%E6%B3%95%E6%B5%8F%E8%A7%88&verifyMsg="
+    )
+    assert browser_mi._direct_open_verdict(risk_url) == "risk"
+
+
+def test_direct_open_verdict_classifies_gone_and_ok():
+    """两种「笔记不存在」错误码都要认(实测 -510000 与 -510001 都出现过);正常页判 ok。"""
+    for code in ("-510000", "-510001"):
+        url = f"https://www.xiaohongshu.com/404?source=note&noteId=x&errorCode={code}"
+        assert browser_mi._direct_open_verdict(url) == "gone"
+    assert browser_mi._direct_open_verdict("https://www.xiaohongshu.com/explore?source=404") == "gone"
+    assert browser_mi._direct_open_verdict(
+        "https://www.xiaohongshu.com/explore/abc?xsec_token=T") == "ok"
+    assert browser_mi._direct_open_verdict(None) == "ok"
+
+
+def test_direct_open_hit_skips_profile_entirely():
+    """直开命中 ⇒ **主页一次都不去、一次都不滚**,这才是 fast-path 的价值所在。"""
+    page = _DirectOpenPage(cards=[])  # 主页没有任何卡:走到翻页就必然失败
+    human = _TracingHuman(page=page)
+
+    url = browser_mi._open_note_by_title(
+        page, human, "u123", "标题", note_id="abc123", xsec_token="TOK"
+    )
+
+    assert url == page.url
+    assert len(human.navigations) == 1
+    assert "explore/abc123" in human.navigations[0]
+    assert "xsec_token=TOK" in human.navigations[0]
+    assert not any("/user/profile/" in u for u in human.navigations)
+    assert human.scrolls == 0
+
+
+def test_direct_open_404_falls_back_to_profile_instead_of_judging_gone():
+    """直开落地 404 ⇒ **回落主页翻页**,⛔ 就此判定「笔记没了」。
+
+    预存 token 会过期(实测约 18 天),过期后平台一样把你送到 404 页。若据此判死,
+    就会误杀一篇活笔记。直开只做加速,判生死的权力留给主页翻页。
+    """
+    target = "边界感是练出来的"
+    page = _DirectOpenPage(
+        cards=[_FakeElement(f"{target}\n1203")],
+        redirect_to="https://www.xiaohongshu.com/404?source=note&noteId=abc&errorCode=-510000",
+    )
+    human = _TracingHuman(page=page)
+
+    url = browser_mi._open_note_by_title(
+        page, human, "u123", target, note_id="abc123", xsec_token="STALE"
+    )
+
+    assert url == page.url
+    assert any("/user/profile/u123" in u for u in human.navigations)  # 确实回落了
+    assert len(human.clicks) == 1  # 并且在主页把它点开了
+
+
+def test_direct_open_risk_wall_raises_and_does_not_fall_back():
+    """直开撞安全验证 ⇒ 当场抛、**不回落**。回落等于换条路再撞一次墙。"""
+    page = _DirectOpenPage(
+        cards=[_FakeElement("边界感是练出来的\n1203")],
+        redirect_to=(
+            "https://www.xiaohongshu.com/404?source=/404/sec_X&error_code=300031&verifyMsg="
+        ),
+    )
+    human = _TracingHuman(page=page)
+
+    with pytest.raises(browser_mi.MatrixInteractError) as exc:
+        browser_mi._open_note_by_title(
+            page, human, "u123", "边界感是练出来的", note_id="abc", xsec_token="TOK"
+        )
+
+    assert exc.value.reason.startswith("risk_wall_direct")
+    assert not any("/user/profile/" in u for u in human.navigations)  # 没回落
+    assert human.clicks == []
+
+
+def test_without_token_behaviour_is_byte_for_byte_the_old_path():
+    """没有 xsec_token ⇒ 直开**一次都不试**,老路径行为逐字不变(回归保护)。"""
+    target = "边界感是练出来的"
+    page = _DirectOpenPage(cards=[_FakeElement(f"{target}\n1203")])
+    human = _TracingHuman(page=page)
+
+    browser_mi._open_note_by_title(page, human, "u123", target, note_id="abc", xsec_token="")
+
+    assert len(human.navigations) == 1
+    assert "/user/profile/u123" in human.navigations[0]
+    assert not any("explore/" in u for u in human.navigations)
+
+
+def test_direct_open_verdict_is_recorded_in_note_not_found_reason():
+    """直开说没了 + 主页也翻不到 ⇒ reason 里要带上直开判定,人工复核一眼看到两条路都失败。"""
+    page = _DirectOpenPage(
+        cards=[_FakeElement("完全不相干的笔记")],
+        redirect_to="https://www.xiaohongshu.com/404?source=note&noteId=abc&errorCode=-510001",
+    )
+    human = _TracingHuman(page=page)
+
+    with pytest.raises(browser_mi.MatrixInteractError) as exc:
+        browser_mi._open_note_by_title(
+            page, human, "u123", "目标笔记的标题在这里", note_id="abc", xsec_token="TOK"
+        )
+
+    assert exc.value.reason.startswith("note_not_found")
+    assert "直开判定=gone" in exc.value.reason

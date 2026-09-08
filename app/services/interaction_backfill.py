@@ -734,6 +734,10 @@ async def plan_round(
             "title": n.title or "",
             "publisher_account_id": n.account_id,
             "publisher_user_id": by_id[n.account_id].user_id,
+            # 直开 fast-path 用(T312/DEBT #58)。给不出就是空串,执行器直接走主页翻页。
+            # ⚠️ 预存 token 会过期(实测 18 天),所以直开**必须容忍失败并回退**,
+            # 绝不能因为 token 老了就把一篇笔记判成"没了"。
+            "xsec_token": n.xsec_token or "",
         }
         for n in eligible[:take]
     ]
@@ -1076,6 +1080,7 @@ def _interact_one(page, account_id: int, target: dict) -> tuple[dict, Optional[d
             target["publisher_user_id"],
             target["title"],
             note_id=target["note_id"],
+            xsec_token=target.get("xsec_token") or "",
         )
         entry["actions"] = outcome.get("actions") or {}
         entry["error"] = outcome.get("error")
