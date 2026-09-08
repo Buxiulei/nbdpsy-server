@@ -531,6 +531,8 @@ async def plan_round(
                     # 按 deleted_at IS NULL 计分母,这里不滤两边就会分叉——调度给
                     # 死笔记白开页,而总账早已不数它(coverage 单交付时点出的口径分歧)
                     PublishedNote.deleted_at.is_(None),
+                    # 平台侧已不存在的不派单:再翻一万次也翻不到(判据见 platform_missing_at)
+                    PublishedNote.platform_missing_at.is_(None),
                     PublishedNote.account_id.in_(owners),
                     PublishedNote.note_id.is_not(None),
                     # permission_code 必须**显式等于 0**:写 `!= 1` 或 `not permission_code`

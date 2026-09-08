@@ -137,6 +137,15 @@ class PublishedNote(Base):
     # None = 未知(老行同步一次即补齐);⚠️ 未知不等于已发布,判据要显式区分。
     tab_status: Mapped[int | None] = mapped_column(nullable=True)
 
+    # 平台侧已不存在(2026-09-08):我们在这个时刻直开笔记 URL,平台把它重定向到了 404。
+    # ⛔ **与 deleted_at 是两件事**:那一列是「**我们**删的」,这一列是「平台上没了,
+    # 但不是我们删的」。混用会让"谁删的"这个事实永远查不回来,而台账的设计原则正是
+    # 「只记录不删,台账是历史事实的记录」——所以这里加的是**另一层观测**而不是复用。
+    # 可逆:置 NULL 即恢复。evidence 存最终 URL 原文 + 取证方式,让后来的人能复核这个
+    # 判断怎么下的,而不是只看到一个时间戳(9/3 那次回滚的教训:判据不留痕就没法自证)。
+    platform_missing_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    platform_missing_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     first_seen_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     last_synced_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 

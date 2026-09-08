@@ -162,7 +162,13 @@ async def compute_coverage(
                 PublishedNote.note_id,
                 PublishedNote.permission_code,
                 PublishedNote.tab_status,
-            ).where(PublishedNote.deleted_at.is_(None))
+            ).where(
+                PublishedNote.deleted_at.is_(None),
+                # 平台侧已不存在(直开 URL 被重定向到 404)的行不进任何口径:
+                # 它们既不是"我们删的"(那是 deleted_at),也不该继续算欠账 —— 谁也补不上
+                # 一篇平台上没有的笔记。判据与证据见 published_notes.platform_missing_at。
+                PublishedNote.platform_missing_at.is_(None),
+            )
         )
     ).all()
 
