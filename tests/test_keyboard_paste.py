@@ -132,3 +132,34 @@ def test_keyboard_copy_fails_closed(browser, monkeypatch):
         assert page.locator("input").input_value() == ""
         assert not page.evaluate("window.received")
         assert context.pages == [page]
+
+
+def test_keyboard_lock_busy(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    assert keyboard_paste._LOCK.is_relative_to(Path.home() / ".cache" / "nbdpsy")
+    lock_path = tmp_path / "private" / "clipboard.lock"
+    monkeypatch.setattr(keyboard_paste, "_LOCK", lock_path)
+    monkeypatch.setattr(keyboard_paste, "_LOCK_TIMEOUT", 0.03)
+    page = Mock()
+    with keyboard_paste._open_clipboard_lock() as busy:
+        if keyboard_paste.os.name == "posix":
+            assert lock_path.parent.stat().st_mode & 0o777 == 0o700
+        assert keyboard_paste._try_lock(busy)
+        with pytest.raises(RuntimeError, match="剪贴板锁超时"):
+            paste_text(page, "锁忙时不可粘贴")
+    page.context.new_page.assert_not_called()
+    page.keyboard.press.assert_not_called()
+
+
+@pytest.mark.skipif(keyboard_paste.os.name != "posix", reason="仅 POSIX 有效用户标识")
+def test_keyboard_lock_wrong_owner(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    lock_path = tmp_path / "private" / "clipboard.lock"
+    lock_path.parent.mkdir(mode=0o700)
+    monkeypatch.setattr(keyboard_paste, "_LOCK", lock_path)
+    monkeypatch.setattr(keyboard_paste, "os", SimpleNamespace(name="posix", geteuid=lambda: -1))
+    with pytest.raises(PermissionError):
+        keyboard_paste._open_clipboard_lock()
+    assert not lock_path.exists()

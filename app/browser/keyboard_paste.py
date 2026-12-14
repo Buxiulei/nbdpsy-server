@@ -2,12 +2,12 @@
 import html
 import os
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 _MOD = "Meta" if sys.platform == "darwin" else "Control"
-_LOCK = Path(tempfile.gettempdir()) / f"nbdpsy-clipboard-{os.getuid() if os.name == 'posix' else 'user'}.lock"
+_LOCK = Path.home() / ".cache" / "nbdpsy" / "keyboard" / "clipboard.lock"
+_LOCK_TIMEOUT = 5.0
 _READY = """el => el && el.isConnected && document.activeElement === el &&
     !el.closest('[inert],[aria-disabled="true"],[aria-readonly="true"]') &&
     (el.isContentEditable || (
@@ -61,6 +61,15 @@ _VERIFY_COPY = r"""() => {
 }"""
 
 
+def _open_clipboard_lock():
+    _LOCK.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        directory = _LOCK.parent.stat()
+        if directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
+            raise PermissionError("剪贴板锁目录必须属于当前用户且仅当前用户可访问")
+    return _LOCK.open("a")
+
+
 def _try_lock(lock):
     # 两个项目的进程共用同一个用户级文件锁，关闭文件即释放。
     try:
@@ -111,9 +120,12 @@ def paste_text(page, text: str) -> None:
     try:
         if not target.evaluate(_READY):
             raise RuntimeError("当前焦点不是可编辑的文本框")
-        with _LOCK.open("a") as lock:
+        with _open_clipboard_lock() as lock:
+            deadline = time.monotonic() + _LOCK_TIMEOUT
             while not _try_lock(lock):
                 time.sleep(0.025)
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("等待剪贴板锁超时")
             source = page.context.new_page()
             try:
                 source.set_content(_source_html(text))

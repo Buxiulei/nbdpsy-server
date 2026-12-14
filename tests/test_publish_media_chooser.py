@@ -79,6 +79,28 @@ def test_video_uses_visible_chooser(media_task, media_paths):
     assert choosers == ["video"]
 
 
+@pytest.mark.parametrize("extension", [".mov", ".MKV", ".rmvb"])
+def test_video_uses_own_extension_without_mp4(media_task, tmp_path, extension):
+    task, choosers = media_task
+    task.page.set_content(VIDEO.replace(".mp4,.mov", extension))
+    path = tmp_path / ("clip" + extension.lower())
+    path.write_bytes(b"offline")
+    result = task.step2v_upload_video(str(path))
+    assert result["success"], result
+    assert choosers == ["video"]
+    assert task.page.evaluate("video.files[0].name") == path.name
+
+
+@pytest.mark.parametrize("extension,accept", [(".rm", ".rmvb"), (".exe", "video/*")])
+def test_video_rejects_partial_or_unsupported_extension(media_task, tmp_path, extension, accept):
+    task, choosers = media_task
+    task.page.set_content(VIDEO.replace(".mp4,.mov", accept))
+    path = tmp_path / ("clip" + extension)
+    path.write_bytes(b"offline")
+    assert not task.step2v_upload_video(str(path))["success"]
+    assert choosers == []
+
+
 @pytest.mark.parametrize("with_cover", [True, False])
 def test_podcast_routes_audio_and_cover(media_task, media_paths, with_cover):
     task, choosers = media_task

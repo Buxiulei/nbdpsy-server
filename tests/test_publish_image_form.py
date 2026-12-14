@@ -89,6 +89,21 @@ def test_multiple_clickable_image_tabs_stop_before_click(upload):
     upload.human.click.assert_not_called()
 
 
+@pytest.mark.parametrize("after_wheel", [False, True])
+def test_vertical_duplicate_image_tab_stops_click(upload, after_wheel):
+    upload.page.set_viewport_size({"width": 1280, "height": 720})
+    upload.page.set_content(f"""
+        <div style="height:{1500 if after_wheel else 0}px"></div>
+        <button>上传图文</button>
+        <div style="height:1200px"></div>
+        <button id=second {'hidden' if after_wheel else ''}>上传图文</button>
+        <script>document.onwheel = () => second.hidden = false;</script>
+    """)
+    assert not upload._click_image_text_tab()
+    assert upload.page.evaluate("second.getBoundingClientRect().top >= innerHeight && !second.hidden")
+    upload.human.click.assert_not_called()
+
+
 @pytest.mark.parametrize("duplicate_after_scroll", [False, True])
 def test_image_tab_rechecked_after_wheel(upload, duplicate_after_scroll):
     upload.page.set_content("""

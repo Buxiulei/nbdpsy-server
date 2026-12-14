@@ -14,6 +14,7 @@ patch 纪律:打在被测模块的命名空间(顶层 import 的依赖),不是�
 import sqlite3
 import threading
 from datetime import datetime, timedelta
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
@@ -196,6 +197,19 @@ def test_open_note_by_title_clicks_matched_card():
     x, y = human.clicks[0]
     assert x == box["x"] + box["width"] * 0.5
     assert y == box["y"] + box["height"] * 0.35  # 上部封面区,不点底部作者行
+
+
+def test_note_card_scroll_failure_stops_before_click():
+    title = "边界感是练出来的"
+    card, human = _FakeElement(title), _FakeHuman()
+    human.scroll_to_element = Mock(side_effect=RuntimeError("private detail"))
+
+    with pytest.raises(browser_mi.MatrixInteractError, match="^note_card_no_box:") as exc:
+        browser_mi._open_note_by_title(_FakePage(cards=[card]), human, "u123", title)
+
+    assert "private detail" not in exc.value.reason
+    human.scroll_to_element.assert_called_once_with(card)
+    assert not human.hovers and not human.clicks
 
 
 def test_open_note_by_title_gives_up_when_no_match():

@@ -42,6 +42,7 @@ from app.browser.mention_dropdown import (
 )
 from app.browser.self_heal import SelfHealLocator
 from app.browser.visible_upload import choose_files
+from app.publish.policy import XHS_VIDEO_EXTENSIONS
 
 # ── 小红书发布硬约束常量 ──
 XHS_MAX_TITLE_DISPLAY = 20   # 标题显示长度上限(get_display_length 度量)
@@ -1097,13 +1098,16 @@ class XHSPublishAtomicTasks:
                     outside.append(tab)
                 elif point:
                     hits.append((tab, point))
-            if len(hits) == 1:
+            # 竖向屏外的同名入口仍可能是真页签，滚动前后都必须只有一个候选。
+            if len(hits) + len(outside) != 1:
+                return False
+            if hits:
                 tab, point = hits[0]
                 if scrolled and not tab.evaluate("(el, old) => el === old", scrolled):
                     return False
                 self.human.click(tuple(point), reason="上传图文")
                 return True
-            if hits or scrolled or len(outside) != 1:
+            if scrolled:
                 return False
             scrolled = outside[0]
             try:
@@ -1164,12 +1168,6 @@ class XHSPublishAtomicTasks:
     # - 没有「继续编辑」那一步(视频传完直接就在编辑器里),故无 step4v。
     # 往后的 step5/6/组件/原创声明/step7 与图文共用同一套。
 
-    # 图文和视频上传控件可同时留在页面上，按视频扩展名或 MIME 识别。
-    _VIDEO_FILE_INPUT_SELECTORS = [
-        "input[type='file'][accept*='.mp4']",
-        "input[type='file'][accept*='video/']",
-    ]
-
     def step2v_upload_video(self, video_path: str) -> Dict[str, Any]:
         """从默认视频页点击上传，文件选择器确认后由 step3v 继续核对上传和转码。"""
         self.current_step = 2
@@ -1179,8 +1177,12 @@ class XHSPublishAtomicTasks:
 
         try:
             self._take_screenshot("03_before_video_upload")
+            extension = Path(video_path).suffix.lower()
+            if extension not in XHS_VIDEO_EXTENSIONS:
+                return {"success": False, "error": "不支持的视频文件格式"}
+            # 图文与视频上传控件可以共存，按本次文件扩展名或视频 MIME 查找。
             upload_input = self._find_element_with_retry(
-                self._VIDEO_FILE_INPUT_SELECTORS,
+                [f"input[type='file'][accept*='{extension}' i]", "input[type='file'][accept*='video/' i]"],
                 timeout=15, must_be_visible=False,
                 intent_key="upload_video_input", intent_desc="隐藏的视频文件 input",
             )
@@ -1191,7 +1193,8 @@ class XHSPublishAtomicTasks:
                     "screenshot": self._take_screenshot("03_no_video_file_input"),
                 }
             accept = (upload_input.get_attribute("accept") or "").lower()
-            if ".mp4" not in accept and "video/" not in accept:
+            tokens = {token.strip() for token in accept.split(",")}
+            if extension not in tokens and not any(token.startswith("video/") for token in tokens):
                 return {"success": False, "error": "无法确认视频上传 input，已停止上传"}
             choose_files(self.page, self.human, upload_input, [video_path])
             if self.page.query_selector(self._UPLOAD_ERROR):

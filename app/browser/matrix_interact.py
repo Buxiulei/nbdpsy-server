@@ -677,7 +677,10 @@ def _open_note_by_title(
             f"(已滚动加载 {len(page.query_selector_all(_NOTE_CARD))} 张卡{via})"
         )
 
-    human.scroll_to_element(hit)
+    try:
+        human.scroll_to_element(hit)
+    except RuntimeError:
+        raise MatrixInteractError("note_card_no_box: 无法滚动至可见卡片") from None
     box = hit.bounding_box()
     if not box:
         raise MatrixInteractError("note_card_no_box: 命中卡片坐标不可得")
