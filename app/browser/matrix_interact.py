@@ -766,8 +766,8 @@ def _icon_action_steps(
         if confirmed and active:
             return {"status": "done"}
         confirmed = active
-    reason = "not_effective" if receipts else "receipt_missing"
-    return {"status": "error", "reason": f"{name}_{reason}"}
+    reason = f"{name}_not_effective" if receipts else f"{name}_receipt_missing"
+    return {"status": "error", "reason": reason}
 
 
 def _do_comment(page, human: SyncHumanActions, text: str) -> Dict[str, Any]:
