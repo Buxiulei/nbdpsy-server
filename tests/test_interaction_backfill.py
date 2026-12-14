@@ -1293,7 +1293,7 @@ async def test_job_result_notes_carry_forensics(wired_db, no_browser):
 
 
 async def test_partial_failure_forensics_reaches_job_result(wired_db, no_browser):
-    """赞成了、藏没成 → 整篇不算失败,但藏那份现场也要能在任务结果里看到。
+    """赞成了、藏没成 → 任务部分完成，保留已点赞记录和收藏失败现场。
 
     ``notes`` 只摊平动作**状态**不带动作详情,不在这儿捞一把,单动作失败的现场就只落进
     ``note_interactions``,看任务结果的人根本看不到。
@@ -1313,7 +1313,10 @@ async def test_partial_failure_forensics_reaches_job_result(wired_db, no_browser
 
     result = await svc.execute(2, {"scope": svc.SCOPE_ACCOUNT, "target_account_id": 1})
 
-    assert result["notes"][0]["error"] is None
+    assert result["complete"] == 0 and result["failed"] == 1
+    assert "部分完成" in result["error"]
+    assert result["notes"][0]["like"] == "done"
+    assert result["notes"][0]["collect"] == "error"
     assert result["notes"][0]["forensics"] == _FORENSICS
 
 

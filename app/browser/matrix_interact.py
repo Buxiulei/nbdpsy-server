@@ -16,7 +16,7 @@
   (URL 自动带上 xsec_token,由当前会话生成,无需预存)。**匹配不到即放弃,绝不默认
   取第一篇**——窗口内发布者可能发了多篇,取第一篇会点错笔记。主页是懒加载的,首屏
   找不到要**滚动加载**再找(见 ``_scroll_until_found``)。
-- **已赞/已藏只看 ``use[xlink:href]``**(#like/#liked、#collect/#collected)。旧仓
+- **已赞/已藏只看 ``use[xlink:href]``**(#like 或 #like_b → #liked、#collect → #collected)。旧仓
   ``already_liked = "like-active" in class`` 是错的:实测该 class 点赞前后常驻,
   照搬会 100% 误判为"已点赞"。
 - **``.not-active.inner-when-not-active`` 是未激活的评论入口,不是遮罩**:拟人点它激活
@@ -36,10 +36,12 @@ JS 合成点击或 JS 设值。
 """
 
 import time
+from urllib.parse import urlsplit
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
+from app.browser.login_detector import is_wall_url
 from app.browser.sync_human_actions import SyncHumanActions
 
 
@@ -63,10 +65,10 @@ _MAX_SCROLL_ROUNDS = 30
 # 实测出现过滚动只挪了一点没触发加载、下一轮才加载的情况(见 creator_note_list)。
 _NO_GROWTH_ROUNDS = 3
 
-# 互动栏三按钮:优先 .engage-bar 内定位,失败退到裸 class(改版容错)
+# 点赞、收藏只在笔记详情的互动栏内操作。
 _ENGAGE_READY = ".interactions.engage-bar, .engage-bar"
-_LIKE_SELECTORS = [".engage-bar .like-wrapper", ".like-wrapper"]
-_COLLECT_SELECTORS = [".engage-bar .collect-wrapper", ".collect-wrapper"]
+_LIKE_SELECTORS = [".engage-bar .like-wrapper"]
+_COLLECT_SELECTORS = [".engage-bar .collect-wrapper"]
 _COMMENT_ENTRY_SELECTORS = [
     ".engage-bar .not-active.inner-when-not-active",
     ".not-active.inner-when-not-active",
@@ -75,56 +77,43 @@ _COMMENT_ENTRY_SELECTORS = [
 _TEXTAREA = "#content-textarea"
 _SUBMIT = "button.btn.submit"
 
-# 从同名元素里挑出**真正点得到**的那一个,并顺带读它的图标 href(只读)。
-#
-# 为什么不能再用 `document.querySelector(sel)`(2026-08-02 取证结论):它返回**文档序
-# 第一个**,而笔记详情是浮层——整页同时存在多份同名元素。真号取证抓到
-# `counts={"engage_bar":2,"like":18}`:两个互动栏、18 个 like-wrapper(身后信息流每张
-# 卡片自带一个)。于是"读状态"和"点击"都落在残留浮层那一份上,而屏幕上显示的是另一份。
-# 表现就是**点了但图标不翻、且赞与藏成对失败**,偏偏两个按钮都报 visible /
-# pointer_events:auto,坐标也正常——光看单个元素的属性根本看不出问题。
-#
-# 判据用 `elementFromPoint` 复核"这个元素自身中心点命中的是不是它自己":被别的层盖住
-# 的那份必然命中盖在上面的东西。与本模块 `_TEXTAREA_READY_JS` 判输入框可交互、
-# 以及 step7 复核发布按钮是同一手法。
-#
-# **挑不出可命中的就返回 index=-1**,由调用方判 error —— 宁可不点,也不在"不知道会点到
-# 谁"的情况下瞎点(点错那份的后果是静默失败,点对了但状态读错的后果是取消已有互动)。
+# 反复从当前详情中检查同一个按钮，禁止点背景信息流、被遮挡的副本或重排后的其它按钮。
 _PICK_HITTABLE_JS = r"""
-(sel) => {
+([sel, noteId, author, title, expected]) => {
     const els = [...document.querySelectorAll(sel)];
-    const out = {total: els.length, index: -1, href: null, skipped: []};
-    for (let i = 0; i < els.length; i++) {
-        const el = els[i];
-        const r = el.getBoundingClientRect();
-        if (r.width < 1 || r.height < 1) { out.skipped.push([i, 'zero_rect']); continue; }
-        const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
-        if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
-            out.skipped.push([i, 'offscreen']); continue;
-        }
-        const hit = document.elementFromPoint(cx, cy);
-        if (!hit || !(hit === el || el.contains(hit) || hit.contains(el))) {
-            out.skipped.push([i, 'covered']); continue;
-        }
-        const use = el.querySelector('use');
-        out.index = i;
-        out.href = use
-            ? (use.getAttribute('xlink:href') || use.getAttribute('href') || null)
-            : null;
-        return out;
+    const path = location.pathname.replace(/\/$/, '');
+    if (!noteId || !author || location.origin !== 'https://www.xiaohongshu.com' ||
+        (path !== '/explore/' + noteId && path !== '/user/profile/' + author + '/' + noteId))
+        return null;
+    const visible = [];
+    for (const [index, el] of els.entries()) {
+        const note = el.closest('.note-container');
+        if (!note) continue;
+        // 动画在同级 .like-lottie 下临时插入自己的 SVG，不能用它判断赞的状态。
+        const icons = el.querySelectorAll(':scope > svg');
+        const svg = icons[0];
+        if (!svg || !svg.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) continue;
+        const r = svg.getBoundingClientRect();
+        const x = r.left + r.width / 2, y = r.top + r.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        if (r.width < 1 || r.height < 1 || !hit || !el.contains(hit)) continue;
+        // 爱心的动画层是 SVG 的兄弟节点。计数、其它按钮、任意浮层不能代替图标。
+        const lottie = el.matches('.like-wrapper') && el.querySelector(':scope > .like-lottie');
+        if (hit !== el && !svg.contains(hit) && !(lottie && lottie.contains(hit))) continue;
+        if (icons.length !== 1) return null;
+        const links = [...note.querySelectorAll('.author-wrapper a[href*="/user/profile/"]')];
+        if (!links.length || links.some(a => a.origin !== location.origin ||
+            a.pathname !== '/user/profile/' + author)) return null;
+        const heading = note.querySelector('#detail-title')?.textContent?.trim().replace(/\s+/g, ' ');
+        if (title && heading !== title) return null;
+        const uses = svg.querySelectorAll('use');
+        const xlink = uses[0]?.getAttribute('xlink:href');
+        const href = uses[0]?.getAttribute('href');
+        const conflict = uses.length !== 1 || (href != null && xlink != null && href !== xlink);
+        visible.push({index, href: conflict ? null : href ?? xlink, x, y});
     }
-    return out;
-}
-"""
-
-# 按下标读图标 href(只读):复核必须读点击时那一个,见 ``_read_icon_href_at``。
-_READ_ICON_HREF_AT_JS = r"""
-([sel, index]) => {
-    const el = document.querySelectorAll(sel)[index];
-    if (!el) return null;
-    const use = el.querySelector('use');
-    if (!use) return null;
-    return use.getAttribute('xlink:href') || use.getAttribute('href') || null;
+    if (visible.length !== 1 || (expected && els[visible[0].index] !== expected)) return null;
+    return visible[0];
 }
 """
 
@@ -329,51 +318,33 @@ def _title_matches(card_text: Optional[str], title: str) -> bool:
 
 
 class InteractionResponses:
-    """被动收点赞/收藏接口的响应(``page.on("response")``),**一个请求都不构造**。
+    """被动记录目标笔记的两种写入回执，不保留请求内容、查询参数和完整响应体。"""
 
-    为什么非要它:取证只看得见 DOM,而 DOM 分不出两件完全不同的事 ——
-    **点击压根没送出去** 和 **送出去了、服务端拒了**。两者在页面上长得一模一样:
-    图标不翻。2026-08-02 排查 `_not_effective` 卡在这里:元素唯一、可见、
-    `pointer_events:auto`、通过了 `elementFromPoint` 复核、点了,图标就是不动。
-    到这一步 DOM 侧的线索已经出尽,只有接口返回能定性。
-
-    与 ``ComponentResponses`` / ``_PostedCollector`` 同款纪律:响应体必须在回调里**当场读**
-    (导航之后就取不到了);任何解析异常只吞掉,绝不让监听器抛异常打断页面事件派发。
-
-    **不写死具体路径**:小红书这几个接口路径改过不止一次,写死等于哪天悄悄失效还没人知道。
-    改用"URL 里同时像笔记接口、又带 like/collect 字样"这种宽匹配,宁可多收几条无关的
-    ——取证多一条只是多几十字节,少一条就是又一轮白排查。
-    """
-
-    _HINTS = ("like", "dislike", "collect", "uncollect")
-
-    def __init__(self) -> None:
+    def __init__(self, note_id: str) -> None:
+        self.note_id = note_id
         self.hits: List[Dict[str, Any]] = []
         self._page = None
 
     def handle(self, response) -> None:
         try:
-            url = response.url or ""
-        except Exception:  # noqa: BLE001 — 响应对象已失效,读 url 都会炸
+            url = urlsplit(response.url)
+            if url.scheme != "https" or url.netloc != "edith.xiaohongshu.com":
+                return
+            key = url.path.rsplit("/", 1)[-1]
+            if key not in ("like", "collect") or url.path != f"/api/sns/web/v1/note/{key}":
+                return
+            request = response.request
+            field = "note_oid" if key == "like" else "note_id"
+            if request.method != "POST" or request.post_data_json.get(field) != self.note_id:
+                return
+            hit = {"action": key, "url": url.path, "status": response.status}
+        except Exception:  # 请求不可读或无法归属时，不能当作本次回执。
             return
-        low = url.lower()
-        if "/note/" not in low and "/sns/" not in low:
-            return
-        if not any(h in low for h in self._HINTS):
-            return
-        hit: Dict[str, Any] = {"url": url[:200]}
-        try:
-            hit["status"] = response.status
-        except Exception:  # noqa: BLE001
-            pass
         try:
             body = response.json()
-            if isinstance(body, dict):
-                # 只留定性用的三个字段:成没成、错误码、错误话术。整个 body 没必要落库。
-                hit["success"] = body.get("success")
-                hit["code"] = body.get("code")
-                hit["msg"] = str(body.get("msg") or "")[:120]
-        except Exception:  # noqa: BLE001 — 读不到 body 就只留 url + status
+            hit.update(success=body.get("success"), code=body.get("code"),
+                       msg=str(body.get("msg") or "")[:120])
+        except Exception:
             hit["body_unreadable"] = True
         self.hits.append(hit)
 
@@ -385,7 +356,7 @@ class InteractionResponses:
             page.on("response", self.handle)
             self._page = page
         except Exception:  # noqa: BLE001 — 挂不上监听不该阻断互动本身
-            logger.warning("[matrix_interact] 互动接口监听挂载失败(忽略,只是少一份取证)")
+            logger.warning("[matrix_interact] 互动接口监听挂载失败，停止点击")
 
     def detach(self) -> None:
         """摘监听:page 会被后续任务复用,留着会继续吃响应体。"""
@@ -400,15 +371,6 @@ class InteractionResponses:
     def since(self, seen: int) -> List[Dict[str, Any]]:
         """第 ``seen`` 条之后新收到的(基线由调用方在动作**之前**取)。"""
         return self.hits[seen:]
-
-
-def _read_icon_href_at(page, sel: str, index: int) -> Optional[str]:
-    """读第 ``index`` 个同名元素内 ``<use>`` 的图标 href(只读)。
-
-    复核必须读**点击时那一个**:整页有多份同名按钮,退回 ``querySelector`` 就会读到
-    另一份,于是"点对了却复核失败"或"点错了却复核成功"—— 两种误判都出现过。
-    """
-    return page.evaluate(_READ_ICON_HREF_AT_JS, [sel, index])
 
 
 def _resolve_selector(page, candidates: List[str]) -> Optional[str]:
@@ -714,17 +676,17 @@ def _icon_action(
     off_href: str,
     on_href: str,
     verify_timeout_s: float = 8.0,
+    *,
+    api: InteractionResponses,
+    publisher_user_id: str,
+    expected_title: str = "",
 ) -> Dict[str, Any]:
-    """点赞/收藏同构动作;**失败时附一份现场取证**(``forensics`` 键)。
-
-    返回 ``{"status": "done"|"skipped"|"error", "reason"?, "forensics"?}``;已激活记
-    skipped 非 error。取证只在 error 分支抓(动作步骤全在 ``_icon_action_steps`` 里,
-    这一层只负责在它判 error 时补现场)—— 成功与跳过路径完全不读页面。
-    """
+    """失败时保留当时的现场，已激活的按钮不再点击。"""
     return _with_forensics(
         page,
         _icon_action_steps(
-            page, human, name, selectors, off_href, on_href, verify_timeout_s
+            page, human, name, selectors, off_href, on_href, verify_timeout_s,
+            api, publisher_user_id, expected_title,
         ),
     )
 
@@ -737,60 +699,75 @@ def _icon_action_steps(
     off_href: str,
     on_href: str,
     verify_timeout_s: float,
+    api: InteractionResponses,
+    publisher_user_id: str,
+    expected_title: str,
 ) -> Dict[str, Any]:
-    """点赞/收藏动作本体:挑出真正点得到的那个按钮 → 读图标 → 已激活则跳过 →
-    拟人点击 → 复核图标真的变了。
-
-    返回 ``{"status": "done"|"skipped"|"error", "reason"?}``(取证由 ``_icon_action`` 补)。
-
-    **读、点、复核三步必须锁定同一个元素**:整页有多份同名按钮(笔记详情是浮层,
-    身后信息流每张卡片也带一个),取"文档序第一个"会读残留浮层那份、点残留浮层那份,
-    而屏幕上显示的是另一份 —— 这正是 `_not_effective` 的成因(见 `_PICK_HITTABLE_JS`)。
-    """
+    """只点一次。必须同时收到对应动作的明确成功回执，并看到该图标稳定点亮。"""
     sel = _resolve_selector(page, selectors)
     if sel is None:
         return {"status": "error", "reason": f"{name}_button_not_found"}
 
-    picked = page.evaluate(_PICK_HITTABLE_JS, sel)
-    index = (picked or {}).get("index", -1)
-    if index is None or index < 0:
-        # 同名元素全被盖住/全在屏外:不知道点下去会命中谁,一次都不点
-        return {
-            "status": "error",
-            "reason": f"{name}_no_hittable_button: {(picked or {}).get('total')} 个同名元素"
-                      f"没一个能点到 {(picked or {}).get('skipped')}",
-        }
-    if (picked or {}).get("total", 1) > 1:
-        # 页面同时存在多份时留一句:它是判断"是不是又撞上浮层残留"的第一手线索
-        logger.info(
-            f"[matrix_interact] {name}: 整页 {picked['total']} 个同名元素,"
-            f"选中第 {index + 1} 个(其余 {picked.get('skipped')})"
+    def read(expected=None):
+        try:
+            url = page.url
+        except Exception:  # 导航期间页面可能已销毁，停止交互并让失败取证保留原因。
+            return None
+        if is_wall_url(url) or _direct_open_verdict(url) != "ok":
+            return None
+        return page.evaluate(
+            _PICK_HITTABLE_JS, [sel, api.note_id, publisher_user_id, expected_title, expected]
         )
 
-    href = picked.get("href")
-    if href and href.endswith(on_href):
-        return {"status": "skipped", "reason": f"已{name}"}
-    if not href or not href.endswith(off_href):
-        # 图标读不出来就不点:宁可不动,也不在状态未知时盲点(盲点可能取消已有互动)
-        return {"status": "error", "reason": f"{name}_icon_unreadable: {href!r}"}
-
+    picked = read()
+    if not picked or picked["index"] < 0:
+        return {"status": "error", "reason": f"{name}_no_hittable_button"}
     elements = page.query_selector_all(sel)
-    if index >= len(elements):
+    if picked["index"] >= len(elements):
         return {"status": "error", "reason": f"{name}_button_detached"}
-    human.click(elements[index], reason=f"{name}按钮")
+    button = elements[picked["index"]]
+    href = picked.get("href") or ""
+    if href.endswith(on_href):
+        page.wait_for_timeout(150)
+        state = read(button)
+        if state and (state.get("href") or "").endswith(on_href):
+            return {"status": "skipped", "reason": f"已{name}"}
+        return {"status": "error", "reason": f"{name}_button_changed"}
+    key = off_href[1:]
+    off_icons = ("#like", "#like_b") if key == "like" else (off_href,)
+    if not href.endswith(off_icons):
+        return {"status": "error", "reason": f"{name}_icon_unreadable"}
+    if api._page is not page:
+        return {"status": "error", "reason": f"{name}_listener_missing"}
 
+    point = (picked["x"], picked["y"])
+    human.hover(point, reason=f"核对{name}图标")
+    if read(button) != picked:
+        return {"status": "error", "reason": f"{name}_button_changed"}
+    seen = len(api.hits)
+    human.click(point, reason=f"{name}按钮")
+
+    # 页面先亮、后台再拒绝时会回滚。每次只读本次点击后的同动作回执。
     deadline = time.monotonic() + verify_timeout_s
+    confirmed = False
+    receipts = []
     while time.monotonic() < deadline:
-        time.sleep(0.5)
-        # 复核读**同一个下标**:换回 querySelector 就又回到读错那份的老路了
-        now_href = _read_icon_href_at(page, sel, index)
-        if now_href and now_href.endswith(on_href):
-            logger.info(f"[matrix_interact] ✓ {name}生效: {href} → {now_href}")
+        page.wait_for_timeout(150)
+        state = read(button)
+        if not state:
+            return {"status": "error", "reason": f"{name}_button_changed"}
+        receipts = [hit for hit in api.since(seen) if hit["action"] == key]
+        if not receipts:
+            continue
+        if not all(hit["status"] == 200 and hit.get("success") is True
+                   and type(hit.get("code")) is int and hit["code"] == 0 for hit in receipts):
+            return {"status": "error", "reason": f"{name}_receipt_rejected"}
+        active = (state.get("href") or "").endswith(on_href)
+        if confirmed and active:
             return {"status": "done"}
-    return {
-        "status": "error",
-        "reason": f"{name}_not_effective: 点击后图标未变为 {on_href}",
-    }
+        confirmed = active
+    reason = "not_effective" if receipts else "receipt_missing"
+    return {"status": "error", "reason": f"{name}_{reason}"}
 
 
 def _do_comment(page, human: SyncHumanActions, text: str) -> Dict[str, Any]:
@@ -895,21 +872,22 @@ def _run_actions(page, human, account_id: int, steps, actions: Dict[str, Any], a
     看起来像"明明有成功返回却判失败",反而把人带偏。
     """
     for i, (key, step) in enumerate(steps):
-        if i:
-            human.wait(1.5, 4.0, context="互动间隔")
-        seen = len(api.hits)  # 基线必须在动作**之前**取
+        seen = len(api.hits)
         try:
+            if i:
+                human.wait(1.5, 4.0, context="互动间隔")
             outcome = step()
         except Exception as exc:  # 单个动作异常不阻断其余动作
-            logger.warning(f"[matrix_interact] 账号{account_id} {key} 动作异常: {exc}")
+            logger.warning(f"[matrix_interact] 账号{account_id} {key} 动作异常: {type(exc).__name__}")
             # 异常路径同样留现场:抛异常时最需要知道页面当时是什么样(取证自带降级)
             outcome = _with_forensics(
-                page, {"status": "error", "reason": f"{key}_exception: {exc}"}
+                page, {"status": "error", "reason": f"{key}_exception: {type(exc).__name__}"}
             )
         if outcome.get("status") == "error" and isinstance(outcome.get("forensics"), dict):
-            # api_calls 为空**本身就是结论**:说明点击根本没发出请求,而不是服务端拒了。
-            # 所以哪怕没收到也要如实写上这个键,别因为"空的"就省掉。
-            outcome["forensics"]["api_calls"] = api.since(seen)
+            # 空列表只表示没有看到本动作的回执，不能据此断定请求未发出。
+            outcome["forensics"]["api_calls"] = [
+                hit for hit in api.since(seen) if hit["action"] == key
+            ]
         actions[key] = outcome
         logger.info(
             f"[matrix_interact] 账号{account_id} {key}: {outcome['status']}"
@@ -941,8 +919,7 @@ def interact_with_note(
             行为与改造前逐字一致。
 
     Returns:
-        ``{"note_url": str, "actions": {"like"/"collect": {...}}}``;两个动作**全部**
-        未成功(既无 done 也无 skipped)时额外带 ``"error"`` 键,让台账落 error 而非假 done。
+        分别返回点赞和收藏的状态。任一项未确认时带 error，另一项的结果照常保留。
 
     Raises:
         MatrixInteractError: 笔记定位/打开失败(此时一个动作都没做)。
@@ -953,17 +930,19 @@ def interact_with_note(
     )
     _browse_note(human)
 
-    # 挂接口监听:只在失败时把它收到的东西写进取证,成功路径不看它一眼。
-    # 必须在动作**之前**挂好——响应只能在回调里当场读,事后补挂什么都拿不到。
-    api = InteractionResponses()
+    # 历史笔记的标题可能已改。只有缺少目标 ID 时才依赖完整标题确认身份。
+    landing_id = urlsplit(note_url).path.rstrip("/").rsplit("/", 1)[-1]
+    api = InteractionResponses(note_id or landing_id)
     api.attach(page)
 
     actions: Dict[str, Dict[str, Any]] = {}
+    target = dict(api=api, publisher_user_id=publisher_user_id,
+                  expected_title="" if note_id else _norm(title))
     steps = (
         ("like", lambda: _icon_action(
-            page, human, "点赞", _LIKE_SELECTORS, "#like", "#liked")),
+            page, human, "点赞", _LIKE_SELECTORS, "#like", "#liked", **target)),
         ("collect", lambda: _icon_action(
-            page, human, "收藏", _COLLECT_SELECTORS, "#collect", "#collected")),
+            page, human, "收藏", _COLLECT_SELECTORS, "#collect", "#collected", **target)),
     )
     try:
         _run_actions(page, human, account_id, steps, actions, api)
@@ -971,22 +950,10 @@ def interact_with_note(
         api.detach()  # page 会被后续任务复用,监听留着会一直吃响应体
 
     result: Dict[str, Any] = {"note_url": note_url, "actions": actions}
-    # 成败判定:两个动作都不是 done/skipped 才算整体失败。
-    #
-    # 这里**故意不再有**"先剔除某些状态、剔空则不判失败"那一层。评论还在三件套里时,它
-    # 可以是 not_requested(没传文案 = 这次没要求做),必须先剔除、且剔空后不判失败,
-    # 否则空文案会把真失败顶成 done;而那个"剔空不判失败"的兜底本身就是老缺陷的形状——
-    # 一旦所有动作都可缺席,error 就永远落不下来。评论移走后 like/collect 由上面的循环
-    # **无条件各跑一次**(异常也被 except 兜成 error 写回 actions),actions 恒为 2 条、
-    # 恒无 not_requested,所以判据可以、也必须是直接对全部动作取 any:没有任何一个动作
-    # 成功 = 失败。将来若要再加"可缺席"的动作,不能退回旧写法,而应让缺席动作压根不进
-    # actions,判据保持不变。
-    if not any(a["status"] in ("done", "skipped") for a in actions.values()):
-        result["error"] = "点赞与收藏均失败"
-        # 把动作级取证顶到结果顶层:调用方(matrix_interact / interaction_backfill 服务层)
-        # 读的是这一层的 error,现场证据得跟它在一起,否则又变成"只有一句失败没有原因"。
-        # 这里**不重新抓一次**:每个失败动作在它失败的那一刻已经各抓过一份,当场那份比
-        # 事后补抓的更贴近真相,顶层直接复用第一份即可(也顺带避免同一页抓三遍撑大结果)。
+    failed = [name for key, name in (("like", "点赞"), ("collect", "收藏"))
+              if actions[key]["status"] not in ("done", "skipped")]
+    if failed:
+        result["error"] = "点赞与收藏均失败" if len(failed) == 2 else f"{failed[0]}未确认"
         forensics = next(
             (a["forensics"] for a in actions.values() if a.get("forensics")), None
         )

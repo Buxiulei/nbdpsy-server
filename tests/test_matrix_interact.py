@@ -3,8 +3,7 @@
 - 矩阵选号:全部 cookie_status='valid' 排除发布者本人(失效/未知 cookie 号不派);
 - 标题匹配定位:命中才点,匹配不到抛错放弃(**绝不默认取第一篇**);
 - 已赞/已藏跳过分支:图标读到 #liked / #collected 记 skipped 且一次都不点;
-- 成败判定:两个动作全失败必落 error(评论移走后 not_requested 状态一并取消,
-  判据改为直接对全部动作取 any——回归锁死"永远落不下 error"的老缺陷不复发);
+- 成败判定:两项分别确认，只有两项都到位才是完整成功。
 - 延时排期:payload 的 not_before 未到点则不派发(执行方不 sleep 等待);
 - matrix_interact 非幂等,不得进 _IDEMPOTENT_KINDS(重复执行会取消已点的赞)。
 
@@ -105,8 +104,11 @@ class _FakePage:
         # 用例只关心"图标读出来是什么",不该知道内部把"挑元素"和"读图标"拆成了两段 JS。
         # 故这里做适配:用例给一个 href 字符串,就当成"整页只有一份、可点、图标是它"。
         if js is browser_mi._PICK_HITTABLE_JS and not isinstance(got, dict):
-            return {"total": 1, "index": 0, "href": got, "skipped": []}
+            return {"index": 0, "href": got, "x": 50, "y": 40}
         return got
+
+    def wait_for_timeout(self, _ms):
+        pass
 
     def load_more(self) -> None:
         """滚动触发的懒加载(基类没有更多卡片,滚了也不变)。"""
@@ -376,6 +378,13 @@ def test_falls_back_to_title_when_note_id_absent():
 # ---------------- 已赞 / 已藏跳过分支 ----------------
 
 
+def _verified_icon_action(page, *args):
+    """图标单测使用一条模拟成功回执，回执归属和缺失由独立的浏览器测试覆盖。"""
+    api = Mock(_page=page, note_id="abc", hits=[])
+    api.since.return_value = [{"action": "like", "status": 200, "success": True, "code": 0}]
+    return browser_mi._icon_action(page, *args, api=api, publisher_user_id="u1")
+
+
 def test_like_skipped_when_already_liked():
     """图标是 #liked(不是看 class 里的 like-active)→ 记 skipped 且一次都不点。"""
     page = _FakePage(
@@ -384,7 +393,7 @@ def test_like_skipped_when_already_liked():
     )
     human = _FakeHuman()
 
-    result = browser_mi._icon_action(
+    result = _verified_icon_action(
         page, human, "点赞", browser_mi._LIKE_SELECTORS, "#like", "#liked"
     )
 
@@ -400,7 +409,7 @@ def test_collect_skipped_when_already_collected():
     )
     human = _FakeHuman()
 
-    result = browser_mi._icon_action(
+    result = _verified_icon_action(
         page, human, "收藏", browser_mi._COLLECT_SELECTORS, "#collect", "#collected"
     )
 
@@ -408,27 +417,55 @@ def test_collect_skipped_when_already_collected():
     assert human.clicks == []
 
 
-def test_like_clicks_and_verifies_icon_flip():
+@pytest.mark.parametrize("off_icon", ["#like", "#like_b", "/sprite.svg#like_b"])
+def test_like_clicks_and_verifies_icon_flip(off_icon):
     """未赞(#like)→ 拟人点击 → 复核图标变 #liked 才算 done。"""
     element = _FakeElement()
-    state = {"href": "#like"}
 
     def fake_evaluate(_js, _arg):
-        href = state["href"]
-        state["href"] = "#liked"  # 点击后下一次读到已赞
-        return href
+        return "#liked" if human.clicks else off_icon
 
     page = _FakePage(
         elements={".engage-bar .like-wrapper": element}, evaluate=fake_evaluate
     )
     human = _FakeHuman()
 
-    result = browser_mi._icon_action(
+    result = _verified_icon_action(
         page, human, "点赞", browser_mi._LIKE_SELECTORS, "#like", "#liked"
     )
 
     assert result["status"] == "done"
-    assert human.clicks == [element]
+    assert human.clicks == [(50, 40)]
+
+
+@pytest.mark.parametrize("code", [False, "0", None, 1])
+def test_icon_flip_alone_never_overrides_an_invalid_receipt(code):
+    human = _FakeHuman()
+    page = _FakePage(
+        elements={".engage-bar .like-wrapper": _FakeElement()},
+        evaluate=lambda js, arg: "#liked" if human.clicks else "#like_b",
+    )
+    api = Mock(_page=page, note_id="abc", hits=[])
+    api.since.return_value = [{"action": "like", "status": 200, "success": True, "code": code}]
+    result = browser_mi._icon_action(
+        page, human, "点赞", browser_mi._LIKE_SELECTORS, "#like", "#liked",
+        api=api, publisher_user_id="u1",
+    )
+    assert result["status"] == "error"
+    assert len(human.clicks) == 1
+
+
+def test_hover_changed_icon_is_not_clicked():
+    human = _FakeHuman()
+    page = _FakePage(
+        elements={".engage-bar .like-wrapper": _FakeElement()},
+        evaluate=lambda js, arg: "#liked" if human.hovers else "#like_b",
+    )
+    result = _verified_icon_action(
+        page, human, "点赞", browser_mi._LIKE_SELECTORS, "#like", "#liked"
+    )
+    assert result["status"] == "error"
+    assert not human.clicks
 
 
 def test_like_icon_unreadable_does_not_click():
@@ -439,7 +476,7 @@ def test_like_icon_unreadable_does_not_click():
     )
     human = _FakeHuman()
 
-    result = browser_mi._icon_action(
+    result = _verified_icon_action(
         page, human, "点赞", browser_mi._LIKE_SELECTORS, "#like", "#liked"
     )
 
@@ -479,12 +516,7 @@ def test_interact_has_no_comment_step(monkeypatch):
 
 
 def test_both_actions_failed_falls_to_error(monkeypatch):
-    """点赞收藏双双失败 → 必须落 error,绝不能显示 done。
-
-    回归老缺陷:旧判定先剔掉 not_requested 再要求"剔剩的非空"才判失败,一旦所有动作
-    都可缺席,error 就永远落不下来,错误上报被彻底架空。评论移走后两个动作无条件各跑
-    一次,判据直接对全部动作取 any,不存在可剔空的集合。
-    """
+    """两个动作均未完成时，保留两条失败明细。"""
     _patch_interact(monkeypatch, {"status": "error", "reason": "点不动"})
 
     result = browser_mi.interact_with_note(
@@ -516,23 +548,41 @@ def test_action_exception_still_counts_as_failure(monkeypatch):
     assert result.get("error") == "点赞与收藏均失败"
 
 
-def test_one_action_succeeds_is_not_error(monkeypatch):
-    """一个成功一个失败 → 不落 error(动作互不阻断,有成果就不算整体失败)。"""
-    calls = {"n": 0}
-
-    def _alternating(*a, **k):
-        calls["n"] += 1
-        return {"status": "done"} if calls["n"] == 1 else {"status": "error",
-                                                           "reason": "点不动"}
-
+@pytest.mark.parametrize("failed,other,label", [
+    ("like", "collect", "点赞"),
+    ("collect", "like", "收藏"),
+])
+def test_partial_result_preserves_the_verified_action(monkeypatch, failed, other, label):
+    """任一动作失败时，另一项已确认的结果仍然有效。"""
     _patch_interact(monkeypatch, {"status": "done"})
-    monkeypatch.setattr(browser_mi, "_icon_action", _alternating)
 
+    def verify(page, human, name, *_args, **_kwargs):
+        if name == label:
+            return {"status": "error", "reason": "点不动"}
+        return {"status": "done"}
+
+    monkeypatch.setattr(browser_mi, "_icon_action", verify)
     result = browser_mi.interact_with_note(
         _FakePage(), account_id=9, publisher_user_id="u1", title="标题"
     )
+    assert result["actions"][failed]["status"] == "error"
+    assert result["actions"][other]["status"] == "done"
+    assert label in result["error"]
 
-    assert "error" not in result
+
+def test_interruption_between_actions_keeps_like():
+    human = _FakeHuman()
+    human.wait = Mock(side_effect=RuntimeError("页面已关闭"))
+    actions = {}
+    collect = Mock()
+    browser_mi._run_actions(
+        _FakePage(), human, 1,
+        (("like", lambda: {"status": "done"}), ("collect", collect)),
+        actions, browser_mi.InteractionResponses("abc"),
+    )
+    assert actions["like"]["status"] == "done"
+    assert actions["collect"]["status"] == "error"
+    collect.assert_not_called()
 
 
 def test_already_liked_and_collected_counts_as_success(monkeypatch):
@@ -708,9 +758,6 @@ class _ForensicsPage(_FakePage):
         self.evaluated: list[str] = []
         super().__init__(elements={selector: _FakeElement()})
 
-    def _next_href(self):
-        return self._hrefs.pop(0) if len(self._hrefs) > 1 else self._hrefs[0]
-
     def evaluate(self, js, arg=None):
         self.evaluated.append(js)
         if js is browser_mi._FORENSICS_JS:
@@ -719,9 +766,8 @@ class _ForensicsPage(_FakePage):
             return dict(self._raw) if isinstance(self._raw, dict) else self._raw
         if js is browser_mi._PICK_HITTABLE_JS:
             # 默认单份、可命中:多份/被盖住的场景由 _AmbiguousPage 覆盖
-            return {"total": 1, "index": 0, "href": self._next_href(), "skipped": []}
-        if js is browser_mi._READ_ICON_HREF_AT_JS:
-            return self._next_href()
+            href = self._hrefs[0] if len(self.evaluated) < 3 else self._hrefs[-1]
+            return {"index": 0, "href": href, "x": 50, "y": 40}
         raise AssertionError(f"未预期的 evaluate: {js[:40]!r}")
 
     def forensics_calls(self) -> int:
@@ -755,15 +801,9 @@ class _AmbiguousPage(_FakePage):
             if self._hittable < 0:
                 return {"total": self._total, "index": -1, "href": None,
                         "skipped": [[i, "covered"] for i in range(self._total)]}
-            return {"total": self._total, "index": self._hittable,
-                    "href": self._hrefs[self._hittable],
-                    "skipped": [[i, "covered"] for i in range(self._hittable)]}
-        if js is browser_mi._READ_ICON_HREF_AT_JS:
-            _sel, index = arg
-            # 点过的那一份才翻转;没点的保持原状
-            if self.clicked_index == index:
-                return "#liked"
-            return self._hrefs[index]
+            index = self._hittable
+            href = "#liked" if self.clicked_index == index else self._hrefs[index]
+            return {"index": index, "href": href, "x": 50 + 100 * index, "y": 40}
         if js is browser_mi._FORENSICS_JS:
             return {"url": "u", "title": "t", "body": "", "engage_bar": True,
                     "wrappers": [], "like": {"present": True},
@@ -779,12 +819,11 @@ class _RecordingHuman(_FakeHuman):
 
     def click(self, target, **kw):
         super().click(target, **kw)
-        if target in getattr(self._page, "elements", []):
-            self._page.clicked_index = self._page.elements.index(target)
+        self._page.clicked_index = (target[0] - 50) // 100
 
 
 def _like_on(page) -> dict:
-    return browser_mi._icon_action(
+    return _verified_icon_action(
         page, _RecordingHuman(page), "点赞", browser_mi._LIKE_SELECTORS,
         "#like", "#liked",
     )
@@ -828,7 +867,7 @@ def test_refuses_to_click_when_nothing_is_hittable():
     page = _AmbiguousPage(total=4, hittable=-1)
     human = _RecordingHuman(page)
 
-    result = browser_mi._icon_action(
+    result = _verified_icon_action(
         page, human, "点赞", browser_mi._LIKE_SELECTORS, "#like", "#liked"
     )
 
@@ -839,7 +878,7 @@ def test_refuses_to_click_when_nothing_is_hittable():
 
 
 def _like(page) -> dict:
-    return browser_mi._icon_action(
+    return _verified_icon_action(
         page, _FakeHuman(), "点赞", browser_mi._LIKE_SELECTORS, "#like", "#liked"
     )
 
@@ -1601,8 +1640,8 @@ async def test_legacy_payload_with_appended_notes_runs_both(no_browser):
     assert len(_FakeSyncClient.instances) == 1
 
 
-async def test_partial_failure_is_not_a_round_failure(no_browser):
-    """一篇失败不拖垮整轮:失败计数如实报,但任务不落 error(其余篇是真做成了的)。"""
+async def test_partial_failure_marks_round_incomplete(no_browser):
+    """一篇失败不丢另一篇的成功记录，整轮给出部分完成提示。"""
     _calls, _sleeps, script = no_browser
     script["标题0"] = "locate_failed"
     payload = {"notes": [_note("标题0"), _note("标题1")]}
@@ -1610,7 +1649,8 @@ async def test_partial_failure_is_not_a_round_failure(no_browser):
     result = await svc.execute(2, payload)
 
     assert result["failed"] == 1 and result["liked"] == 1
-    assert "error" not in result
+    assert result["complete"] == 1 and "部分完成" in result["error"]
+    assert result["notes"][1]["actions"]["collect"]["status"] == "done"
 
 
 # ---------------- 台账纪律:延时排期 + 非幂等 ----------------
@@ -1679,8 +1719,9 @@ def test_account_worker_resolves_matrix_interact_execute():
 
 
 class _Resp:
-    def __init__(self, url, status=200, body=None, boom=False):
+    def __init__(self, url, status=200, body=None, boom=False, method="POST", note="abc"):
         self.url = url
+        self.request = Mock(method=method, post_data_json={"note_oid": note, "note_id": note})
         self.status = status
         self._body = body
         self._boom = boom
@@ -1691,11 +1732,24 @@ class _Resp:
         return self._body
 
 
+@pytest.mark.parametrize("url,method,note", [
+    ("https://edith.xiaohongshu.com/api/sns/web/v1/note/like", "GET", "abc"),
+    ("https://edith.xiaohongshu.com/api/sns/web/v1/note/like", "POST", "other"),
+    ("https://edith.xiaohongshu.com/api/sns/web/v1/note/dislike", "POST", "abc"),
+    ("https://edith.xiaohongshu.com/api/sns/web/v1/note/uncollect", "POST", "abc"),
+    ("https://elsewhere.example/api/sns/web/v1/note/like", "POST", "abc"),
+])
+def test_unrelated_receipt_cannot_verify_an_action(url, method, note):
+    api = browser_mi.InteractionResponses("abc")
+    api.handle(_Resp(url, body={"success": True, "code": 0}, method=method, note=note))
+    assert api.hits == []
+
+
 def test_collector_keeps_only_like_collect_calls():
     """只收点赞/收藏相关的,别的接口一律不进取证(免得糊一堆无关噪音)。"""
-    api = browser_mi.InteractionResponses()
+    api = browser_mi.InteractionResponses("abc")
 
-    api.handle(_Resp("https://edith.xiaohongshu.com/api/sns/web/v1/note/like",
+    api.handle(_Resp("https://edith.xiaohongshu.com/api/sns/web/v1/note/like?token=secret",
                      body={"success": True, "code": 0}))
     api.handle(_Resp("https://edith.xiaohongshu.com/api/sns/web/v1/note/collect",
                      body={"success": False, "code": 300012, "msg": "操作过于频繁"}))
@@ -1703,6 +1757,7 @@ def test_collector_keeps_only_like_collect_calls():
     api.handle(_Resp("https://www.xiaohongshu.com/static/app.js"))        # 无关
 
     assert len(api.hits) == 2
+    assert "secret" not in str(api.hits)
     assert api.hits[0]["success"] is True
     # 服务端拒绝的形态:HTTP 200 但 success=false + 错误码 —— 这正是要抓的那一种
     assert api.hits[1]["success"] is False
@@ -1712,9 +1767,9 @@ def test_collector_keeps_only_like_collect_calls():
 
 def test_collector_survives_unreadable_body():
     """响应体读不出来只标记一下,**绝不抛异常** —— 监听器抛错会打断页面事件派发。"""
-    api = browser_mi.InteractionResponses()
+    api = browser_mi.InteractionResponses("abc")
 
-    api.handle(_Resp("https://x/api/sns/web/v1/note/like", boom=True))
+    api.handle(_Resp("https://edith.xiaohongshu.com/api/sns/web/v1/note/like", boom=True))
 
     assert api.hits[0]["body_unreadable"] is True
     assert api.hits[0]["status"] == 200
@@ -1722,10 +1777,10 @@ def test_collector_survives_unreadable_body():
 
 def test_since_slices_per_action():
     """按动作切片:收藏失败时不该把点赞那次的响应算进来(否则像'有成功返回却判失败')。"""
-    api = browser_mi.InteractionResponses()
-    api.handle(_Resp("https://x/api/sns/web/v1/note/like", body={"success": True}))
+    api = browser_mi.InteractionResponses("abc")
+    api.handle(_Resp("https://edith.xiaohongshu.com/api/sns/web/v1/note/like", body={"success": True}))
     seen = len(api.hits)
-    api.handle(_Resp("https://x/api/sns/web/v1/note/collect", body={"success": False}))
+    api.handle(_Resp("https://edith.xiaohongshu.com/api/sns/web/v1/note/collect", body={"success": False}))
 
     only_collect = api.since(seen)
 
@@ -1733,15 +1788,30 @@ def test_since_slices_per_action():
     assert "collect" in only_collect[0]["url"]
 
 
+def test_late_like_receipt_is_not_evidence_for_collect():
+    api = browser_mi.InteractionResponses("abc")
+    actions = {}
+
+    def fail_collect():
+        api.handle(_Resp("https://edith.xiaohongshu.com/api/sns/web/v1/note/like",
+                         body={"success": True, "code": 0}))
+        return {"status": "error", "forensics": {}}
+
+    browser_mi._run_actions(_FakePage(), _FakeHuman(), 1, (("collect", fail_collect),),
+                            actions, api)
+    assert len(api.hits) == 1
+    assert actions["collect"]["forensics"]["api_calls"] == []
+
+
 def test_failed_action_carries_api_calls_even_when_empty():
-    """失败时 api_calls 必须在,**空列表本身就是结论**:点击根本没发出请求。"""
+    """空列表只表示没有观察到可归属当前动作的回执。"""
     page = _ForensicsPage(icon_hrefs=[None])
     actions = {}
-    api = browser_mi.InteractionResponses()
+    api = browser_mi.InteractionResponses("abc")
 
     browser_mi._run_actions(
         page, _FakeHuman(), 1,
-        (("like", lambda: browser_mi._icon_action(
+        (("like", lambda: _verified_icon_action(
             page, _FakeHuman(), "点赞", browser_mi._LIKE_SELECTORS, "#like", "#liked")),),
         actions, api,
     )

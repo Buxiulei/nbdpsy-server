@@ -66,6 +66,7 @@ from app.models.published_note import PublishedNote
 from app.models.xhs_account import XhsAccount
 from app.services import browser_jobs_repo, risk_events
 from app.services.cookie_check import load_account_cookies
+from app.services.interaction_results import action_status, summarize_actions
 
 # browser_jobs 的 kind(登记 / 派发 / 轮询三处同名)
 JOB_KIND = "interaction_backfill"
@@ -973,8 +974,8 @@ async def execute(account_id: int, payload: dict) -> dict:
 
     ``account_id`` 是**互动方**(actor),与台账行的 account_id 一致。
 
-    成功返回 ``{"picked","liked","collected","skipped","failed","notes"}``;账号无 cookie /
-    浏览器起不来 / 撞墙中止 → 带 ``"error"`` 键(台账落 error),**绝不抛出**。
+    返回 ``{"picked","handled","liked","collected","complete","failed","action_counts","notes"}``。
+    账号无 cookie、浏览器启动失败、撞墙中止或有动作未确认时带 ``"error"`` 键。
 
     撞墙时:已完成的部分照常记账不回滚,actor 置 ``cookie_status='restricted'`` 并落
     ``risk_events``,本轮剩余篇目一篇都不再碰。
@@ -1013,7 +1014,7 @@ async def execute(account_id: int, payload: dict) -> dict:
             await _handle_wall(account_id, wall)
             stats["error"] = (
                 f"撞风控墙({wall.get('wall_type')})已中止本轮:已完成 "
-                f"{stats['handled']}/{stats['picked']} 篇,账号已置 restricted 并落 "
+                f"{stats['complete']}/{stats['picked']} 篇,账号已置 restricted 并落 "
                 f"risk_events;**不要立刻重试**,先按墙的类型处置(scan_qr=人工扫码,"
                 f"rate_limit=晾置别再碰)"
             )
@@ -1026,7 +1027,7 @@ async def execute(account_id: int, payload: dict) -> dict:
 
 
 def _empty_result() -> dict:
-    return {"picked": 0, "handled": 0, "liked": 0, "collected": 0, "failed": 0, "notes": []}
+    return _summarize([], {})
 
 
 def _entry_forensics(entry: dict) -> Optional[dict]:
@@ -1049,25 +1050,14 @@ def _entry_forensics(entry: dict) -> Optional[dict]:
 def _summarize(targets: list[dict], outcome: dict) -> dict:
     """把逐篇结果汇总成对外计数(done 与 skipped 都算"到位",两者平台状态相同)。"""
     results = outcome.get("results") or []
-    liked = sum(
-        1 for r in results
-        if (r.get("actions") or {}).get("like", {}).get("status") in _COMPLETE_STATUSES
-    )
-    collected = sum(
-        1 for r in results
-        if (r.get("actions") or {}).get("collect", {}).get("status") in _COMPLETE_STATUSES
-    )
     return {
         "picked": len(targets),
-        "handled": len(results),
-        "liked": liked,
-        "collected": collected,
-        "failed": sum(1 for r in results if r.get("error")),
+        **summarize_actions(results),
         "notes": [
             {
                 "note_id": r["note_id"],
-                "like": (r.get("actions") or {}).get("like", {}).get("status"),
-                "collect": (r.get("actions") or {}).get("collect", {}).get("status"),
+                "like": action_status(r, "like"),
+                "collect": action_status(r, "collect"),
                 "error": r.get("error"),
                 "forensics": _entry_forensics(r),
             }
@@ -1090,8 +1080,7 @@ def _interact_sync(account_id: int, cookies: list[dict], targets: list[dict]) ->
       刻意**不用** ``human.wait`` —— 它带疲劳系数(最高 ×2)与 ±15% 抖动,240s 会被放大到
       ~550s,既超出设计给的区间,也能把单轮预算直接顶穿;
     - **撞墙即停**:每篇之后(以及定位失败时)看一眼 ``page.url``,是验证墙就立刻 break,
-      剩余篇目一篇都不碰。撞墙那一篇**不记账** —— 它压根没被真正处理,记成 error 只会
-      让它白白进冷却期。
+      剩余篇目一篇都不碰。动作前中止不记账，若已有分项结果则保留。
 
     headed 真屏沿用 SyncClient 默认(``headless=False``);互动要点真实卡片与按钮,
     **不 block_images**(缺封面会影响卡片布局与坐标,与 matrix_interact 一致)。
@@ -1122,9 +1111,11 @@ def _interact_sync(account_id: int, cookies: list[dict], targets: list[dict]) ->
                 time.sleep(gap)
             entry, wall = _interact_one(page, account_id, target)
             if wall is not None:
+                if entry.get("actions"):
+                    results.append(entry)
                 logger.warning(
                     f"[interaction_backfill] 账号{account_id} 撞墙,立刻中止本轮"
-                    f"(已完成 {len(results)} 篇)"
+                    f"(已处理 {len(results)} 篇)"
                 )
                 break
             results.append(entry)
@@ -1136,7 +1127,7 @@ def _interact_sync(account_id: int, cookies: list[dict], targets: list[dict]) ->
 def _interact_one(page, account_id: int, target: dict) -> tuple[dict, Optional[dict]]:
     """处理一篇:互动 → 查墙。返回 ``(这篇的结果, 撞墙取证或 None)``。
 
-    撞墙时结果不参与记账(调用方直接丢弃):那一篇没被真正处理。
+    撞墙时由调用方中止本轮，已有的分项结果仍会记账。
     """
     entry: dict[str, Any] = {
         "note_id": target["note_id"],
@@ -1262,7 +1253,7 @@ async def _record_outcome(actor_account_id: int, results: list[dict]) -> None:
                         status = "error"
                         detail = result.get("error") or "note_not_opened"
                     else:
-                        status = outcome.get("status") or "error"
+                        status = action_status(result, action)
                         detail = _detail_with_forensics(
                             outcome.get("reason"), outcome.get("forensics")
                         )

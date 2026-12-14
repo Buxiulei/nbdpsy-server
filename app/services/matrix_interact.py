@@ -61,6 +61,7 @@ from app.core.db import get_session
 from app.models.xhs_account import XhsAccount
 from app.services import browser_jobs_repo, risk_events
 from app.services.cookie_check import load_account_cookies
+from app.services.interaction_results import summarize_actions
 
 # browser_jobs 的 kind(登记 / 派发 / 轮询 / 风控留痕四处同名)
 JOB_KIND = "matrix_interact"
@@ -85,11 +86,6 @@ ROUND_BUDGET_SECONDS = 1200
 # 了(状态守卫拦下)。换下一条 queued 再试,三次还没成就新建 —— 同号同时被领走三条
 # queued 的概率约等于零,再多试只是把登记路径拖长(它跑在发布终态之后,不该慢)。
 _MERGE_ATTEMPTS = 3
-
-# 记账/汇总用的两个动作与"算到位"的状态(与 interaction_backfill 同口径)
-ACTIONS = ("like", "collect")
-_COMPLETE_STATUSES = ("done", "skipped")
-
 
 # ---------------- 发布成功钩子(登记 / 合并延时任务)----------------
 
@@ -295,8 +291,8 @@ async def execute(account_id: int, payload: dict) -> dict:
     """执行一轮矩阵互动(契约函数,不碰 browser_jobs 台账)。
 
     payload: ``{"notes": [{"publisher_user_id","title",…}, …]}``(兼容旧的单篇形态)。
-    返回 ``{"picked","handled","liked","collected","failed","remaining","notes",
-    "carry_over_job_id"}``;撞墙 / 浏览器起不来 / 整轮全失败 → 附 ``"error"`` 键(台账落
+    返回 ``{"picked","handled","liked","collected","complete","failed","action_counts",
+    "remaining","notes","carry_over_job_id"}``。撞墙、浏览器启动失败或有动作未确认时附 ``"error"`` 键(台账落
     error),**绝不抛出**。
 
     撞墙时:已完成的部分照常报不回滚,账号置 ``cookie_status='restricted'`` 并落
@@ -326,17 +322,12 @@ async def execute(account_id: int, payload: dict) -> dict:
             await _handle_wall(account_id, wall)
             result["error"] = (
                 f"撞风控墙({wall.get('wall_type')})已中止本轮:已完成 "
-                f"{result['handled']}/{result['picked']} 篇,账号已置 restricted 并落 "
+                f"{result['complete']}/{result['picked']} 篇,账号已置 restricted 并落 "
                 f"risk_events;**不要立刻重试**,先按墙的类型处置(scan_qr=人工扫码,"
                 f"rate_limit=晾置别再碰)"
             )
         elif outcome.get("error"):
             result["error"] = outcome["error"]
-        elif result["handled"] and result["failed"] == result["handled"]:
-            # 做了几篇、篇篇都失败 = 这一轮没起到任何作用,必须落 error 被看见
-            # (老的单篇形态本来就是这个语义:一篇失败整条任务就是 error)
-            first = next((n["error"] for n in result["notes"] if n.get("error")), "")
-            result["error"] = f"本轮 {result['handled']} 篇全部失败:{first}"
         # 没轮到的(超单轮上限的 + 预算用尽剩下的)排进下一轮,一篇都不丢
         if result["remaining"] and not wall and not outcome.get("error"):
             result["carry_over_job_id"] = await _carry_over(
@@ -357,16 +348,7 @@ def _summarize(targets: list[dict], over_cap: list[dict], outcome: dict) -> dict
     results = outcome.get("results") or []
     return {
         "picked": len(targets),
-        "handled": len(results),
-        "liked": sum(
-            1 for r in results
-            if (r.get("actions") or {}).get("like", {}).get("status") in _COMPLETE_STATUSES
-        ),
-        "collected": sum(
-            1 for r in results
-            if (r.get("actions") or {}).get("collect", {}).get("status") in _COMPLETE_STATUSES
-        ),
-        "failed": sum(1 for r in results if r.get("error")),
+        **summarize_actions(results),
         "remaining": targets[len(results):] + over_cap,
         "notes": results,
         "carry_over_job_id": None,
@@ -440,10 +422,12 @@ def _interact_sync(account_id: int, cookies: list[dict], targets: list[dict]) ->
                 time.sleep(gap)
             entry, wall = _interact_one(page, account_id, target)
             if wall is not None:
-                # 撞墙那一篇**不算做过**:它压根没被真正处理,记进结果只会误导下一轮
+                # 动作前中止不计入已处理。已有分项结果时保留它们，绝不继续操作。
+                if entry.get("actions"):
+                    results.append(entry)
                 logger.warning(
                     f"[matrix_interact] 账号{account_id} 撞墙,立刻中止本轮"
-                    f"(已完成 {len(results)} 篇)"
+                    f"(已处理 {len(results)} 篇)"
                 )
                 break
             results.append(entry)

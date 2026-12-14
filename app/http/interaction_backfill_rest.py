@@ -96,15 +96,18 @@ MANIFEST_ENTRIES = [
         "queue": QUEUE_MANIFEST_NOTE,
         "summary": "轮询互动补量结果",
         "admin_only": False, "params": {"job_id": "path,str"},
-        "returns": "{status, picked?, handled?, liked?, collected?, failed?, notes?, "
-                   "reason?}",
+        "returns": "{status, picked?, handled?, complete?, failed?, liked?, collected?, "
+                   "action_counts?, notes?, reason?}",
         "errors": "403=无该互动方账号的授权;404=job_id 不存在",
-        "notes": "status 五态:queued / running / done(附计数)/ error(附 reason)/ "
+        "notes": "status 五态:queued / running / done / error(附 reason 和已处理结果)/ "
                  "**unknown(执行进程中断,做到哪一篇未知)**。"
-                 "done 的计数含义:picked=本轮挑了几篇;handled=实际处理了几篇"
+                 "picked=本轮挑了几篇;handled=实际处理了几篇"
                  "(预算用尽会少于 picked,剩下的留给下一轮);liked / collected=几篇的赞/藏"
                  "**到位**了(含平台上本来就已点过的 skipped——重复点等于取消,那不是失败);"
-                 "failed=几篇没成;notes=[{note_id, like, collect, error}] 逐篇明细。"
+                 "complete=两项都到位的篇数，failed=至少一项未确认的篇数。"
+                 "action_counts 逐项统计 like 和 collect 的 done(新增)、skipped(已有)、"
+                 "error(未确认)。notes 逐篇列 note_id、like、collect。"
+                 "即使只有一项未确认，本轮也会报 error，已到位的操作不应重做。"
                  "picked=0 且带 reason 属正常终态:该号今天配额用完了、或没有可补的笔记了。"
                  "⚠️ error 里出现「撞风控墙」= 本轮被中止且该号已置 cookie_status=restricted "
                  "并落 risk_events:**不要重试**,先按墙的类型处置(scan_qr=拿手机小红书 App "
@@ -180,9 +183,20 @@ async def start_interaction_backfill_endpoint(
 
 @router.get("/api/interaction-backfills/{job_id}")
 async def get_interaction_backfill_endpoint(job_id: str) -> dict:
-    """轮询补量结果:queued / running / done(附计数与逐篇明细)/ error / unknown。"""
+    """轮询补量结果，部分完成时也要展示已处理的逐项结果。"""
     row = await load_job(job_id, interaction_backfill.JOB_KIND, "job_id")
     view = await base_view(row)
     if row["status"] == "done":
         view.update(row.get("result") or {})
+    elif view["status"] == "error":
+        # 只带出核验结果。保留公共层的 reason，不把失败现场的 URL 和页面内容带出。
+        result = row.get("result") or {}
+        for key in ("picked", "handled", "complete", "failed", "liked", "collected", "action_counts"):
+            if key in result:
+                view[key] = result[key]
+        if "notes" in result:
+            view["notes"] = [
+                {key: note.get(key) for key in ("note_id", "like", "collect")}
+                for note in result["notes"]
+            ]
     return view
