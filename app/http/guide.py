@@ -228,13 +228,14 @@ CAPABILITY_GROUPS = [
     {
         "key": "ops",
         "title": "运维与权限",
-        "summary": "[管理员] 运营者账号增删改、apikey 轮转、小红书账号操作权授予与回收。",
+        "summary": "[管理员] 运营者账号增删改、apikey 轮转、小红书账号操作权授予与回收、AI 用量明细查询。",
         "paths": [
             "/api/operators",
             "/api/operators/{operator_id}",
             "/api/operators/{operator_id}/rotate-apikey",
             "/api/operators/{operator_id}/grants",
             "/api/operators/{operator_id}/grants/{xhs_account_id}",
+            "/api/admin/ai-usage",
         ],
     },
 ]
@@ -264,6 +265,16 @@ CHANGELOG_KINDS = frozenset({"feature", "fix", "breaking", "deprecation"})
 CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 
 CHANGELOG_ENTRIES = [
+    {
+        "date": "2026-12-14",
+        "title": "管理员可按游标增量查询 AI 用量明细",
+        "kind": "feature",
+        "endpoints": ["/api/admin/ai-usage"],
+        "summary": "仅管理员可调用 GET /api/admin/ai-usage。首次传 after_id=0，后续用返回的 "
+                   "next_after_id 作为 after_id。按 id 升序返回成功和失败的调用记录，"
+                   "每页默认 500 条，limit 可设为 1 到 1000。token 字段为 null 表示上游未提供用量，"
+                   "不能据此或仅凭调用失败判定是否计费。",
+    },
     {
         "date": "2026-08-23",
         "title": "素脸自动降级:确认素脸的视频笔记会被自动排队转仅自己可见",
