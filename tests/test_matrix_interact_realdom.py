@@ -22,7 +22,15 @@ HTML = """
 </style>
 <body class="MODE" data-clicks="[]">
   <div id="noteContainer" class="note-container">
-    <div class="author-wrapper"><a href="/user/profile/author">作者</a></div>
+    <div class="author">
+      <div class="author-wrapper"><a href="/user/profile/author">作者</a></div>
+    </div>
+    <div class="interaction-container">
+      <div class="author-container">
+        <div class="author-wrapper"><a href="/user/profile/author">作者</a></div>
+      </div>
+      <!-- comments -->
+    </div>
     <div id="detail-title">测试笔记</div>
     <div class="engage-bar">
       <button class="like-wrapper like-active" data-action="like">
@@ -93,11 +101,18 @@ def run(browser, monkeypatch):
             html = html.replace("</span>", '<svg><rect width="26" height="26"/></svg></span>')
         elif mode == "conflict":
             html = html.replace('xlink:href="#like"', 'xlink:href="#liked"')
-        elif mode == "wrong-author":
+        elif mode in ("wrong-author", "commenter-only"):
             html = html.replace("/profile/author", "/profile/someone-else")
         elif mode == "feed-only":
             html = (html[:html.index('<div class="engage-bar">')] + "</div>"
                     + html[html.index('<div class="like-wrapper"'):])
+        if mode in ("commenter-only", "other-commenter"):
+            commenter = "author" if mode == "commenter-only" else "other"
+            html = html.replace("<!-- comments -->", f"""
+              <div class="comment-item"><div class="author-wrapper">
+                <div class="author"><a href="/user/profile/{commenter}">评论者</a></div>
+              </div></div>
+            """)
 
         def intercept(route):
             req = route.request
@@ -122,6 +137,14 @@ def run(browser, monkeypatch):
 
     yield start
     context.close()
+
+
+@pytest.mark.parametrize("mode", ["other-commenter", "commenter-only"])
+def test_commenter_neither_blocks_nor_proves_note_ownership(run, mode):
+    if mode == "commenter-only":
+        assert run(mode)() == (("error", "error"), [])
+    else:
+        assert run(mode)() == (("done", "done"), [["like", True, True], ["collect", True, True]])
 
 
 @pytest.mark.parametrize("mode,icon", [

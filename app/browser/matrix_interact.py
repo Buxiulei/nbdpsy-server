@@ -101,7 +101,11 @@ _PICK_HITTABLE_JS = r"""
         const lottie = el.matches('.like-wrapper') && el.querySelector(':scope > .like-lottie');
         if (hit !== el && !svg.contains(hit) && !(lottie && lottie.contains(hit))) continue;
         if (icons.length !== 1) return null;
-        const links = [...note.querySelectorAll('.author-wrapper a[href*="/user/profile/"]')];
+        const links = [...note.querySelectorAll(
+            ':scope > .author > .author-wrapper a[href*="/user/profile/"],' +
+            ':scope > .interaction-container > .author-container > .author-wrapper a[href*="/user/profile/"],' +
+            ':scope > .author-wrapper a[href*="/user/profile/"]'
+        )];
         if (!links.length || links.some(a => a.origin !== location.origin ||
             a.pathname !== '/user/profile/' + author)) return null;
         const heading = note.querySelector('#detail-title')?.textContent?.trim().replace(/\s+/g, ' ');
