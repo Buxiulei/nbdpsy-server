@@ -338,7 +338,7 @@ def test_aspect_ratio_reaches_provider(tmp_path, monkeypatch):
     seen: dict = {}
 
     class FakeProvider:
-        def __init__(self, save_dir=None):
+        def __init__(self, save_dir=None, job_id=None):
             pass
 
         async def generate_batch(self, prompts, *, anchor_path=None,

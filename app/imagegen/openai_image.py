@@ -21,6 +21,7 @@ from loguru import logger
 
 from app.core.config import settings
 from app.imagegen.image_gate import image_slot
+from app.services import ai_usage
 
 # 宽高比 → gpt-image size 映射(gpt-image-2 仅支持三种尺寸)。
 ASPECT_RATIO_TO_OPENAI_SIZE = {
@@ -326,10 +327,22 @@ def _log_usage(response: Any, *, kind: str, index: int) -> None:
         logger.debug(f"[openai_image] usage 记录失败(忽略): {exc}")
 
 
+def _usage_error_code(exc: Exception) -> str:
+    """用量台账只记录失败分类，避免写入上游异常中的提示词或凭据。"""
+    if _is_moderation_error(exc):
+        return "moderation_blocked"
+    if _is_rate_limit_error(exc):
+        return "rate_limited"
+    if _is_timeout_error(exc):
+        return "timeout"
+    return "upstream_error"
+
+
 class OpenAIImageProvider:
     """gpt-image-2 文生图 provider;``save_dir`` 由调用方传入(job 专属目录)。"""
 
-    def __init__(self, save_dir: str):
+    def __init__(self, save_dir: str, job_id: Optional[str] = None):
+        self.job_id = job_id
         self.save_dir = Path(save_dir)
         self.save_dir.mkdir(parents=True, exist_ok=True)
         self._client = None
@@ -399,20 +412,25 @@ class OpenAIImageProvider:
         if not client:
             return ImageGenResult(success=False, error="openai_image_client_unavailable")
         size = ASPECT_RATIO_TO_OPENAI_SIZE.get(aspect_ratio, "1024x1024")
+        call_meta = ai_usage.ImageCallMeta(
+            request_kind="generate", model=settings.OPENAI_IMAGE_MODEL,
+            image_size=size, image_quality=settings.OPENAI_IMAGE_QUALITY, job_id=self.job_id,
+        )
         counter = _Attempts()
         try:
             response = await _call_with_backoff(
                 lambda: client.images.generate(
-                    model=settings.OPENAI_IMAGE_MODEL,
+                    model=call_meta.model,
                     prompt=prompt,
                     size=size,
-                    quality=settings.OPENAI_IMAGE_QUALITY,
+                    quality=call_meta.image_quality,
                     n=1,
                 ),
                 tag="generate",
                 counter=counter,
             )
         except Exception as exc:  # noqa: BLE001
+            await ai_usage.record_image_call(call_meta, error_code=_usage_error_code(exc))
             # 错误分层:安全审查拦截是"prompt 本身有问题"的业务信号;其余是系统级失败。
             # 失败结果同样带尝试次数——调用方要据此判断"慢/抖动是不是常态"。
             meta = {"upstream_attempts": counter.n}
@@ -423,6 +441,7 @@ class OpenAIImageProvider:
             logger.error(f"[openai_image] 生成失败(尝试 {counter.n} 次): {exc}")
             return ImageGenResult(
                 success=False, error=f"openai_image_call_failed: {exc}", metadata=meta)
+        await ai_usage.record_image_call(call_meta, response=response)
         _log_usage(response, kind="generate", index=0)
         if not response.data:
             return ImageGenResult(success=False, error="empty_response",
@@ -521,21 +540,26 @@ class OpenAIImageProvider:
         async def _edit_one(i: int) -> ImageGenResult:
             """第 i 张 edit;失败就地转成失败结果返回,保证该下标位不塌陷。"""
             async with sem:
+                call_meta = ai_usage.ImageCallMeta(
+                    request_kind="edit", model=settings.OPENAI_IMAGE_MODEL,
+                    image_size=size, image_quality=settings.OPENAI_IMAGE_QUALITY, job_id=self.job_id,
+                )
                 counter = _Attempts()
                 try:
                     response = await _call_with_backoff(
                         lambda: client.images.edit(
-                            model=settings.OPENAI_IMAGE_MODEL,
+                            model=call_meta.model,
                             image=anchor_file,
                             prompt=prompts[i],
                             size=size,
-                            quality=settings.OPENAI_IMAGE_QUALITY,
+                            quality=call_meta.image_quality,
                             n=1,
                         ),
                         tag=f"edit[{i}]",
                         counter=counter,
                     )
                 except Exception as exc:  # noqa: BLE001
+                    await ai_usage.record_image_call(call_meta, error_code=_usage_error_code(exc))
                     meta = {"upstream_attempts": counter.n}
                     if _is_moderation_error(exc):
                         logger.warning(f"[openai_image] edit 内容审查拦截[{i}]: {exc}")
@@ -544,6 +568,7 @@ class OpenAIImageProvider:
                     logger.error(f"[openai_image] edit 失败[{i}](尝试 {counter.n} 次): {exc}")
                     return ImageGenResult(
                         success=False, error=f"openai_image_edit_failed: {exc}", metadata=meta)
+                await ai_usage.record_image_call(call_meta, response=response)
                 _log_usage(response, kind="edit", index=i)
                 if not response.data:
                     return ImageGenResult(success=False, error="empty_response",

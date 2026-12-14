@@ -8,6 +8,7 @@ ALL_MANIFEST_ENTRIES 拼其 MANIFEST_ENTRIES(/api/* 之外的路由如 downloads
 from app.http import (
     accounts_rest,
     admin_rest,
+    ai_usage_rest,
     audience_rest,
     cookies_import,
     content_archive_rest,
@@ -48,6 +49,7 @@ ALL_ROUTERS = [
     error_codes_rest.router,
     accounts_rest.router,
     admin_rest.router,
+    ai_usage_rest.router,
     cookies_import.router,
     content_archive_rest.router,
     cookies_rest.router,
@@ -84,6 +86,7 @@ ALL_MANIFEST_ENTRIES = [
     *error_codes_rest.MANIFEST_ENTRIES,
     *accounts_rest.MANIFEST_ENTRIES,
     *admin_rest.MANIFEST_ENTRIES,
+    *ai_usage_rest.MANIFEST_ENTRIES,
     *cookies_import.MANIFEST_ENTRIES,
     *content_archive_rest.MANIFEST_ENTRIES,
     *cookies_rest.MANIFEST_ENTRIES,
