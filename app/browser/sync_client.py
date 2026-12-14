@@ -153,6 +153,8 @@ class PublishResult:
     # 服务端**实际应用**了什么(话题逐个成败 + 三组件逐项结果)。回显给调用方:
     # "参数被静默丢弃"这类问题没有回显就只能事后人工抽查(2026-08-03 运营为此白删一篇)。
     applied: Optional[Dict[str, Any]] = None
+    # 已尝试提交但无法确认平台是否收稿，禁止自动重发。
+    submission_uncertain: bool = False
 
 
 # 封面步异常原文的硬上限:playwright TimeoutError 自带几 KB call log,而这段要内插进
@@ -979,12 +981,13 @@ class SyncClient:
             r = atomic.step7_click_publish_and_wait(max_wait=30)
             self.page = atomic.page
             if not r.get("success"):
-                # 透出 step7 的账号禁发独立信号(命中禁发 toast),交状态机直接置 failed
-                # 而非徒劳重试——重发反而是更强的高频封号信号。
+                # 需要重新登录、账号禁发或提交结果未知时都不能自动重试。
                 return {
                     "success": False,
                     "error": r.get("error"),
+                    "need_manual_login": r.get("need_manual_login", False),
                     "account_restricted": r.get("account_restricted", False),
+                    "submission_uncertain": r.get("submission_uncertain", False),
                 }
 
             logger.info("🎉 发布成功")
@@ -1107,6 +1110,7 @@ def publish_once(
             error=result.get("error"),
             need_manual_login=bool(result.get("need_manual_login", False)),
             account_restricted=bool(result.get("account_restricted", False)),
+            submission_uncertain=bool(result.get("submission_uncertain", False)),
             applied={
                 "topics_requested": list(topics or []),
                 "topics_applied": result.get("topics_applied", []),

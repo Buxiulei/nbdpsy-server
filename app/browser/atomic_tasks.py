@@ -17,13 +17,13 @@
 
 发布坑详见各 step docstring 与 task-3.3-report.md 逐条对照。
 """
-import json
 import re
 import time
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Page, ElementHandle
 from loguru import logger
@@ -857,195 +857,66 @@ class XHSPublishAtomicTasks:
     # ==================== 步骤2: 上传图片 ====================
 
     def step2_upload_images(self, image_paths: List[str]) -> Dict[str, Any]:
-        """步骤2: 上传图片。
-
-        §6.4 坑#3:创作中心默认「上传视频」tab,图文必须先切「上传图文」tab
-        (JS 文本定位坐标点击 + URL ``?type=normal`` 兜底),否则 file input 是视频的。
-        """
+        """切换至图文上传区，确认本次所有图片都在编辑器中加载成功。"""
         self.current_step = 2
-        logger.info("=" * 60)
-        logger.info(f"步骤2: 上传 {len(image_paths)} 张图片")
-        logger.info("=" * 60)
+        if not image_paths:
+            return {"success": False, "error": "没有可上传的图片"}
 
         try:
-            # 2.1 检查 URL 是否稳定在发布页;含 login 则等自动认证
-            current_url = self.page.url
-            logger.info(f"步骤2开始时URL: {current_url}")
-
-            if "login" in current_url.lower():
-                logger.warning("⚠️ 检测到登录页,等待自动认证...")
-                self._take_screenshot("02_01_login_page_detected")
+            if self.page.url.startswith("https://creator.xiaohongshu.com/login"):
                 try:
-                    page_text = self.page.inner_text("body")
-                    if "扫码登录" in page_text or "二维码" in page_text:
-                        logger.error("❌ 检测到需要扫码登录,无法自动完成")
-                        raise Exception("创作中心需要扫码登录,请使用远程浏览器手动登录一次")
-                    if "登录中" in page_text or "加载中" in page_text:
-                        logger.info("✓ 检测到自动登录提示,继续等待...")
-                except Exception as e:
-                    logger.warning(f"检查页面内容时出错: {e}")
-
-                for i in range(30):
-                    self.human.wait(0.8, 1.5, context="弹窗等待")
-                    current_url = self.page.url
-                    if "login" not in current_url.lower() and "publish" in current_url.lower():
-                        logger.info(f"✓ 自动认证完成,当前URL: {current_url}")
-                        self._take_screenshot("02_02_auto_login_success")
-                        break
-                    if (i + 1) % 5 == 0:
-                        logger.info(f"等待自动认证... ({i+1}/30秒)")
-                        self._take_screenshot(f"02_01_waiting_login_{i+1}s")
-                        if current_url != self.page.url:
-                            logger.info(f"URL变化: {self.page.url}")
-                            current_url = self.page.url
-                else:
-                    logger.error("❌ 等待30秒后仍未完成自动认证")
-                    # 与 step1 SSO 失败同源:透出独立 need_manual_login 信号(cookie/SSO 坏,
-                    # 重试无用),交状态机直接置 failed 而非当普通失败徒劳重试。
+                    self.page.wait_for_url(
+                        re.compile(r"^https://creator\.xiaohongshu\.com/publish/"),
+                        wait_until="domcontentloaded", timeout=30000,
+                    )
+                except Exception:
                     return {
-                        "success": False,
-                        "error": "创作中心未登录,自动认证失败。请使用远程浏览器手动登录一次。",
+                        "success": False, "need_manual_login": True,
+                        "error": "创作中心未登录，请使用远程浏览器手动登录一次。",
                         "screenshot": self._take_screenshot("02_01_auto_login_timeout"),
-                        "need_manual_login": True,
                     }
 
-            url_before_upload = current_url
-            logger.info(f"上传前URL: {url_before_upload}")
             self._take_screenshot("03_before_upload")
-
-            # 2.2 点击顶部 tab「上传图文」切换到图文模式(默认是「上传视频」)
-            logger.info("2.1 等待页面渲染完成,查找并点击'上传图文' tab...")
-            tab_clicked = False
-            for attempt in range(15):
-                image_upload_tab = self.page.evaluate("""
-                    () => {
-                        const candidates = Array.from(document.querySelectorAll('span, div, a, li'))
-                            .filter(el => {
-                                const text = el.textContent.trim();
-                                if (text !== '上传图文') return false;
-                                const rect = el.getBoundingClientRect();
-                                return rect.width > 0 && rect.height > 0 && rect.top < 200 && rect.top > 0;
-                            });
-                        if (candidates.length > 0) {
-                            const el = candidates[0];
-                            const rect = el.getBoundingClientRect();
-                            return { found: true, x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-                        }
-                        return { found: false };
-                    }
-                """)
-
-                if image_upload_tab and image_upload_tab.get("found"):
-                    tab_x = image_upload_tab["x"]
-                    tab_y = image_upload_tab["y"]
-                    logger.info(f"✓ 找到'上传图文' tab 坐标: ({tab_x:.0f}, {tab_y:.0f})(第 {attempt+1} 次尝试)")
-                    self.human.click((tab_x, tab_y), reason="上传图文 tab")
-                    # 条件等待 file input 就绪(命中即走,最多 2.5s),缩短原「固定 wait(1,2)+5s 探测」;
-                    # 图文模式真校验交下游 _ensure_image_mode 兜底,这里不必久等。
-                    try:
-                        self.page.wait_for_selector("input[type='file']", timeout=2500, state="attached")
-                    except Exception:
-                        pass
-                    self.human.wait(0.4, 0.8, context="tab 切换后短停顿")
-                    self._take_screenshot("03_01_after_click_image_upload")
-                    logger.info("✓ 已切换到图文上传模式")
-                    tab_clicked = True
-                    break
-
-                self.human.wait(0.8, 1.2, context="等待 tab 渲染")
-                if (attempt + 1) % 5 == 0:
-                    logger.info(f"   等待 tab 渲染... ({attempt+1}/15)")
-                    self._take_screenshot(f"03_00_waiting_tab_{attempt+1}")
-
-            if not tab_clicked:
-                # 兜底:URL 参数直接切图文模式
-                logger.warning("⚠️ 15秒内未找到'上传图文' tab,尝试 URL 兜底...")
-                try:
-                    current_url = self.page.url
-                    if "publish" in current_url:
-                        self.page.goto(current_url.split("?")[0] + "?source=official&type=normal", wait_until="domcontentloaded", timeout=10000)
-                        self.human.wait(2.0, 3.0, context="URL 兜底等待")
-                        self._take_screenshot("03_00_url_fallback")
-                        logger.info("✓ 已通过 URL 参数切换到图文模式")
-                        tab_clicked = True
-                except Exception as e:
-                    logger.warning(f"URL 兜底失败: {e}")
-
-            if not tab_clicked:
-                return {
-                    "success": False,
-                    "error": "无法切换到'上传图文'模式,页面 tab 未渲染",
-                    "screenshot": self._take_screenshot("03_00_tab_not_found"),
-                }
-
-            # 2.2b 校验真进图文模式(坐标点击可能没生效、停留在视频 tab)。
-            # 不校验会把图片塞进视频 file input 还误报成功 → 下游 step3/5 才暴露。
             if not self._ensure_image_mode():
                 return {
                     "success": False,
-                    "error": "点击'上传图文'后未进入图文模式(疑似停留在视频tab)",
+                    "error": "未确认进入空白的图文上传区，已停止上传",
                     "screenshot": self._take_screenshot("03_02_not_image_mode"),
                 }
-            logger.info("✓ 已确认处于图文上传模式")
 
-            # 2.3 查找文件上传 input 元素(优先图片入口，绝不回退到视频 file input)
-            logger.info("2.3 查找文件上传input元素...")
-            # 2.4 上传文件:直接 set_input_files 到隐藏 <input type=file>,**不点上传按钮**。
-            # 坑(headed 实测录屏确认):真桌面上点「上传图片」按钮会弹**原生 GTK 文件框**
-            # (Playwright expect_file_chooser 拦不住)、模态卡死整个流程。故不点按钮,直接把文件
-            # 灌进隐藏 input —— 无原生框、一次处理多图;set_input_files 触发 input change 事件,
-            # XHS 上传处理照常接管。上传后**验证缩略图真渲染出来**,避免"假成功"。
-            logger.info(f"2.4 set_input_files 直传 {len(image_paths)} 张(不点按钮,避开原生文件框)...")
-            upload_input = self._find_element_with_retry(
-                ["input[type='file'][accept*='image']", "input[type='file']"],
-                timeout=10, must_be_visible=False,
-                intent_key="upload_image_input", intent_desc="隐藏文件 input",
-            )
-            if not upload_input:
+            # 原生文件对话框会阻塞有界面浏览器。切换后重新确认目标，直接交给隐藏控件。
+            upload = self._image_upload_input()
+            if not upload or (len(image_paths) > 1 and upload.get_attribute("multiple") is None):
                 return {
                     "success": False,
-                    "error": "未找到文件上传 input 元素",
+                    "error": "未找到可接收本次图片的上传控件",
                     "screenshot": self._take_screenshot("03_02_no_file_input"),
                 }
-            upload_input.set_input_files(image_paths)
-            logger.info(f"✓ set_input_files 已灌入 {len(image_paths)} 张,等上传渲染...")
+            upload.set_input_files(image_paths)
 
-            # 等图片真正上传渲染(blob/xhscdn/ros 缩略图出现),而非盲目往下走(修"假成功")。
-            uploaded_ok = False
+            # 页面还有头像、推荐图等 CDN 图片。只计算图片编辑区已解码的预览。
             for _ in range(15):
-                self.human.wait(0.8, 1.4, context="等图片上传渲染")
-                try:
-                    n = self.page.evaluate(
-                        "() => document.querySelectorAll("
-                        "\"img[src^='blob:'],img[src*='xhscdn'],img[src*='ros']\").length"
-                    )
-                except Exception:
-                    n = 0
-                if n and n >= 1:
-                    uploaded_ok = True
-                    logger.info(f"✓ 图片已上传渲染(检测到 {n} 张缩略图)")
-                    break
-            if not uploaded_ok:
-                return {
-                    "success": False,
-                    "error": "set_input_files 后图片未上传渲染(编辑器可能拒绝/重置回视频tab)",
-                    "screenshot": self._take_screenshot("04_upload_not_rendered"),
-                }
-            self._take_screenshot("04_after_upload")
+                if not self.page.url.startswith("https://creator.xiaohongshu.com/publish/"):
+                    return {"success": False, "error": "上传图片后已离开创作中心发布页"}
+                if self.page.query_selector(':text("上传失败"):visible, .upload-error:visible'):
+                    return {"success": False, "error": "创作中心提示图片上传失败"}
+                ready = self.page.evaluate("""expected => {
+                    const cards = [...document.querySelectorAll('.img-list .img-container')];
+                    return cards.length === expected && cards.every(card => {
+                        const img = card.querySelector('img.img.preview');
+                        return img && img.complete && img.naturalWidth > 0;
+                    });
+                }""", len(image_paths))
+                if ready:
+                    self._take_screenshot("04_after_upload")
+                    return {"success": True, "uploaded_count": len(image_paths)}
+                self.human.wait(0.8, 1.4, context="等待图文预览加载")
 
-            # 2.5 验证 URL 未变化(防止自动返回)
-            url_after_upload = self.page.url
-            logger.info(f"上传后URL: {url_after_upload}")
-            if url_after_upload != url_before_upload and "publish" not in url_after_upload:
-                return {
-                    "success": False,
-                    "error": f"上传后页面跳转了: {url_before_upload} -> {url_after_upload}",
-                    "screenshot": self._take_screenshot("04_url_changed"),
-                }
-
-            logger.info("✓ URL未变化,上传成功")
-            return {"success": True, "uploaded_count": len(image_paths)}
-
+            return {
+                "success": False,
+                "error": f"未确认编辑器已完整加载本次 {len(image_paths)} 张图片",
+                "screenshot": self._take_screenshot("04_upload_not_rendered"),
+            }
         except Exception as e:
             logger.error(f"上传图片失败: {e}")
             return {
@@ -1136,10 +1007,7 @@ class XHSPublishAtomicTasks:
                     logger.info(f"仍在等待... ({waited}/{max_wait}秒)")
                     self._take_screenshot(f"06_waiting_{waited}s")
 
-            # 编辑器没等到:走草稿箱恢复(图已上传成 XHS 草稿,把它继续编辑即可拿回编辑器)
-            if self._recover_editor_from_draft():
-                return {"success": True, "edit_page_loaded": True, "recovered_from_draft": True}
-
+            # 页面重置后无法证明草稿归属，超时即停止，避免改写已有笔记。
             return {
                 "success": False,
                 "error": f"等待超时({max_wait}秒),未找到编辑界面或继续编辑按钮",
@@ -1155,177 +1023,83 @@ class XHSPublishAtomicTasks:
             }
 
     def _check_edit_page_loaded(self) -> bool:
-        """检查图文笔记编辑界面是否已加载(快速 DOM 检测)。
+        """视频页也可能保留隐藏标题框或搜索框，只认当前可见的笔记标题。"""
+        return self.page.query_selector(
+            ':is(input[placeholder*="标题"], textarea[placeholder*="标题"], input.title-input)'
+            ':visible:not([type=search], [role=searchbox], [placeholder*="搜索"], '
+            '[data-placeholder*="搜索"], [aria-hidden=true] *, [role=search] *)'
+        ) is not None
 
-        以**标题输入框**为图文编辑器唯一标志(新版占位「填写标题会有更多赞哦」，
-        旧版「添加标题」等)。不接受宽松裸 ``contenteditable``(视频 tab 也有 → 假阳性)。
-        用 page.evaluate 一次性 DOM 存在性判定(不逐个 wait/self-heal，抢在小红书自动
-        存草稿+重置回视频 tab 之前命中——实测编辑器驻留窗口只有几十秒)。
-        """
-        try:
-            return bool(self.page.evaluate("""() => {
-                const q = s => document.querySelector(s);
-                const title = q("input[placeholder*='标题']") || q("textarea[placeholder*='标题']");
-                const body = q("[contenteditable='true'][data-placeholder*='正文']")
-                    || q("[contenteditable='true'][placeholder*='正文']")
-                    || q("textarea[placeholder*='正文']")
-                    || q("div[contenteditable='true']");
-                // 标题框是图文编辑器的确定标志；正文框作为辅助
-                return !!title || (!!body && document.body.innerText.includes('填写标题'));
-            }"""))
-        except Exception:
-            return False
+    def _image_upload_input(self) -> Optional[ElementHandle]:
+        """只接受上传区唯一的图片通道，不把视频、附件或已有草稿当成新图文。"""
+        if not self.page.url.startswith("https://creator.xiaohongshu.com/publish/publish"):
+            return None
+        if self._check_edit_page_loaded() or self.page.query_selector(".img-list .img-container"):
+            return None
+
+        # 新版切换后旧的「上传视频」仍可能带 active，图片扩展名才是可靠判据。
+        # file 本身通常隐藏，应判断其所在面板是否可见，而非要求 input 可见。
+        inputs = self.page.query_selector_all(
+            '.drag-over:visible input[type=file]:enabled, '
+            'input.upload-input[type=file]:enabled:not(.drag-over *)'
+        )
+        candidates = []
+        for field in inputs:
+            if not field.evaluate("""el => {
+                const panel = el.parentElement;
+                return !panel.closest('[aria-hidden=true], [inert]')
+                    && panel.checkVisibility({checkOpacity: true, checkVisibilityCSS: true});
+            }"""):
+                continue
+            accept = (field.get_attribute("accept") or "").strip()
+            if accept:
+                if all(re.fullmatch(r"image/[\w.+*-]+|\.(?:jpe?g|png|webp|gif|bmp|heic|avif)", t.strip(), re.I)
+                       for t in accept.split(",")):
+                    candidates.append(field)
+            else:
+                # 旧版没有 accept，仅在确有图文专属文案时使用。
+                body = self.page.inner_text("body")
+                if "拖拽视频到此" not in body and (
+                    "写文字生成图片" in body or "文字配图" in body or "上传图片" in body
+                    or ("图片格式" in body and "图片分辨率" in body)
+                ):
+                    candidates.append(field)
+        return candidates[0] if len(candidates) == 1 else None
 
     def _image_mode_ready(self) -> bool:
-        """是否已进入「上传图文」模式(而非默认「上传视频」)。
-
-        用**页面文本标志**判定(小红书图文上传区是按钮触发、file input 隐藏且不带
-        accept=image，靠 input 选择器判不出，实测会假阴性把已切好的图文模式误判成
-        未切、白重试到驱动崩溃)。图文模式独有文案:"上传图片/文字配图/写文字生成图片
-        /图片格式/图片分辨率"；已进编辑器(标题框)也算。反向:仍以"拖拽视频到此"为主 = 视频模式。
-        """
-        try:
-            body = self.page.inner_text("body")
-        except Exception:
-            body = ""
-        image_signals = (
-            "写文字生成图片" in body
-            or "文字配图" in body
-            or ("图片格式" in body and "图片分辨率" in body)
-            or ("上传图片" in body and "拖拽视频到此" not in body)
-        )
-        if image_signals:
-            return True
-        return self._check_edit_page_loaded()
+        """已存在可用的图片上传控件才算切换成功。"""
+        return self._image_upload_input() is not None
 
     def _click_image_text_tab(self) -> bool:
-        """定位并坐标点击顶部「上传图文」tab，返回是否点击成功。"""
-        try:
-            tab = self.page.evaluate("""
-                () => {
-                    const cands = Array.from(document.querySelectorAll('span, div, a, li'))
-                        .filter(el => {
-                            if (el.textContent.trim() !== '上传图文') return false;
-                            const r = el.getBoundingClientRect();
-                            return r.width > 0 && r.height > 0 && r.top < 200 && r.top > 0;
-                        });
-                    if (!cands.length) return { found: false };
-                    const r = cands[0].getBoundingClientRect();
-                    return { found: true, x: r.x + r.width / 2, y: r.y + r.height / 2 };
-                }
-            """)
-        except Exception:
+        """多个页签副本可能重叠或移出屏幕，只点击中心点能命中的那一个。"""
+        tab = self.page.evaluate("""() => {
+            for (const el of document.querySelectorAll('.creator-tab, [role=tab], span, button, a, li')) {
+                if (el.textContent.trim() !== '上传图文') continue;
+                const r = el.getBoundingClientRect();
+                const x = r.x + r.width / 2, y = r.y + r.height / 2;
+                if (r.width && r.height && el.contains(document.elementFromPoint(x, y))) return {x, y};
+            }
+        }""")
+        if not tab:
             return False
-        if tab and tab.get("found"):
-            self.human.click((tab["x"], tab["y"]), reason="上传图文 tab(校验重试)")
-            return True
-        return False
+        self.human.click((tab["x"], tab["y"]), reason="上传图文")
+        return True
 
     def _ensure_image_mode(self, tries: int = 4) -> bool:
-        """确保处于图文模式；未进入则重试点 tab + URL 兜底，直到出现图文上传入口。
-
-        坑：坐标点击「上传图文」偶发不生效(实测三次跑里一次卡在视频 tab、一次编辑器
-        没渲染)，只查 input[type=file] 存在会误判(视频 tab 也有)。这里以图片上传入口
-        /标题框为准反复校验，配 URL ``?type=normal`` 兜底。
-        """
-        for attempt in range(1, tries + 1):
+        """等待异步切换完成，不通过重载 URL 离开正在编辑的笔记。"""
+        for _ in range(tries):
+            if not self.page.url.startswith("https://creator.xiaohongshu.com/publish/publish"):
+                return False
             if self._image_mode_ready():
-                if attempt > 1:
-                    logger.info(f"✓ 已确认进入图文模式(第 {attempt} 次校验)")
                 return True
-            logger.warning(f"⚠️ 尚未进入图文模式(第 {attempt}/{tries} 次)，重试切换...")
-            self._click_image_text_tab()
-            if attempt >= 2:
-                # URL 兜底直切图文
-                try:
-                    cur = self.page.url
-                    if "publish" in cur:
-                        self.page.goto(
-                            cur.split("?")[0] + "?source=official&type=normal",
-                            wait_until="domcontentloaded", timeout=10000,
-                        )
-                except Exception as e:
-                    logger.warning(f"URL 兜底失败: {e}")
+            if self._check_edit_page_loaded() or self.page.query_selector(".img-list .img-container"):
+                return False
+            if self._click_image_text_tab():
+                self.page.wait_for_timeout(200)
+            if self._image_mode_ready():
+                return True
             self.human.wait(1.2, 2.0, context="等图文模式渲染")
         return self._image_mode_ready()
-
-    def _recover_editor_from_draft(self) -> bool:
-        """草稿箱恢复:进草稿箱点最新图文草稿的「编辑」,拿回带图的编辑器。成功返 True。
-
-        RCA 2026-07-25(job14 连败,抓包实证):set_input_files 上传其实**成功**,编辑器也
-        确实打开了(实测 +0.3s 标题框在位、缩略图已渲染);但编辑器一打开,创作页会去问
-        千帆商家后台 ``ark.xiaohongshu.com/api/edith/.../trade_note/permission`` 与商品实验
-        开关——我们是普通内容号无商家权限,ark 返 **401**,而创作页的全局拦截器把任意 401
-        当成"整个登录态失效",同一毫秒跳 ``login?redirectReason=401``;SSO 秒回发布页,但
-        编辑器状态已丢、页面重置回视频 tab,只在草稿箱留下一篇带图草稿。
-
-        401 拦不住(实测 page/context.route 都拦不到这些请求;cookie 也确实带全了,是 ark
-        真拒绝),故不与平台对抗:直接把那篇草稿捡回来继续编辑——图已在里面,后续
-        step5/6/7 照常。只点**最上面一篇**(刚建的那篇);点不动就放弃走原失败路径。
-        """
-        try:
-            entry = self.page.evaluate(r"""() => {
-                for (const el of document.querySelectorAll('span,div')) {
-                    const m = (el.textContent || '').trim().match(/^草稿箱\((\d+)\)$/);
-                    if (m) { const r = el.getBoundingClientRect();
-                        if (r.width > 0) return {n: +m[1], x: r.x + r.width/2, y: r.y + r.height/2}; }
-                }
-                return null;
-            }""")
-            if not entry or entry["n"] <= 0:
-                logger.info("[草稿恢复] 草稿箱为空,放弃恢复")
-                return False
-            logger.info(f"[草稿恢复] 草稿箱 {entry['n']} 篇,进箱找最新图文草稿")
-            self.human.click((entry["x"], entry["y"]), reason="草稿箱")
-            self.human.wait(1.5, 2.2, context="草稿箱加载")
-
-            tab = self.page.evaluate(r"""() => {
-                for (const el of document.querySelectorAll('div,span,li')) {
-                    const m = (el.textContent || '').trim().match(/^图文笔记\((\d+)\)$/);
-                    if (m) { const r = el.getBoundingClientRect();
-                        if (r.width > 0) return {n: +m[1], x: r.x + r.width/2, y: r.y + r.height/2}; }
-                }
-                return null;
-            }""")
-            if not tab or tab["n"] <= 0:
-                logger.info("[草稿恢复] 无图文草稿,放弃恢复")
-                return False
-            self.human.click((tab["x"], tab["y"]), reason="图文笔记 tab")
-            self.human.wait(1.2, 1.8, context="图文草稿列表")
-
-            # 取最上面(最新)一篇的「编辑/继续编辑」按钮
-            btns = self.page.evaluate(r"""() => {
-                const out = [];
-                for (const el of document.querySelectorAll('*')) {
-                    const own = Array.from(el.childNodes).filter(n => n.nodeType === 3)
-                        .map(n => n.nodeValue.trim()).join('');
-                    if (own === '继续编辑' || own === '编辑') {
-                        const r = el.getBoundingClientRect();
-                        if (r.width > 0 && r.height > 0)
-                            out.push({x: r.x + r.width/2, y: r.y + r.height/2, y0: r.y});
-                    }
-                }
-                out.sort((a, b) => a.y0 - b.y0);
-                return out.slice(0, 1);
-            }""")
-            if not btns:
-                logger.info("[草稿恢复] 未找到「编辑」按钮,放弃恢复")
-                return False
-            self.human.click((btns[0]["x"], btns[0]["y"]), reason="继续编辑最新草稿")
-
-            # 条件等待编辑器回来(命中即走,最多 20s)
-            deadline = time.monotonic() + 20.0
-            while time.monotonic() < deadline:
-                time.sleep(0.5)
-                if self._check_edit_page_loaded():
-                    logger.info("✓ [草稿恢复] 编辑器已恢复(草稿内图片在位)")
-                    self._take_screenshot("06_recovered_from_draft")
-                    return True
-            logger.warning("[草稿恢复] 点了继续编辑但编辑器未出现,放弃")
-            return False
-        except Exception as e:  # noqa: BLE001 — 恢复是兜底,失败不额外制造异常
-            logger.warning(f"[草稿恢复] 异常(忽略,走原失败路径): {e}")
-            return False
 
     def _find_continue_edit_button(self) -> Optional[ElementHandle]:
         """查找'继续编辑'按钮。"""
@@ -1841,7 +1615,7 @@ class XHSPublishAtomicTasks:
         return False
 
     def wait_for_submit_enabled(self, timeout: int = 120) -> Dict[str, Any]:
-        """等 ``<xhs-publish-btn>`` 的 ``submit-disabled`` 属性翻成非 true 才放行点发布。
+        """等 ``<xhs-publish-btn>`` 的禁用和加载状态均解除才放行点发布。
 
         视频页刚进编辑器时该属性是 ``"true"``(真号夹具实测);它**何时**翻转没有实测
         结论(可能等封面生成、可能等标题非空)。所以这里不猜条件、只等结果,超时就带
@@ -1868,7 +1642,8 @@ class XHSPublishAtomicTasks:
                 got = None
             if isinstance(got, dict):
                 st = got
-                if st.get("found") and str(st.get("submit_disabled")).lower() != "true":
+                if (st.get("found") and str(st.get("submit_disabled")).lower() != "true"
+                        and str(st.get("submit_loading")).lower() != "true"):
                     return {"ready": True, "observed": st}
             time.sleep(1.0)
         logger.warning(f"[step7 前置] 发布按钮 {timeout}s 内未就绪,当场取证: {st}")
@@ -1945,6 +1720,22 @@ class XHSPublishAtomicTasks:
 
     # ==================== 步骤5: 填写标题和内容 ====================
 
+    # 输入正文、添加话题和 @ 提及必须命中同一个可编辑区域。
+    _EDITABLE = (
+        ":visible:not([disabled]):not([readonly]):not([type=search]):not([role=searchbox])"
+        ":not([placeholder*='搜索']):not([data-placeholder*='搜索'])"
+    )
+    _CONTENT_SELECTORS = [
+        "div.tiptap.ProseMirror[contenteditable='true']",
+        "div[contenteditable='true'][data-placeholder*='正文']",
+        "div[contenteditable='true'][placeholder*='正文']",
+        "div[contenteditable='true'][placeholder*='内容']",
+        "textarea[placeholder*='正文']",
+        "textarea[placeholder*='内容']",
+        "div.c-input[contenteditable='true']",
+        "div[contenteditable='true']",
+    ]
+
     def _type_into_robust(
         self,
         selectors: List[str],
@@ -1954,55 +1745,57 @@ class XHSPublishAtomicTasks:
         intent_desc: Optional[str] = None,
         tries: int = 3,
     ) -> tuple:
-        """定位并填入文本，抗 DOM 脱离。返回 ``(ok: bool, err: Optional[str])``。
+        """滚回目标框并验焦点，重渲染后按同一选择器复查实际写入值。"""
+        from app.browser.sync_human_actions import sanitize_typing_text
 
-        坑：小红书创作页编辑器一聚焦即 React 重渲染，把先前 ``_find_element_with_retry``
-        拿到的 ElementHandle 指向的节点从 DOM 脱离——此后旧句柄无论 ``type_text`` 还是
-        降级 ``fill`` 都抛 ``Element is not attached to the DOM``（历史 job2、account1
-        实测复现均死在此）。故**每次尝试都重新定位取新句柄**；命中脱离异常则短暂等待
-        （等编辑器渲染稳定）后重定位重试，而非死抱一个已脱离的旧句柄。
-        """
-        css_selectors = [s for s in selectors if not s.startswith("//")]
-        # 拟人化输入(合规硬要求:发布链路所有交互必须走 SyncHumanActions,禁止 JS 注入
-        # 赋值/dispatchEvent —— JS 直填是"AI 托管"检测的典型信号,曾致账号被判违规禁发)。
-        # 做法:只**读取**输入框坐标(不持 ElementHandle,规避 React 聚焦重渲染导致的旧句柄
-        # "not attached" 脱离),用 human.click(坐标) 拟人聚焦(贝塞尔移动+悬停+真实按压),
-        # 再 human.type_text 逐字键盘输入(随机延迟/偶尔打错退格/标点稍慢)。真人点击即触发的
-        # 重渲染由 React 自身保留焦点到新节点,键盘输入照常落入 —— 与真人打字不可区分。
-        box_js = r"""(sels) => {
-            for (const sel of sels) {
-                const el = document.querySelector(sel);
-                if (!el) continue;
-                const r = el.getBoundingClientRect();
-                if (r.width > 0 && r.height > 0) {
-                    return {x: r.x, y: r.y, w: r.width, h: r.height, sel: sel};
-                }
-            }
-            return null;
-        }"""
-        last_err: Optional[str] = None
-        for attempt in range(1, tries + 1):
+        expected = sanitize_typing_text(value)
+        label = intent_desc or intent_key or "输入框"
+        last_err = f"未找到{label}"
+        for attempt in range(tries):
+            if attempt:
+                self.human.wait(0.5, 1.0, context="填入重试")
             try:
-                box = self.page.evaluate(box_js, css_selectors)
-                if not box:
-                    last_err = f"未找到{intent_desc or '输入框'}"
-                    self.human.wait(0.4, 0.8, context="定位输入框重试")
+                for selector in selectors:
+                    field = self.page.locator(selector + self._EDITABLE)
+                    matches = field.count()
+                    if matches > 1:
+                        return False, f"存在多个可用的{label}，已停止输入"
+                    if matches == 1:
+                        break
+                else:
+                    last_err = f"未找到唯一可用的{label}"
                     continue
-                cx = box["x"] + box["w"] * 0.5
-                cy = box["y"] + box["h"] * 0.5
-                # 拟人化聚焦:坐标点击(不碰句柄,规避脱离),而非 element.click()/focus()
-                self.human.click((cx, cy), reason=f"聚焦{intent_desc or intent_key}")
+
+                # 设置可见性后编辑器可能已滚出屏幕。只点击视口内确实属于该框的点。
+                self.human.scroll_to_element(field.element_handle(timeout=1000))
+                point = field.evaluate("""el => {
+                    const r = el.getBoundingClientRect();
+                    const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
+                    const y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
+                    return el.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
+                }""", timeout=1000)
+                if not point:
+                    last_err = f"{label}不可见或被遮挡"
+                    continue
+                self.human.click(tuple(point), reason=f"聚焦{label}")
                 self.human.wait(0.2, 0.5, context="聚焦后停顿")
-                # 拟人化逐字键盘输入(已聚焦,不再重复 click)
-                # clear_first:键盘输入是追加语义,重试时会叠加上一轮残留 → 先 Ctrl+a→Backspace
-                # 清空恢复幂等;空框首次清空无副作用。
-                # 首次(attempt==1)是空框,免 Ctrl+a→Backspace;仅重试时清残留保幂等。
-                self.human.type_text(None, value, click_first=False, clear_first=(attempt > 1))
-                logger.info(f"[{intent_key}] 拟人输入成功 selector={box['sel']}({len(value)}字)")
-                return True, None
-            except Exception as e:  # noqa: BLE001
+                # 聚焦会触发重渲染。Locator 重新定位当前节点，禁止向别的框发送清空和输入键。
+                current = field.evaluate(
+                    "el => el === document.activeElement ? (el.value ?? el.innerText) : null",
+                    timeout=1000,
+                )
+                if current is None:
+                    last_err = f"{label}未获取焦点"
+                    continue
+                self.human.type_text(None, expected, click_first=False, clear_first=bool(current))
+                actual = field.evaluate("el => el.value ?? el.innerText", timeout=1000)
+                # Tiptap 的段落边界可能多出换行，行内空格可能渲染为不换行空格。
+                if actual.split() == expected.split():
+                    logger.info(f"[{intent_key}] 已核对{label}({len(expected)}字)")
+                    return True, None
+                last_err = f"{label}回读不符，预期 {len(expected)} 字，实际 {len(actual)} 字"
+            except Exception as e:
                 last_err = str(e)
-            self.human.wait(0.5, 1.0, context="填入重试")
         return False, last_err
 
     def step5_fill_content(self, title: str, content: str) -> Dict[str, Any]:
@@ -2039,10 +1832,8 @@ class XHSPublishAtomicTasks:
         try:
             title_selectors = [
                 "input[placeholder*='标题']",
-                "input[placeholder*='填写标题']",
-                "input[placeholder*='添加标题']",
+                "textarea[placeholder*='标题']",
                 "input.title-input",
-                "input[type='text']",
             ]
             logger.info(f"5.1 填写标题: {title} ({len(title)}字符)")
             ok, err = self._type_into_robust(
@@ -2058,18 +1849,9 @@ class XHSPublishAtomicTasks:
             self._take_screenshot("09_title_filled")
             logger.info(f"✓ 标题已填写 ({len(title)}字符)")
 
-            content_selectors = [
-                "div[contenteditable='true'][placeholder*='正文']",
-                "div[contenteditable='true'][placeholder*='添加']",
-                "div[contenteditable='true'][placeholder*='内容']",
-                "textarea[placeholder*='正文']",
-                "textarea[placeholder*='内容']",
-                "div.c-input[contenteditable='true']",
-                "div[contenteditable='true']",
-            ]
             logger.info(f"5.2 填写内容({len(content)}字符)...")
             ok, err = self._type_into_robust(
-                content_selectors, content,
+                self._CONTENT_SELECTORS, content,
                 intent_key="content_input", intent_desc="笔记正文输入框",
             )
             if not ok:
@@ -2098,18 +1880,9 @@ class XHSPublishAtomicTasks:
     # ==================== 步骤6: 设置发布选项(话题) ====================
 
     def _find_content_box(self):
-        """找正文框(四个选择器依次试);找不到返回 None。
-
-        从 step6 原样提炼,供 step6(话题)与 step6b(@ 提及)共用 —— 两步打的是同一个
-        框、同一个光标位置,选择器清单只能有一份,否则平台改版时必然只改到一处。
-        """
-        for sel in (
-            "div[contenteditable='true'][data-placeholder*='正文']",
-            "div[contenteditable='true'][placeholder*='正文']",
-            "textarea[placeholder*='正文']",
-            "div[contenteditable='true']",
-        ):
-            el = self.page.query_selector(sel)
+        """沿用步骤 5 的正文优先级，同级控件不唯一时拒绝猜测。"""
+        for sel in self._CONTENT_SELECTORS:
+            el = self.page.query_selector(sel + self._EDITABLE, strict=True)
             if el is not None:
                 return el
         return None
@@ -2131,14 +1904,7 @@ class XHSPublishAtomicTasks:
             cx = box["x"] + box["width"] * 0.5
             cy = box["y"] + box["height"] * 0.5
             self.human.click((cx, cy), reason=reason)
-            # 只读验焦点:activeElement 必须落在 contenteditable 里。
-            # 不验就打字 = 把话题打进虚空还以为是"下拉没匹配"。
-            focused = bool(self.page.evaluate(
-                "() => { const ae = document.activeElement;"
-                " if (!ae) return false;"
-                " if (ae.getAttribute && ae.getAttribute('contenteditable') === 'true') return true;"
-                " return !!(ae.closest && ae.closest(\"[contenteditable='true']\")); }"
-            ))
+            focused = self.page.evaluate("el => el === document.activeElement", content_el)
             if focused:
                 break
             logger.warning(
@@ -2200,27 +1966,85 @@ class XHSPublishAtomicTasks:
                         self.human.press_key("Control+End", reason="光标移到正文末尾")
                         self.human.press_key("Enter", reason="话题另起一行")
                         added = 0
+                        # Tiptap 输入时是 suggestion，选中后才会在本编辑器中生成带 id 的话题链接。
+                        tiptap = content_el.evaluate("el => el.matches('.tiptap.ProseMirror')")
+                        count_links = """(el, name) => Array.from(
+                            el.querySelectorAll('a.tiptap-topic[data-topic][contenteditable=false]')
+                        ).filter(a => {
+                            try {
+                                const data = JSON.parse(a.dataset.topic);
+                                return data.id && data.name.replace(/^#/, '') === name;
+                            } catch { return false; }
+                        }).length"""
+
                         for tag_idx, tag in enumerate(tags):
-                            tag_text = tag if str(tag).startswith("#") else f"#{tag}"
                             tag_name = str(tag).lstrip("#").strip()
+                            tag_text = f"#{tag_name}"
+                            before = read_editor_tail(content_el)
+                            previous = content_el.evaluate(count_links, tag_name) if tiptap else 0
                             self.human.type_text(None, tag_text, click_first=False)
                             logger.info(f"   [{tag_idx+1}/{len(tags)}] 输入话题: {tag_text}")
-                            self.human.wait(1.5, 2.5, context="等待话题下拉")
 
-                            # JS 只**枚举**浮层(不判断、不 click),判据全在 Python 里 ——
-                            # 见 topic_dropdown.py:旧版在 JS 里"取面积最小的浮层"没有正向
-                            # 判据,视频页稳定抓成右侧预览面板的作者信息区(RCA 2026-08-07)。
-                            option_pos = select_topic_option(
-                                self.page.evaluate(COLLECT_LAYERS_JS, tag_name),
-                                tag_name,
-                                editor_rect=content_el.bounding_box(),
-                            )
+                            # 下拉内容异步返回，第一帧可能只剩图片工具栏的「编辑」。
+                            for tick in range(7):
+                                delay = (1.4, 1.8) if not tick else (0.6, 0.9)
+                                self.human.wait(*delay, context="等待话题下拉")
+                                menu = self.page.query_selector("#creator-editor-topic-container:visible")
+                                if menu:
+                                    labels = menu.eval_on_selector_all(
+                                        ".item > .name", "els => els.map(el => el.innerText.trim())"
+                                    )
+                                    option_pos = {
+                                        "success": False,
+                                        "reason": "no_exact_match" if labels else "topic_dropdown_not_shown",
+                                        "candidates": labels[:10], "item_count": len(labels),
+                                        "layer_class": "creator-editor-topic-container",
+                                    }
+                                    if tag_text in labels:
+                                        # 候选可能在枚举后被替换，按名称重新取，不能沿用旧行号。
+                                        target = menu.evaluate_handle("""(el, tag) =>
+                                            Array.from(el.querySelectorAll('.item > .name'))
+                                                .find(node => node.innerText.trim() === tag)
+                                        """, tag_text).as_element()
+                                        if not target:
+                                            continue
+                                        self.human.scroll_to_element(target)
+                                        point = target.evaluate("""(el, tag) => {
+                                            const r = el.getBoundingClientRect();
+                                            const x = r.left + r.width/2, y = r.top + r.height/2;
+                                            return el.innerText.trim() === tag &&
+                                                el.parentElement?.contains(document.elementFromPoint(x,y)) ? {x,y} : null;
+                                        }""", tag_text)
+                                        if point:
+                                            option_pos.update(point, success=True, matched=tag_text)
+                                        else:
+                                            option_pos["reason"] = "topic_option_obscured"
+                                else:
+                                    # 旧版视频/播客页面继续按编辑器所在列排除预览镜像。
+                                    option_pos = select_topic_option(
+                                        self.page.evaluate(COLLECT_LAYERS_JS, tag_name),
+                                        tag_name, editor_rect=content_el.bounding_box(),
+                                    )
+                                    if option_pos.get("success") and not re.fullmatch(
+                                        r"#?\s*" + re.escape(tag_name)
+                                        + r"(?:\s+[\d,.]+[千万亿]?\s*(?:次|人)?(?:浏览|参与|阅读|观看|讨论)(?:讨论)?)?",
+                                        option_pos["matched"],
+                                    ):
+                                        option_pos.update(success=False, reason="no_exact_match")
+                                if option_pos.get("success"):
+                                    break
 
-                            if option_pos and option_pos.get("success"):
-                                ox, oy = option_pos["x"], option_pos["y"]
-                                matched = option_pos.get("matched", "")
-                                self.human.click((ox, oy), reason=f"点击话题选项: {matched[:20]}")
-                                logger.info(f"   ✓ 话题下拉点击成功: '{matched}'")
+                            if option_pos.get("success"):
+                                self.human.click((option_pos["x"], option_pos["y"]),
+                                                 reason=f"点击话题选项: {tag_text}")
+                                if tiptap:
+                                    for _ in range(5):
+                                        if content_el.evaluate(count_links, tag_name) > previous:
+                                            break
+                                        self.human.wait(0.2, 0.4, context="确认话题链接")
+                                    else:
+                                        option_pos.update(success=False, reason="topic_link_not_created")
+                            if option_pos.get("success"):
                                 added += 1
                                 topics_applied.append(tag_name)
                             else:
@@ -2249,7 +2073,12 @@ class XHSPublishAtomicTasks:
                                 try:
                                     self.page.keyboard.press("Escape")
                                     for _ in range(len(tag_text)):
-                                        self.page.keyboard.press("Backspace")
+                                        tail = read_editor_tail(content_el)
+                                        if tail == before or not residual_typed_len(tail, tag_text):
+                                            break
+                                        if not self.page.evaluate("el => el === document.activeElement", content_el):
+                                            break
+                                        self.human.press_key("Backspace", reason="撤回未选中的话题")
                                 except Exception as _be:
                                     logger.info(f"   回删话题异常: {_be}")
                             self.human.wait(0.8, 1.5, context="话题处理")
@@ -2577,13 +2406,15 @@ class XHSPublishAtomicTasks:
         点发布后密集轮询(一现即捕捉)与超时兜底(收口前再扫一次)共用。"""
         try:
             return self.page.evaluate(r"""() => {
-                const sel = '[class*=toast],[class*=Toast],[role=dialog],'
+                const sel = '[class*=toast],[class*=Toast],[role=dialog],[role=alert],[role=status],'
                   + '[class*=dialog],[class*=Dialog],[class*=modal],'
                   + '[class*=Modal],[class*=message],[class*=Message],'
-                  + '[class*=notice],[class*=Notice],[class*=alert]';
-                const KW = /违反社区规范|禁止发笔记|账号异常|违规|封禁|已被封|限制发布|无法发布|发布失败|操作(过于)?频繁|请稍后(重试)?|内容(审核|违规)|未通过|风险|需要验证|拦截/;
+                  + '[class*=notice],[class*=Notice],[class*=alert],.error-message,'
+                  + '[class*=error-tip],[class*=fail-tip],.el-message--error,.notification-error';
+                const KW = /违反社区规范|禁止发笔记|账号异常|违规|封禁|已被封|限制发布|无法发布|发布失败|操作(过于)?频繁|请稍后重试|审核不通过|未通过|风险|需要验证|拦截|最多添加|请上传图片|请填写标题|内容不能为空|正文最多支持/;
                 for (const el of document.querySelectorAll(sel)) {
-                    if (el.offsetParent === null) continue;
+                    if (!el.getClientRects().length || getComputedStyle(el).visibility === 'hidden'
+                        || el.closest('[contenteditable],aside,nav') || el.querySelector('[contenteditable]')) continue;
                     const t = (el.innerText || '').trim();
                     if (t && t.length < 120 && KW.test(t)) return t;
                 }
@@ -2598,649 +2429,198 @@ class XHSPublishAtomicTasks:
         return any(k in notice for k in (
             "违反社区规范", "禁止发笔记", "账号异常", "封禁", "已被封", "限制发布", "违规"))
 
-    def step7_click_publish_and_wait(self, max_wait: int = 30) -> Dict[str, Any]:
-        """步骤7: 点击发布按钮并等待发布完成。
+    def _locate_publish_target(self):
+        """只定位，不提交。优先精确按钮，闭合组件内只接受唯一的红色按钮区域。"""
+        host = self.page.locator("xhs-publish-btn:visible")
+        count = host.count()
+        if count > 1:
+            return None
+        if count and not host.evaluate("""el => (
+            !el.matches('[disabled],.disabled,[aria-disabled=true i],[submit-disabled=true i],'
+                + '[submit-loading=true i],[is-publish=false i]') &&
+            (!el.hasAttribute('submit-text') || el.getAttribute('submit-text').trim() === '发布')
+        )"""):
+            return None
 
-        §6.4 坑#1/#2:
-        - 发布按钮在 ``<xhs-publish-btn>`` 自定义元素、可能是 **closed Shadow DOM**
-          (playwright/querySelector 不穿透)。策略:JS 诊断 host + shadow 状态,
-          open/light 直接坐标点;closed 时对 host 像素带按「小红书红」求 centroid
-          (DPR 自适应)定位 + 级联多手段点击 + 每次点后 ``_published()`` 验证。
-        - 级联点击已权威确认发布(``publish_confirmed``)→ **立即收口返回**,禁止再进
-          30s 等待循环(否则与成功页 3 秒自动跳转赛跑 → 误判 failed → 重试 → 重复发布)。
-        """
-        self.current_step = 7
-        logger.info("=" * 60)
-        logger.info("步骤7: 点击发布并等待")
-        logger.info("=" * 60)
+        buttons = (host if count else self.page).get_by_role("button", name="发布", exact=True)
+        if buttons.count():
+            if buttons.count() != 1 or not buttons.is_enabled() or buttons.evaluate(
+                "el => el.classList.contains('disabled')"
+            ):
+                return None
+            # trial 只检查遮挡、稳定性和可见性，不触发鼠标事件。
+            buttons.hover(trial=True, timeout=3000)
+            return buttons.element_handle(timeout=1000)
 
-        try:
-            # 收尾清场:step6 打 #话题 会触发 XHS 话题自动补全下拉框,发布时若仍打开,首次点击
-            # 会落到下拉框(实测截图 publish_07_12 确认下拉框覆盖)→ 只关下拉框、发布"页面未变"。
-            # 先按 Esc 关掉补全下拉,再让页面稳一下,确保发布按钮可被干净点击。
-            try:
-                self.page.keyboard.press("Escape")
-                time.sleep(0.4)
-            except Exception:
-                pass
+        if not count or not host.evaluate("el => !el.shadowRoot && !el.childElementCount"):
+            return None
 
-            logger.info("7.1 综合探测发布按钮 DOM(light/open-shadow/closed-shadow + 全页候选)...")
-            self._take_screenshot("12_before_publish")
-            publish_clicked = False
-            publish_confirmed = False  # 级联点击已确认页面跳转发布成功(权威信号)
-            click_strategy = ""
-            try:
-                # 先滚到底部让发布栏进视口
-                self.page.evaluate(
-                    "() => { const e=document.querySelector('xhs-publish-btn'); "
-                    "if(e) e.scrollIntoView({block:'center'}); else window.scrollTo(0, document.body.scrollHeight); }"
-                )
-                time.sleep(0.6)
+        # 创作平台在同一个闭合组件里放了「暂存离开」和「发布」。局部截图按 CSS 像素
+        # 取色，排除红色小字、分离的多个按钮和被浮层遮挡的落点，绝不按比例猜坐标。
+        from io import BytesIO
 
-                diag = self.page.evaluate(r"""() => {
-                    const txtEq = (b) => (b.textContent || '').trim() === '发布';
-                    // disabled 三处都读:原生 .disabled 属性、class 里的 disabled、
-                    // 以及 aria-disabled —— 小红书这套组件库三种写法都出现过,
-                    // 只看其中一种会漏(实测「确认引用」是 class 带 disabled)。
-                    const isDisabled = (el) => !!(
-                        el.disabled ||
-                        /(^|\s)disabled(\s|$)/.test(el.getAttribute('class') || '') ||
-                        el.getAttribute('aria-disabled') === 'true'
-                    );
-                    const rectOf = (el) => { const r = el.getBoundingClientRect();
-                        return {cls: el.className, x: Math.round(r.x), y: Math.round(r.y),
-                                w: Math.round(r.width), h: Math.round(r.height),
-                                vis: r.width > 0 && r.height > 0,
-                                disabled: isDisabled(el)}; };
-                    const host = document.querySelector('xhs-publish-btn');
-                    const res = { hostFound: !!host };
-                    res.globalPublishBtns = [...document.querySelectorAll('button')]
-                        .filter(txtEq).map(rectOf);
-                    res.globalRedBtns = [...document.querySelectorAll('button.ce-btn.bg-red, button.d-button.bg-red')]
-                        .map(rectOf);
-                    if (!host) return res;
-                    const hr = host.getBoundingClientRect();
-                    res.host = {x: Math.round(hr.x), y: Math.round(hr.y),
-                                w: Math.round(hr.width), h: Math.round(hr.height)};
-                    res.shadowOpen = !!host.shadowRoot;
-                    res.lightChildCount = host.childElementCount;
-                    res.hostInnerHTML = (host.innerHTML || '').slice(0, 500);
-                    const lb = host.querySelector('button.ce-btn.bg-red') ||
-                        [...host.querySelectorAll('button')].find(txtEq);
-                    if (lb) res.lightBtn = rectOf(lb);
-                    if (host.shadowRoot) {
-                        const sr = host.shadowRoot;
-                        const sb = sr.querySelector('button.ce-btn.bg-red') ||
-                            [...sr.querySelectorAll('button')].find(txtEq);
-                        if (sb) res.shadowBtn = rectOf(sb);
-                        res.shadowBtnCount = sr.querySelectorAll('button').length;
-                        res.shadowInnerHTML = (sr.innerHTML || '').slice(0, 500);
-                    }
-                    return res;
-                }""")
-                logger.info(f"[发布按钮综合诊断] {json.dumps(diag, ensure_ascii=False)[:1800]}")
+        import numpy as np
+        from PIL import Image
 
-                # 按优先级挑一个真实坐标做鼠标点击(对 light/open-shadow 都有效)
-                #
-                # **禁用的按钮一律不点**(2026-08-02 真号事故):全页兜底原本只看"有没有
-                # 尺寸"就点。当「选择笔记」弹窗因为引用失败而**留在页面上**时,弹窗里那个
-                # disabled 的「确认引用」也是 .d-button.bg-red,尺寸正常,于是被当成发布
-                # 按钮点掉——点禁用按钮什么都不会发生,而真正的发布按钮还被弹窗盖着,
-                # 最后只报一句「发布超时(30秒)」。好好生活号连续三次全栽在这。
-                # 点一个禁用按钮**永远不可能**发布成功,所以这不是"优先级低一点"而是排除。
-                target = None
-                if diag.get('lightBtn') and diag['lightBtn'].get('vis') \
-                        and not diag['lightBtn'].get('disabled'):
-                    target = diag['lightBtn']; click_strategy = "light DOM 按钮"
-                elif diag.get('shadowBtn') and diag['shadowBtn'].get('vis') \
-                        and not diag['shadowBtn'].get('disabled'):
-                    target = diag['shadowBtn']; click_strategy = "open shadow 按钮"
-                else:
-                    skipped_disabled = []
-                    for cand in (diag.get('globalRedBtns') or []) + (diag.get('globalPublishBtns') or []):
-                        if cand.get('vis') and cand.get('disabled'):
-                            skipped_disabled.append(cand.get('cls', '')[:40])
-                            continue
-                        if cand.get('vis'):
-                            target = cand; click_strategy = f"全页候选({cand.get('cls','')[:30]})"
-                            break
-                    if skipped_disabled:
-                        # 这条日志就是"页面上有别的浮层没收干净"的直接线索,别删
-                        logger.warning(
-                            f"⚠ 已跳过 {len(skipped_disabled)} 个禁用的红色按钮(多半是没关掉的"
-                            f"弹窗留下的): {skipped_disabled}"
-                        )
-
-                if target:
-                    cx = target['x'] + target['w'] / 2
-                    cy = target['y'] + target['h'] / 2
-                    self.human.wait(0.3, 0.8, context="确认发布内容")
-                    # 拟人化点击(贝塞尔移动+悬停+真实按压),禁裸 mouse.click
-                    self.human.click((cx, cy), reason=f"发布按钮({click_strategy})")
-                    logger.info(f"✓ [{click_strategy}] 拟人点击 ({cx:.0f},{cy:.0f})")
-                    publish_clicked = True
-                elif diag.get('hostFound') and diag.get('host', {}).get('w', 0) > 0:
-                    # closed shadow:playwright/JS 都拿不到内部按钮坐标。
-                    # 实时截图按「小红书红」颜色在 host 像素带内定位发布按钮中心(DPR 自适应)。
-                    h = diag['host']
-                    from io import BytesIO
-                    try:
-                        from PIL import Image as _PILImg
-                    except Exception:
-                        _PILImg = None
-
-                    def _vp():
-                        try:
-                            return self.page.evaluate(
-                                "() => ({iw: innerWidth, ih: innerHeight, "
-                                "dpr: window.devicePixelRatio || 1})")
-                        except Exception:
-                            return {"iw": 1920, "ih": 987, "dpr": 1}
-
-                    def _red_centroid_css():
-                        if _PILImg is None:
-                            return None
-                        try:
-                            im = _PILImg.open(BytesIO(self.page.screenshot())).convert("RGB")
-                            sw, sh = im.size
-                            vp = _vp()
-                            scale = sw / max(1, vp["iw"])  # 物理px / CSSpx
-                            px = im.load()
-                            x0 = max(0, int(h['x'] * scale)); x1 = min(sw, int((h['x'] + h['w']) * scale))
-                            y0 = max(0, int(h['y'] * scale)); y1 = min(sh, int((h['y'] + h['h']) * scale))
-                            xs = []; ys = []
-                            for yy in range(y0, y1):
-                                for xx in range(x0, x1):
-                                    r, g, b = px[xx, yy]
-                                    if r > 180 and g < 120 and b < 140 and (r - g) > 90 and (r - b) > 60:
-                                        xs.append(xx); ys.append(yy)
-                            logger.info(f"[红按钮检测] vp={vp} screenshot=({sw}x{sh}) "
-                                        f"scale={scale:.3f} 红像素n={len(xs)}")
-                            if len(xs) < 50:
-                                return None
-                            ccx = (sum(xs) / len(xs)) / scale
-                            ccy = (sum(ys) / len(ys)) / scale
-                            logger.info(f"[红按钮检测] 物理centroid=({sum(xs)//len(xs)},"
-                                        f"{sum(ys)//len(ys)}) → CSS=({ccx:.0f},{ccy:.0f})")
-                            return (ccx, ccy)
-                        except Exception as ce:
-                            logger.info(f"[红按钮检测失败] {ce}")
-                            return None
-
-                    def _published():
-                        try:
-                            if "/publish/publish" not in self.page.url:
-                                return True
-                            if not self.page.query_selector("xhs-publish-btn"):
-                                return True
-                            bt = self.page.inner_text("body")[:400]
-                            return any(k in bt for k in ("发布成功", "已发布", "发布完成"))
-                        except Exception:
-                            return False
-
-                    _blocking_notice = self._scan_blocking_notice
-
-                    rc = _red_centroid_css()
-                    fx = h['x'] + h['w'] * 0.59
-                    fy = h['y'] + h['h'] * 0.55
-                    tx, ty = rc if rc else (fx, fy)
-                    locate = "颜色定位" if rc else "0.59回退"
-                    logger.info(f"[closed shadow] 发布按钮目标=({tx:.0f},{ty:.0f}) [{locate}]")
-
-                    # 合规:闭合 shadow 发布按钮也全部走拟人化点击(贝塞尔移动+悬停+真实按压),
-                    # 禁裸 mouse.click / JS dispatchEvent(合成事件是 AI 检测信号)。实测拟人点击
-                    # 能被按钮识别(点后弹出 XHS 回执 toast),多次拟人点击不同落点作兜底。
-                    attempts = [
-                        ("拟人点击", lambda: self.human.click(
-                            (tx, ty), reason="发布(closed shadow)")),
-                        ("拟人点击-重试", lambda: self.human.click(
-                            (tx, ty), reason="发布(closed shadow 重试)")),
-                        ("拟人点击-0.59", lambda: self.human.click(
-                            (fx, fy), reason="发布(closed shadow 0.59)")),
-                    ]
-                    # 发布是**非幂等**操作:一旦点击被发布按钮接收(无论成功回执还是 Network
-                    # Error 拒绝回执),都会生成一篇笔记。旧逻辑点后只 sleep 2s,未见跳转就换手段
-                    # 再点 → 发布慢/并发/网络摩擦时首点其实已生效,补点又各生成一篇 → 重复发布
-                    # (实测看世界并发真发布出 3 篇同文)。改为:点一次 → 长窗口(~12s)轮询成功页;
-                    # 未见成功也先判「点击是否已被接收」(回执 toast / 按钮 loading / 已离开发布页),
-                    # 已接收则**绝不补点**、转等待兜底,仅在明确未被接收(疑似点空)时才换位置补点。
-                    def _click_registered():
-                        try:
-                            if _published():
-                                return True
-                            n = self.page.evaluate(
-                                "() => document.querySelectorAll("
-                                "'[class*=toast],[class*=Toast]').length")
-                            if n and n > 0:
-                                return True
-                            return bool(self.page.evaluate(
-                                "() => { const h=document.querySelector('xhs-publish-btn');"
-                                " if(!h) return true;"
-                                " const s=(h.innerHTML||'')+((h.shadowRoot&&h.shadowRoot.innerHTML)||'');"
-                                " return /loading|disabled|submitting|发布中/i.test(s); }"))
-                        except Exception:
-                            return False
-
-                    blocked_notice = None  # 点发布后捕捉到的阻断提示(封禁/违规/失败等)
-                    for idx, (name, act) in enumerate(attempts):
-                        # 补点前先确认上次点击**未被接收**;已接收则停手,绝不重复发布
-                        if idx > 0 and _click_registered():
-                            logger.info(
-                                f"[{name}] 跳过补点:上次点击已被接收(防重复发布),转等待兜底")
-                            publish_clicked = True
-                            click_strategy = "closed shadow:已接收待确认"
-                            break
-                        try:
-                            self.human.wait(0.3, 0.7, context="确认发布内容")
-                            act()
-                            logger.info(f"✓ [closed shadow] 尝试[{name}] @({tx:.0f},{ty:.0f})")
-                            # 长窗口轮询成功页(发布慢/并发/网络摩擦时 sleep 2s 远不够);
-                            # **每轮同步扫阻断 toast**——封禁/违规回执一出现即捕捉,不等超时。
-                            published = False
-                            for _ in range(12):
-                                time.sleep(1.0)
-                                blocked_notice = _blocking_notice()
-                                if blocked_notice:
-                                    break
-                                if _published():
-                                    published = True
-                                    break
-                            if blocked_notice:
-                                break  # 命中阻断:跳出补点循环,下方统一以明确原因收口
-                            if published:
-                                logger.info(f"✓ [{name}] 发布生效(页面已变化)")
-                                publish_clicked = True
-                                publish_confirmed = True
-                                click_strategy = f"closed shadow:{name}"
-                                break
-                            # 未跳成功页但点击已被接收 → 不补点,转等待兜底(防重复发布)
-                            if _click_registered():
-                                logger.info(
-                                    f"… [{name}] 未跳成功页但点击已被接收 → 停止补点(防重复),转等待兜底")
-                                publish_clicked = True
-                                click_strategy = f"closed shadow:{name}(已接收待确认)"
-                                break
-                            logger.info(f"… [{name}] 点击未被接收(疑似点空),换手段补点")
-                        except Exception as ae:
-                            logger.info(f"[{name}] 执行异常: {ae}")
-                    if blocked_notice:
-                        # 点发布后小红书弹阻断回执(封禁/违规/失败/频繁等):以明确原因立即收口,
-                        # 不干等 30 秒超时。封禁类置 account_restricted=True(状态机据此直接 failed
-                        # 不重试——重发也发不出且是更强高频封号信号);其余(失败/频繁)带原文返回。
-                        is_ban = self._notice_is_ban(blocked_notice)
-                        logger.warning(f"❌ 发布被阻断: {blocked_notice!r} restricted={is_ban}")
-                        return {
-                            "success": False,
-                            "error": f"发布被小红书阻断:{blocked_notice}",
-                            "account_restricted": is_ban,
-                            "screenshot": self._take_screenshot("13_blocked_notice"),
-                        }
-                    if not publish_clicked:
-                        # 全手段后未确认生效:仍进入等待逻辑兜底(可能延迟跳转)
-                        click_strategy = "closed shadow:多手段(未确认)"
-                        publish_clicked = True
-            except Exception as e:
-                logger.error(f"发布按钮探测/点击失败: {e}")
-
-            # 自愈兜底:上面所有硬策略(light/open-shadow/closed-shadow 像素/全页候选)都未点成,
-            # 返回失败前用 LLM 快照定位发布按钮点一次。命中经 SelfHealLocator 内部发布按钮安全校验
-            # (须含「发布/publish」文案 + button/a/role)。closed-shadow 情形快照看不见按钮 →
-            # locate 自然返回 None,维持上面像素兜底不动。默认关时整条不触发,行为逐字节等价。
-            if not publish_clicked and settings.SELFHEAL_ENABLED and settings.LLM_API_KEY:
-                try:
-                    found = self._locator.locate(
-                        self.page, "publish_button", "发布笔记的发布按钮"
-                    )
-                except Exception as exc:
-                    logger.warning(f"[self_heal] 发布按钮定位兜底异常:{exc}")
-                    found = None
-                if found:
-                    # 发布按钮定位走 shadow-DOM 诊断 JS,不经 _find_element_with_retry,
-                    # registry.get("publish_button") 全仓无消费点 —— 故这里只用 handle 点击,
-                    # 不 learn(学了没人读,且点击生效前 learn 会污染 registry)。
-                    handle, _ = found
-                    try:
-                        self.human.click(handle, reason="自愈发布按钮")
-                        time.sleep(2.0)
-                        # 复用 closed-shadow 同款发布生效判定:离开发布页 / host 消失 / 成功文案
-                        confirmed = False
-                        try:
-                            if ("/publish/publish" not in self.page.url
-                                    or not self.page.query_selector("xhs-publish-btn")):
-                                confirmed = True
-                            else:
-                                bt = self.page.inner_text("body")[:400]
-                                confirmed = any(
-                                    k in bt for k in ("发布成功", "已发布", "发布完成"))
-                        except Exception:
-                            confirmed = False
-                        # 点击成功即进等待兜底(可能延迟跳转);确认生效才置 confirmed 走立即收口。
-                        publish_clicked = True
-                        if confirmed:
-                            publish_confirmed = True
-                            click_strategy = "自愈发布按钮"
-                            logger.info("✓ [自愈] 发布按钮点击生效")
-                        else:
-                            click_strategy = "自愈发布按钮(未确认)"
-                            logger.info("… [自愈] 发布按钮点击后页面未变,转入等待兜底")
-                    except Exception as exc:
-                        logger.warning(f"[self_heal] 发布按钮点击异常:{exc}")
-
-            if not publish_clicked:
-                return {
-                    "success": False,
-                    "error": "未找到发布按钮(shadow 探测失败)",
-                    "screenshot": self._take_screenshot("12_no_publish_button"),
-                }
-
-            logger.info("✓ 发布按钮已点击")
-
-            # 点击后取证(关键状态写进持久 log)
-            try:
-                time.sleep(2.0)
-                forensic = self.page.evaluate(r"""() => {
-                    const out = { url: location.href };
-                    out.hostStillPresent = !!document.querySelector('xhs-publish-btn');
-                    const dlg = document.querySelector(
-                        '[role=dialog],.d-modal,.modal,.el-dialog,.el-message-box,'
-                        + '[class*=dialog],[class*=Modal],[class*=mask]');
-                    out.dialogText = dlg ? (dlg.innerText||'').trim().slice(0,300) : null;
-                    out.toasts = [...document.querySelectorAll(
-                        '[class*=toast],[class*=Toast]')]
-                        .map(e=>(e.innerText||'').trim()).filter(Boolean).slice(0,6);
-                    out.bodyHead = (document.body.innerText||'').trim().slice(0,160);
-                    return out;
-                }""")
-                logger.info(f"[点击后取证] {json.dumps(forensic, ensure_ascii=False)[:1200]}")
-            except Exception as fe:
-                logger.error(f"点击后取证失败: {fe}")
-                forensic = {}
-
-            # §6.4 坑#1:级联点击已权威确认发布成功 → 立即收口,禁止再进 30 秒等待循环
-            # (小红书成功页仅停留约 3 秒就自动跳回发布页,继续等会与跳转赛跑 → 误判 failed
-            #  → 触发重试 → 重复发布。实测 RCA 2026-05-18,task 61469cfd)。
-            if publish_confirmed:
-                cur_url = self.page.url
-                note_id = (self._extract_note_id_from_url(cur_url)
-                           or self._fetch_latest_note_id_from_creator() or "")
-                logger.info(f"✓ 发布成功(级联确认 [{click_strategy}])note_id={note_id}")
-                self._take_screenshot("16_publish_success")
-                return {
-                    "success": True,
-                    "note_url": cur_url,
-                    "note_id": note_id,
-                }
-
-            # 账号级禁发检测:点发布后小红书用 toast/弹窗告知"因违反社区规范禁止发笔记"
-            # 等账号处罚态。此时发布按钮点击其实生效了(toast 是 XHS 的拒绝回执),但笔记
-            # 永远发不出去,继续等 30 秒只会误报"发布超时"。命中即以明确原因立即收口,避免
-            # 误判 + 无谓重试(重试也发不出)。
-            # 注意:必须放在 publish_confirmed 收口之后 —— 已被级联点击权威确认成功的发布,
-            # 绝不能再被禁发关键词误判翻盘成 failed(否则 scheduler 重试 → 重复发同一篇)。
-            # 匹配源只取 dialogText + 真正 toast(不含整页 bodyHead,避免把用户自己正文/正常
-            # 提示误判);关键词只保留整句处罚回执,删掉过泛子串。
-            try:
-                _probe = " ".join(
-                    (forensic.get("toasts") or [])
-                    + [forensic.get("dialogText") or ""]
-                )
-                ban_markers = [
-                    "因违反社区规范禁止发笔记", "账号异常无法发布", "禁止发笔记",
-                ]
-                hit = next((m for m in ban_markers if m in _probe), None)
-                if hit:
-                    logger.error(f"❌ 账号被限制发布:命中「{hit}」→ 该账号当前无法发笔记")
-                    return {
-                        "success": False,
-                        "error": f"账号被小红书限制发布(命中「{hit}」):该账号处于违规/处罚态,"
-                                 f"无法发布笔记。请更换未受限账号,或在小红书 App 内核实账号状态。",
-                        "account_restricted": True,
-                        "screenshot": self._take_screenshot("13_account_restricted"),
-                    }
-            except Exception as be:
-                logger.warning(f"禁发检测异常(忽略): {be}")
-
-            # 点击后快速连续截图抓 toast(toast 只显示 2-3 秒)
-            for t in range(4):
-                time.sleep(0.8)
-                self._take_screenshot(f"13_after_click_{t}s")
-
-            # 检查是否有 toast/弹窗错误或成功提示
-            try:
-                page_text = self.page.inner_text("body")
-                logger.info(f"[发布后页面文字片段] {page_text[:200]}")
-                error_keywords = ["请上传图片", "请填写标题", "内容不能为空", "图片处理中", "请稍后", "发布失败", "网络错误", "请重试", "正文最多支持"]
-                for kw in error_keywords:
-                    if kw in page_text:
-                        logger.error(f"⚠️ 检测到页面提示: {kw}")
-                success_keywords = ["发布成功", "已发布", "审核中"]
-                for kw in success_keywords:
-                    if kw in page_text:
-                        logger.info(f"✓ 检测到成功提示: {kw}")
-            except Exception:
-                pass
-
-            # 7.3 等待发布完成
-            logger.info("7.3 等待发布完成...")
-            waited = 0
-            while waited < max_wait:
-                self.human.wait(1.5, 2.5, context="等待发布")
-                waited += 2
-                current_url = self.page.url
-
-                # 每轮先扫阻断回执(封禁/违规/失败/频繁):light/open-shadow 路径不走上面
-                # closed-shadow 密集轮询,ban toast(~7.8s 灭)必须在此循环里一现即捕捉,
-                # 否则又拖到 30s 超时误报。命中即以明确原因收口,封禁类置 account_restricted。
-                _notice = self._scan_blocking_notice()
-                if _notice:
-                    is_ban = self._notice_is_ban(_notice)
-                    logger.warning(f"❌ 发布被阻断: {_notice!r} restricted={is_ban}")
-                    return {
-                        "success": False,
-                        "error": f"发布被小红书阻断:{_notice}",
-                        "account_restricted": is_ban,
-                        "screenshot": self._take_screenshot("13_blocked_notice"),
-                    }
-
-                # 页面文字命中成功(小红书可能不跳转而是显示 toast)
-                try:
-                    body_text = self.page.inner_text("body")
-                    for kw in ["发布成功", "已发布", "审核中"]:
-                        if kw in body_text:
-                            logger.info(f"✓ 检测到页面文字: {kw}")
-                            self._take_screenshot("16_publish_success_text")
-                            note_id = self._fetch_latest_note_id_from_creator() or ""
-                            return {
-                                "success": True,
-                                "note_url": current_url,
-                                "note_id": note_id,
-                                "screenshot": self._take_screenshot("16_publish_success"),
-                            }
-                except Exception:
-                    pass
-
-                # URL 跳转到成功页/内容管理
-                success_indicators = [
-                    "creator/home",
-                    "creator/content",
-                    "/explore/",
-                    "/notePublish/success",
-                ]
-                for indicator in success_indicators:
-                    if indicator in current_url:
-                        logger.info(f"✓ 发布成功!URL变化: {current_url}")
-                        self._take_screenshot("16_publish_success")
-                        note_id = self._extract_note_id_from_url(current_url)
-                        return {
-                            "success": True,
-                            "note_url": current_url,
-                            "note_id": note_id,
-                            "wait_time": waited,
-                        }
-
-                if self._check_success_message():
-                    logger.info("✓ 发布成功!检测到成功提示")
-                    self._take_screenshot("16_publish_success")
-                    note_id = self._fetch_latest_note_id_from_creator() or ""
-                    return {
-                        "success": True,
-                        "note_url": self.page.url,
-                        "note_id": note_id,
-                        "wait_time": waited,
-                    }
-
-                # 错误弹窗(精确选择器,不取 body 全文;「遇到问题」是固有反馈入口非错误)
-                try:
-                    error_selectors = [
-                        ".error-message",
-                        ".toast-error",
-                        "[class*='error-tip']",
-                        "[class*='fail-tip']",
-                        ".el-message--error",
-                        ".notification-error",
-                    ]
-                    for err_sel in error_selectors:
-                        try:
-                            err_elem = self.page.query_selector(err_sel)
-                            if err_elem and err_elem.is_visible():
-                                error_text = err_elem.inner_text()
-                                logger.error(f"❌ 检测到错误弹窗: {error_text}")
-                                self._take_screenshot("13_error_detected")
-                                return {
-                                    "success": False,
-                                    "error": f"发布失败:{error_text[:500]}",
-                                    "screenshot": self._take_screenshot("13_publish_error"),
-                                }
-                        except Exception:
-                            continue
-
-                    page_text = self.page.inner_text("body")
-                    if "发布失败" in page_text or "内容违规" in page_text or "审核不通过" in page_text:
-                        logger.error("❌ 检测到发布失败文本!")
-                        self._take_screenshot("13_error_detected")
-                        return {
-                            "success": False,
-                            "error": f"发布失败:{page_text[:500]}",
-                            "screenshot": self._take_screenshot("13_publish_error"),
-                        }
-                except Exception as e:
-                    logger.warning(f"检查错误提示失败: {e}")
-
-                if waited % 6 == 0:
-                    logger.info(f"仍在等待发布完成... ({waited}/{max_wait}秒)")
-                    self._take_screenshot(f"16_waiting_{waited}s")
-
-            # 超时兜底:收口前再扫一次阻断回执(轮询间隙外新弹的 toast/迟到的处罚回执),
-            # 命中则带明确原因返回,不再报笼统"未检测到成功标志"。
-            _final_notice = self._scan_blocking_notice()
-            if _final_notice:
-                is_ban = self._notice_is_ban(_final_notice)
-                logger.warning(f"❌ 发布被阻断(超时收口扫得): {_final_notice!r} restricted={is_ban}")
-                return {
-                    "success": False,
-                    "error": f"发布被小红书阻断:{_final_notice}",
-                    "account_restricted": is_ban,
-                    "current_url": self.page.url,
-                    "screenshot": self._take_screenshot("13_blocked_notice"),
-                }
-            return {
-                "success": False,
-                "error": f"发布超时({max_wait}秒),未检测到成功标志",
-                "current_url": self.page.url,
-                "screenshot": self._take_screenshot("16_timeout"),
-            }
-
-        except Exception as e:
-            logger.error(f"发布失败: {e}")
-            return {
-                "success": False,
-                "error": str(e),
-                "screenshot": self._take_screenshot("16_exception"),
-            }
-
-    def _check_success_message(self) -> bool:
-        """检查页面上是否有成功提示。"""
-        for text in ("发布成功", "笔记已发布", "发布完成"):
-            try:
-                if self.page.query_selector_all(f"text={text}"):
-                    return True
-            except Exception:
-                continue
-        return False
-
-    def _extract_note_id_from_url(self, url: str) -> Optional[str]:
-        """从 URL 中提取笔记 ID(explore / discovery/item;成功页则回创作中心取)。"""
-        match = re.search(r'/explore/([a-f0-9]+)', url)
-        if match:
-            return match.group(1)
-        match = re.search(r'/discovery/item/([a-f0-9]+)', url)
-        if match:
-            return match.group(1)
-        if 'publish/success' in url or 'notePublish/success' in url:
-            return self._fetch_latest_note_id_from_creator()
+        png = host.screenshot(scale="css", timeout=3000)
+        pixels = np.asarray(Image.open(BytesIO(png)).convert("RGB"))
+        r, g, b = pixels.astype(np.int16).transpose(2, 0, 1)
+        red = (r > 180) & (g < 120) & (b < 140) & (r - g > 90) & (r - b > 60)
+        xs = np.flatnonzero(red.sum(axis=0) >= 10)
+        ys = np.flatnonzero(red.sum(axis=1) >= 20)
+        if (len(xs) < 44 or len(ys) < 22 or np.any(np.diff(xs) > 1) or np.any(np.diff(ys) > 1)
+                or red[np.ix_(ys, xs)].mean() < 0.5):
+            return None
+        box = host.bounding_box()
+        if not box:
+            return None
+        point = (float(box["x"] + xs.mean()), float(box["y"] + ys.mean()))
+        if host.evaluate("(el, [x,y]) => document.elementFromPoint(x,y) === el", point):
+            return point
         return None
 
-    def _fetch_latest_note_id_from_creator(self) -> Optional[str]:
-        """从创作中心笔记管理页提取最新发布的 24 位 hex note_id(可能取不到 → None)。
+    def step7_click_publish_and_wait(self, max_wait: int = 30) -> Dict[str, Any]:
+        """只提交一次。按主框架导航、可见回执判定，未知结果交人工核对。"""
+        self.current_step = 7
+        page = self.page
+        success_url = None
+        submitted = False
+        login = page.locator(".sso-login-wrapper:visible, button.beer-login-btn:visible")
 
-        §6.4 坑说明:返回契约允许 success=True 但 note_id=""(只有 note_url)。
-        """
-        try:
-            logger.info("[发布] 从创作中心获取最新笔记 ID...")
-            note_mgmt_urls = [
-                "https://creator.xiaohongshu.com/publish/publish?source=official",
-                "https://creator.xiaohongshu.com/creator/home",
-            ]
-            for url in note_mgmt_urls:
-                try:
-                    self.page.goto(url, wait_until="domcontentloaded", timeout=15000)
-                    time.sleep(3)
-                    html = self.page.content()
-                    patterns = [
-                        r'"noteId"\s*:\s*"([a-f0-9]{24})"',
-                        r'"note_id"\s*:\s*"([a-f0-9]{24})"',
-                        r'/explore/([a-f0-9]{24})',
-                        r'/discovery/item/([a-f0-9]{24})',
-                        r'"id"\s*:\s*"([a-f0-9]{24})"',
-                    ]
-                    for pattern in patterns:
-                        ids = re.findall(pattern, html)
-                        if ids:
-                            note_id = ids[0]
-                            logger.info(f"[发布] 从 {url} 提取到 note_id: {note_id}")
-                            return note_id
+        # 只处理本次点击后由主框架发起的提交，排除同页上先前请求的迟到回执。
+        publish_request = None
+        receipt_id = None
 
-                    links = self.page.query_selector_all("a[href*='/explore/'], a[href*='/discovery/item/']")
-                    for link in links[:3]:
-                        href = link.get_attribute("href") or ""
-                        match = re.search(r'(?:/explore/|/discovery/item/)([a-f0-9]{24})', href)
-                        if match:
-                            note_id = match.group(1)
-                            logger.info(f"[发布] 从链接提取到 note_id: {note_id}")
-                            return note_id
-                except Exception as e:
-                    logger.debug(f"[发布] {url} 获取失败: {e}")
-                    continue
+        def on_request(request):
+            nonlocal publish_request
+            if (publish_request is None and request.method == "POST"
+                    and request.url.split("?", 1)[0] == "https://edith.xiaohongshu.com/web_api/sns/v2/note"
+                    and request.frame == page.main_frame):
+                publish_request = request
 
-            # 兜底:点击「笔记管理」侧边栏(拟人化点击,禁裸 element.click)
+        def on_response(response):
+            nonlocal receipt_id
+            if response.request != publish_request:
+                return
             try:
-                note_mgmt_btn = self.page.query_selector("text=笔记管理")
-                if note_mgmt_btn:
-                    self.human.click(note_mgmt_btn, reason="笔记管理侧边栏")
-                    time.sleep(3)
-                    html = self.page.content()
-                    ids = re.findall(r'"noteId"\s*:\s*"([a-f0-9]{24})"', html)
-                    if ids:
-                        note_id = ids[0]
-                        logger.info(f"[发布] 从笔记管理页提取到 note_id: {note_id}")
-                        return note_id
-            except Exception:
-                pass
+                if response.status != 200:
+                    return
+                body = response.json()
+                note_id = body.get("data", {}).get("id")
+                if (body.get("success") is True and type(body.get("result")) is int and body["result"] == 0
+                        and isinstance(note_id, str) and re.fullmatch("[a-fA-F0-9]{24}", note_id)):
+                    receipt_id = note_id
+            except Exception as exc:
+                logger.debug(f"发布回执不可读，继续核对页面：{type(exc).__name__}")
 
-            logger.warning("[发布] 无法从创作中心提取 note_id")
-            self._take_screenshot("17_creator_no_note_id")
-            return None
+        def on_navigation(frame):
+            # 成功页几秒后自动返回，必须在点击前开始监听并保留首个成功 URL。
+            nonlocal success_url
+            if frame != page.main_frame or success_url:
+                return
+            url = urlsplit(frame.url)
+            success_page = (url.hostname == "creator.xiaohongshu.com"
+                            and url.path.rstrip("/") in ("/publish/success", "/notePublish/success"))
+            if success_page or self._extract_note_id_from_url(frame.url):
+                success_url = frame.url
 
-        except Exception as e:
-            logger.warning(f"[发布] 从创作中心获取 note_id 失败: {e}")
-            return None
+        try:
+            current = urlsplit(page.url)
+            if "login" in current.path.lower() or login.count():
+                return {"success": False, "need_manual_login": True, "error": "发布前需要重新登录"}
+            if current.hostname != "creator.xiaohongshu.com" or current.path.rstrip("/") != "/publish/publish":
+                return {"success": False, "error": "已离开创作平台发布页，未提交"}
+
+            self.human.press_key("Escape", reason="收起话题或提及浮层")
+            self._take_screenshot("12_before_publish")
+            if page.locator("xhs-publish-btn:visible:is([submit-disabled=true i],[submit-loading=true i])").count():
+                gate = self.wait_for_submit_enabled(timeout=max_wait)
+                if not gate["ready"]:
+                    return {"success": False, "error": f"发布按钮未就绪，未点击：{gate['observed']}"}
+
+            target = self._locate_publish_target()
+            if not target:
+                return {"success": False, "error": "未找到唯一可用的发布按钮",
+                        "screenshot": self._take_screenshot("12_no_publish_button")}
+            if self._check_success_message():
+                return {"success": False, "submission_uncertain": True, "error": "已存在成功提示，请人工核对发布状态"}
+
+            page.on("framenavigated", on_navigation)
+            page.on("request", on_request)
+            page.on("response", on_response)
+            submitted = True
+            self.human.click(target, random_offset=False, reason="确认发布")
+            deadline = time.monotonic() + max_wait
+            while not success_url and not receipt_id:
+                notice = self._scan_blocking_notice()
+                needs_login = "login" in urlsplit(page.url).path.lower() or login.count()
+                confirmed = self._check_success_message()
+                if success_url or receipt_id:
+                    break
+                if needs_login:
+                    return {"success": False, "error": "提交后需要重新登录，请先人工核对发布状态",
+                            "need_manual_login": True, "submission_uncertain": True}
+                if notice:
+                    if re.search("网络错误|网络异常|超时|Network Error", notice, re.I):
+                        return {"success": False, "submission_uncertain": True,
+                                "error": f"提交结果未确认，请人工核对：{notice}"}
+                    return {"success": False, "error": f"发布被小红书阻断:{notice}",
+                            "account_restricted": self._notice_is_ban(notice),
+                            "screenshot": self._take_screenshot("13_blocked_notice")}
+                if confirmed:
+                    success_url = page.url
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                page.wait_for_timeout(100)
+            if success_url and not receipt_id:
+                # 页面可能比回执先跳转。短暂派发网络事件，不能因为等 ID 丢掉已确认的成功。
+                grace = time.monotonic() + 0.5
+                while not receipt_id and not page.is_closed() and time.monotonic() < grace:
+                    page.wait_for_timeout(50)
+        except Exception as exc:
+            if not success_url and not receipt_id:
+                logger.error(f"发布失败: {exc}")
+                return {"success": False, "submission_uncertain": submitted,
+                        "error": f"提交结果未确认，请人工核对：{exc}" if submitted else str(exc),
+                        "screenshot": self._take_screenshot("16_exception")}
+        finally:
+            if submitted:
+                page.remove_listener("request", on_request)
+                page.remove_listener("response", on_response)
+                page.remove_listener("framenavigated", on_navigation)
+
+        if success_url or receipt_id:
+            self._take_screenshot("16_publish_success")
+            if receipt_id:
+                return {"success": True, "note_url": f"https://www.xiaohongshu.com/explore/{receipt_id}",
+                        "note_id": receipt_id}
+            return {"success": True, "note_url": success_url,
+                    "note_id": self._extract_note_id_from_url(success_url) or ""}
+        return {"success": False, "submission_uncertain": True, "current_url": page.url,
+                "error": "提交结果未确认，请在笔记管理中人工核对，避免重复发布",
+                "screenshot": self._take_screenshot("16_timeout")}
+
+    def _check_success_message(self) -> bool:
+        """只认可见的结果提示，排除编辑器正文和侧栏文案。"""
+        messages = self.page.locator(
+            ":is([role=status],[role=alert],[role=dialog],[class*=toast i],"
+            "[class*=message i],[class*=success i]):visible"
+            ":not([contenteditable],[contenteditable] *,:has([contenteditable]),aside,aside *,nav,nav *)"
+        )
+        return messages.filter(has_text=re.compile(r"^\s*(?:发布成功|笔记已发布|发布完成)[！!]?\s*$")).count() > 0
+
+    def _extract_note_id_from_url(self, url: str) -> Optional[str]:
+        """仅接受小红书详情路径或发布成功页显式返回的笔记 ID。"""
+        parsed = urlsplit(url)
+        if parsed.hostname == "www.xiaohongshu.com":
+            match = re.fullmatch(r"/(?:explore|discovery/item)/([a-f0-9]{24})/?", parsed.path)
+            return match.group(1) if match else None
+        if (parsed.hostname == "creator.xiaohongshu.com"
+                and parsed.path.rstrip("/") in ("/publish/success", "/notePublish/success")):
+            params = parse_qs(parsed.query)
+            for name in ("noteId", "note_id"):
+                value = params.get(name, [""])[0]
+                if re.fullmatch("[a-f0-9]{24}", value):
+                    return value
+        return None

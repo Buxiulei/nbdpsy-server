@@ -353,6 +353,10 @@ class _TopicEl:
     def __init__(self, page):
         self._page = page
 
+    def evaluate(self, js):
+        assert "matches('.tiptap.ProseMirror')" in js
+        return False  # 此夹具模拟旧版编辑器
+
     def inner_text(self):
         return self._page.body
 
@@ -368,7 +372,7 @@ class _TopicPage:
         self.content_el = _TopicEl(self)
         self.keyboard = self
 
-    def query_selector(self, sel):
+    def query_selector(self, sel, *, strict=False):
         return self.content_el if "contenteditable" in sel or "正文" in sel else None
 
     def evaluate(self, js, arg=None):

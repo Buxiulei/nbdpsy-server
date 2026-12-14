@@ -34,6 +34,7 @@ from app.core.security import decrypt_cookies
 from app.imagegen.postprocess import dewatermark_all
 from app.models.publish_job import PublishJob
 from app.models.xhs_account import XhsAccount
+from app.publish.policy import SUBMISSION_UNCERTAIN_ERROR
 from app.publish.queue import AccountLocks, PublishQueue
 
 
@@ -360,6 +361,11 @@ class PublishScheduler:
                 job.status = "failed"
                 job.started_at = None
                 job.error = result.error or "账号被小红书限制发布(违规/处罚态)"
+            elif getattr(result, "submission_uncertain", False):
+                # 平台可能已收稿，保留现场提示供人工核对。
+                job.status = "failed"
+                job.started_at = None
+                job.error = result.error or SUBMISSION_UNCERTAIN_ERROR
             else:
                 delays = settings.retry_delays
                 if job.retries < len(delays):

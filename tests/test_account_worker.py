@@ -282,6 +282,25 @@ def test_publish_account_restricted_fails_immediately(wdb, monkeypatch):
     assert "账号禁发" in job.error
 
 
+def test_publish_uncertain_submission_stops_worker_retry(wdb, monkeypatch):
+    """平台可能已收稿，下一次派发也不能再次提交。"""
+    db_path, engine = wdb
+    account_id = _make_account(engine)
+    job_id = _make_job(engine, account_id, retries=1)
+    result = PublishResult(success=False, error="提交后超时，请人工核对")
+    result.submission_uncertain = True
+    calls = []
+    _patch_publish_once(monkeypatch, result, calls)
+
+    aw.run_publish_job(db_path, account_id, job_id)
+    aw.run_publish_job(db_path, account_id, job_id)
+
+    job = _get_job(engine, job_id)
+    assert len(calls) == 1
+    assert job.status == "failed" and job.error == result.error
+    assert job.retries == 1 and job.next_retry_at is None and job.started_at is None
+
+
 def test_publish_retry_exhausted_to_failed(wdb, monkeypatch):
     """重试耗尽(retries 预置为 len(delays))→ 再失败一次即终态 failed。"""
     db_path, engine = wdb

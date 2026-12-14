@@ -546,7 +546,7 @@ class _MentionPage:
         self.content_el = _MentionEl(self)
         self.keyboard = self
 
-    def query_selector(self, sel):
+    def query_selector(self, sel, *, strict=False):
         return self.content_el if "contenteditable" in sel or "正文" in sel else None
 
     def evaluate(self, js, arg=None):

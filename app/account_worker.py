@@ -333,6 +333,7 @@ def run_publish_job(db_path: str, account_id: int, job_id: int) -> None:
             result.error,
             job["retries"],
             settings.retry_delays,
+            submission_uncertain=bool(getattr(result, "submission_uncertain", False)),
         )
         applied = getattr(result, "applied", None)
         _apply_publish_decision(

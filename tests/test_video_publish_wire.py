@@ -179,6 +179,43 @@ def test_publish_note_submit_gate_blocks_publish(patched_sync_client):
     assert "step7" not in holder["atomic"].calls
 
 
+def test_publish_once_propagates_uncertain_submission(patched_sync_client, monkeypatch):
+    """从实际的 publish_note 走到 publish_once，途中不能丢掉已提交信号。"""
+    sc, _ = patched_sync_client
+    monkeypatch.setattr(sc.SyncClient, "start", lambda self: {"success": True})
+    monkeypatch.setattr(sc.SyncClient, "stop", lambda self: None)
+    error = "已点击发布但未确认结果，请人工核对"
+    monkeypatch.setattr(
+        sc.XHSPublishAtomicTasks, "step7_click_publish_and_wait",
+        lambda self, max_wait: {"success": False, "submission_uncertain": True, "error": error},
+    )
+
+    result = sc.publish_once(1, [], "标题", "正文", [], video_path="/data/a.mp4")
+
+    assert not result.success and result.error == error
+    assert result.submission_uncertain is True
+    assert not result.account_restricted and not result.need_manual_login
+
+
+@pytest.mark.parametrize("submitted", [False, True])
+def test_publish_once_propagates_step7_login_required(patched_sync_client, monkeypatch, submitted):
+    """提交前后发现登录失效时，登录与提交状态应分别传回。"""
+    sc, _ = patched_sync_client
+    monkeypatch.setattr(sc.SyncClient, "start", lambda self: {"success": True})
+    monkeypatch.setattr(sc.SyncClient, "stop", lambda self: None)
+    failure = {"success": False, "need_manual_login": True, "error": "需要重新登录"}
+    if submitted:
+        failure["submission_uncertain"] = True
+    monkeypatch.setattr(
+        sc.XHSPublishAtomicTasks, "step7_click_publish_and_wait", lambda self, max_wait: failure,
+    )
+
+    result = sc.publish_once(1, [], "标题", "正文", ["/tmp/a.png"])
+
+    assert not result.success and result.need_manual_login
+    assert result.submission_uncertain is submitted
+
+
 def test_publish_once_forwards_video_path(monkeypatch):
     """publish_once 把 video_path 透传给 publish_note(别在这一层丢参数)。"""
     from app.browser import sync_client as sc
