@@ -7,6 +7,10 @@ D4:把"浏览器启动失败 / 页面超时 / 异常"归为 status='error'(带 r
 隔离手法:monkeypatch SyncClient 的 start/check_login/stop,完全不触发真实 Camoufox。
 """
 
+from types import SimpleNamespace
+
+import pytest
+
 from app.browser import sync_client
 from app.browser.sync_client import SyncClient
 
@@ -125,3 +129,36 @@ def test_check_login_api_unreachable_falls_back_to_dom_valid(monkeypatch):
     monkeypatch.setattr(SyncClient, "_detect_login", lambda self: {"is_logged_in": True, "profile_url": "u"})
     monkeypatch.setattr(SyncClient, "_get_user_info", lambda self, url: {"nickname": "y"})
     assert cli.check_login()["status"] == "valid"
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ({"success": True, "data": {"guest": True}}, False),
+        ({"success": True, "data": {"guest": False}}, True),
+        ({"success": False, "data": {"guest": False}}, None),
+        ({"success": True, "data": {}}, None),
+        ({"code": -100}, False),
+        ({"msg": "登录已过期，请重新登录"}, False),
+    ],
+)
+def test_api_login_status_distinguishes_guest_from_unknown(response, expected):
+    cli = _client()
+    cli.page = SimpleNamespace(evaluate=lambda js: response)
+    assert cli._api_login_status() is expected
+
+
+def test_check_login_api_unreachable_with_only_avatar_is_inconclusive(monkeypatch):
+    """游客也能看到笔记作者头像，不能凭它刷新账号的有效状态。"""
+    cli = _client()
+    monkeypatch.setattr(SyncClient, "_is_captcha", lambda self: False)
+    monkeypatch.setattr(SyncClient, "_api_login_status", lambda self: None)
+    cli._last_detect = {
+        "is_logged_in": True,
+        "profile_url": None,
+        "signals": {"has_user_class": True, "has_reds_avatar": True},
+    }
+    result = cli.check_login()
+    assert result["status"] == "error"
+    assert result["reason"]
+    assert result["user_info"] is None

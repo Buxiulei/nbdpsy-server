@@ -607,7 +607,7 @@ class SyncClient:
     def _api_login_status(self) -> Optional[bool]:
         """用小红书官方 API 权威判定登录态（在浏览器页内 fetch，用真实会话 cookie）。
 
-        返回 ``True``=已登录 / ``False``=登录已过期 / ``None``=不可达(降级 DOM 启发式)。
+        返回 ``True``=已登录 / ``False``=游客或登录已过期 / ``None``=未决(降级 DOM 启发式)。
 
         为什么需要它：``DETECT_LOGIN_JS`` 是 DOM 启发式，explore 页登出态下仍会渲染
         笔记内容，容易把"未登录"误判成"已登录"(假阳性)—— 实测过期 cookie 也被判 valid，
@@ -616,35 +616,34 @@ class SyncClient:
         fetch 同站子域 edith.xiaohongshu.com 合法(小红书自家前端亦如此调用)。
         """
         js = """async () => {
-          try {
-            const r = await fetch('https://edith.xiaohongshu.com/api/sns/web/v2/user/me',
-                                  {credentials: 'include'});
-            const j = await r.json();
-            if (j && j.success && j.data && j.data.guest === false) return 'valid';
-            if (j && (j.code === -100 || String(j.msg || '').indexOf('登录已过期') >= 0)) return 'expired';
-            return 'unknown';
-          } catch (e) { return 'error'; }
+          const r = await fetch('https://edith.xiaohongshu.com/api/sns/web/v2/user/me',
+                                {credentials: 'include'});
+          return r.json();
         }"""
         try:
             res = self.page.evaluate(js)
         except Exception as e:
             logger.warning(f"[api_login] 验活 API 调用异常，降级 DOM 启发式: {e}")
             return None
-        if res == "valid":
-            return True
-        if res == "expired":
-            return False
-        logger.warning(f"[api_login] 验活 API 未决(res={res})，降级 DOM 启发式")
+        if isinstance(res, dict):
+            if res.get("code") == -100 or "登录已过期" in str(res.get("msg", "")):
+                return False
+            data = res.get("data")
+            if res.get("success") is True and isinstance(data, dict):
+                guest = data.get("guest")
+                if isinstance(guest, bool):
+                    return not guest
+        logger.warning("[api_login] 验活 API 未决，降级 DOM 启发式")
         return None
 
     def check_login(self, probe_user_id: Optional[str] = None) -> Dict[str, Any]:
         """检查登录态,返回 ``{status, user_info, wall?}``。
 
         status: 'valid'(已登录,附 user_info)| 'invalid'(未登录)| 'captcha'(验证码拦截)
-        | 'restricted'(cookie 有效但账号被挂风控验证墙,附 ``wall`` 取证)。
+        | 'restricted'(cookie 有效但账号被挂风控验证墙,附 ``wall`` 取证) | 'error'(无法确认)。
 
         判定优先级：官方 API 地面真值 > DOM 启发式。API 明确过期 → 直接 invalid；
-        API 明确登录 → valid；API 不可达才回落到原 DOM 启发式(避免 API 抖动误杀好号)。
+        API 明确登录 → valid；API 未决时，DOM 必须有“我”的主页链接才能判定登录。
 
         ``probe_user_id`` 给定时,在判定为 valid 后**再加一次**他人主页导航探风控墙
         (见 ``_probe_peer_profile``);不给或探测失败则退化为原来的首页判定。
@@ -662,8 +661,16 @@ class SyncClient:
 
         detect = self._last_detect or self._detect_login()
         # API 不可达时才用 DOM 结论把关；API 明确登录(True)则不被 DOM 假阴性否决。
-        if api is None and not detect.get("is_logged_in"):
-            return {"status": "invalid", "user_info": None}
+        if api is None:
+            if not detect.get("is_logged_in"):
+                return {"status": "invalid", "user_info": None}
+            if not detect.get("profile_url"):
+                # 游客也可见笔记作者头像，不能用它刷新账号的有效状态。
+                return {
+                    "status": "error",
+                    "user_info": None,
+                    "reason": "登录接口未能确认身份，页面也未找到“我”的主页链接，请稍后重试",
+                }
 
         user_info = self._get_user_info(detect.get("profile_url"))
         # cookie 本身有效,但账号可能被挂验证墙:探他人主页可达性。撞墙 → restricted,

@@ -24,6 +24,12 @@ let serverUrl = 'https://mcp.nbdpsy.com';
 // 列表加载 / 点击注入的准入判断都从这里读，不直接读输入框，避免"改了输入框没保存"导致
 // 列表按新 key 拉、注入却用旧 storage key 的不一致。
 let savedApikey = '';
+const accountCards = new Map();
+
+// 只记本机明确遇到登录提示的时间，按服务器和账号隔离。
+function loginHintKey(id) {
+    return `loginRequired:${new URL(serverUrl).origin}:${id}`;
+}
 
 document.addEventListener('DOMContentLoaded', async () => {
     console.log('[NBDpsy] Popup 加载');
@@ -98,7 +104,7 @@ function showRemoteResult(r) {
 
 // cookie_status → 中文徽标文案（禁 emoji）。checking 为检测进行中的瞬时态（非库值）。
 const ACCOUNT_STATUS_LABEL = {
-    valid: '有效',
+    valid: '刚检测有效',
     invalid: '失效',
     captcha: '验证',
     restricted: '风控',
@@ -118,6 +124,8 @@ const AVATAR_FALLBACK = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/s
 // key 取已保存的 savedApikey（与注入路径同源的 storage 值），不直接读输入框——
 // 否则用户改了输入框但没点"保存配置"时，列表会按新 key 拉、而点击注入仍用 storage 里的旧 key。
 async function loadAccounts() {
+    accountCards.clear();
+    elements.btnRefreshAccounts.title = '读取后台已保存的检测记录';
     const key = savedApikey;
     const base = serverUrl.replace(/\/+$/, '');
     if (!base || !key) {
@@ -144,7 +152,10 @@ async function loadAccounts() {
     }
     let data = {};
     try { data = await resp.json(); } catch (e) { data = {}; }
-    renderAccounts(data.accounts || []);
+    const accounts = data.accounts || [];
+    const hints = await chrome.storage.local.get(accounts.map(acc => loginHintKey(acc.id)));
+    for (const acc of accounts) acc.loginRequiredAt = hints[loginHintKey(acc.id)];
+    renderAccounts(accounts);
 }
 
 // 渲染一行占位/提示文案。
@@ -168,6 +179,36 @@ function renderAccounts(accounts) {
     }
 }
 
+// /api/accounts 的无时区时间来自 datetime.utcnow()，不能按浏览器本地时间解析。
+function accountTime(iso) {
+    if (!iso) return NaN;
+    return Date.parse(/(Z|[+-]\d\d:\d\d)$/i.test(iso) ? iso : iso + 'Z');
+}
+
+function showLastCheck(badge, acc) {
+    const checked = accountTime(acc.last_check_at);
+    const login = accountTime(acc.last_login_at);
+    const elapsed = Date.now() - checked;
+    const status = acc.cookie_status || 'unknown';
+    if ((status === 'valid' || status === 'invalid') && login > checked) {
+        setBadge(badge, 'unknown', '待复检');
+    } else if (status !== 'valid') {
+        setBadge(badge, status);
+    } else if (acc.loginRequiredAt > checked) {
+        setBadge(badge, 'unknown', '无痕窗口需登录');
+    } else if (!Number.isFinite(checked) || elapsed < 0 || elapsed > 24 * 3600000) {
+        setBadge(badge, 'unknown', '待复检');
+    } else {
+        const minutes = Math.floor(elapsed / 60000);
+        const ago = minutes >= 60 ? `${Math.floor(minutes / 60)}小时前` : `${minutes}分钟前`;
+        setBadge(badge, 'valid', minutes ? ago + '有效' : null);
+    }
+    badge.title = Number.isFinite(checked)
+        ? `上次后台检测 ${new Date(checked).toLocaleString('zh-CN')}（本地时间）`
+        : '缺少后台检测时间';
+    badge.title += '。点击「检测」可重新检查后台登录状态';
+}
+
 // 用 DOM API 构造卡片（名称用 textContent 防注入）。卡片是 div（不能用 button，
 // 内部要嵌「检测」「打开」两个动作按钮，button 不可嵌套）。检测=验 cookie 活性；打开=开无痕注入。
 function buildAccountCard(acc) {
@@ -188,10 +229,9 @@ function buildAccountCard(acc) {
     const name = document.createElement('span');
     name.className = 'account-name';
     name.textContent = acc.nickname || acc.name || `账号 ${acc.id}`;
-    const status = acc.cookie_status || 'unknown';
     const badge = document.createElement('span');
-    badge.className = `account-badge ${status}`;
-    badge.textContent = ACCOUNT_STATUS_LABEL[status] || status;
+    accountCards.set(acc.id, { acc, badge });
+    showLastCheck(badge, acc);
     // 徽标挂到卡片上，检测轮询时原地改文案/配色，无需重渲染整卡。
     card.dataset.badge = '';
     meta.appendChild(name);
@@ -205,7 +245,7 @@ function buildAccountCard(acc) {
     detectBtn.type = 'button';
     detectBtn.className = 'account-detect-btn';
     detectBtn.textContent = '检测';
-    detectBtn.title = '检测该账号 cookie 是否仍有效';
+    detectBtn.title = '在后台重新检测此账号的登录状态';
     detectBtn.addEventListener('click', () =>
         triggerCookieCheck(acc.id, badge, detectBtn));
 
@@ -215,7 +255,7 @@ function buildAccountCard(acc) {
     openBtn.className = 'account-open-btn';
     openBtn.title = '开无痕窗口注入该账号 cookie 打开小红书';
     openBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
-    openBtn.addEventListener('click', () => openAccountSessionFromCard(acc.id));
+    openBtn.addEventListener('click', () => openAccountSessionFromCard(acc.id, acc.user_id));
 
     actions.appendChild(detectBtn);
     actions.appendChild(openBtn);
@@ -228,12 +268,13 @@ function buildAccountCard(acc) {
 
 // 把徽标原地改成某状态（含 checking 瞬时态）；复用 ACCOUNT_STATUS_LABEL 与配色 class。
 function setBadge(badge, status, textOverride) {
+    badge.title = '';
     badge.className = `account-badge ${status}`;
     badge.textContent = textOverride || ACCOUNT_STATUS_LABEL[status] || status;
 }
 
 // 触发后端 cookie 活性巡检并在本卡轮询到终态。检测约 20-40s，popup 保持打开即可看到结果；
-// 即便中途关掉 popup，后端仍会把 cookie_status 写回库，下次打开刷新列表照样是真实态，结果不丢。
+// 中途关掉 popup，后台仍会保存明确的检测结果，下次打开可查看。
 async function triggerCookieCheck(accountId, badge, detectBtn) {
     if (!savedApikey) {
         showMessage('error', '请先填写并保存 apikey');
@@ -295,10 +336,10 @@ async function triggerCookieCheck(accountId, badge, detectBtn) {
         if (st === 'error') {
             // error 是基础设施失败（浏览器起不来/超时），不代表 cookie 失效，不误伤成"失效"。
             setBadge(badge, 'error', '检测异常');
-            showMessage('info', `检测未完成（非 cookie 失效）: ${data.reason || '基础设施错误'}，可稍后重试`);
+            showMessage('info', `后台未能确认登录状态（${data.reason || '检测异常'}），可稍后重试`);
         } else {
             setBadge(badge, st);
-            const msg = { valid: '该账号 cookie 有效', invalid: '该账号 cookie 已失效，需重新扫码登录', captcha: '被验证码/滑块拦截，需人工过验证', restricted: '该账号被小红书挂了风控验证墙（cookie 没失效），请用手机小红书 App 扫码验证身份后重新检测；若提示请求太频繁，先晾一阵别再操作该号' }[st] || `检测完成: ${st}`;
+            const msg = { valid: '后台刚检测到该账号已登录。无痕窗口的登录状态请以打开后的页面为准', invalid: '后台检测到该账号已失效，需重新扫码登录', captcha: '被验证码/滑块拦截，需人工过验证', restricted: '该账号被小红书挂了风控验证墙（cookie 没失效），请用手机小红书 App 扫码验证身份后重新检测；若提示请求太频繁，先晾一阵别再操作该号' }[st] || `检测完成: ${st}`;
             showMessage(st === 'valid' ? 'success' : 'info', msg);
             // 有效时后端可能补全了 nickname/red_id/avatar，刷新列表拉最新信息。
             if (st === 'valid') loadAccounts();
@@ -314,7 +355,7 @@ async function triggerCookieCheck(accountId, badge, detectBtn) {
 
 // 点击账号卡片：触发 service worker 开无痕窗注入。聚焦新窗口会关闭 popup，
 // 故这里只"点火"，结果由 SW 写入 storage，popup 下次打开或仍在时经 onChanged 展示。
-async function openAccountSessionFromCard(accountId) {
+async function openAccountSessionFromCard(accountId, userId) {
     if (!savedApikey) {
         showMessage('error', '请先填写并保存 apikey');
         return;
@@ -322,17 +363,34 @@ async function openAccountSessionFromCard(accountId) {
     await chrome.storage.local.remove('accountSessionResult');
     chrome.action?.setBadgeText?.({ text: '' });
     showMessage('info', '正在打开无痕窗口并注入该账号 cookie...');
-    chrome.runtime.sendMessage({ action: 'openAccountSession', accountId });
+    chrome.runtime.sendMessage({ action: 'openAccountSession', accountId, userId });
 }
 
-// 展示无痕注入结果（成功/部分失败/失败），并清一次性标记与徽标。
+// 无痕窗口的实际登录结果只提示在本地，不覆盖后台检测记录。
 function showAccountSessionResult(r) {
     if (!r) return;
+    const card = accountCards.get(r.accountId);
+    if (card && (r.success || r.loginRequired)) {
+        const { acc, badge } = card;
+        const key = loginHintKey(r.accountId);
+        if (r.success) {
+            delete acc.loginRequiredAt;
+            chrome.storage.local.remove(key);
+        } else {
+            acc.loginRequiredAt = r.ts;
+            chrome.storage.local.set({ [key]: r.ts });
+        }
+        // 只更新列表里的绿标和待复检提示，避免用加载时的快照覆盖手动检测。
+        if (badge.classList.contains('valid') || badge.classList.contains('unknown')) {
+            showLastCheck(badge, acc);
+        }
+    }
     if (r.success) {
-        const failNote = r.failed ? `，${r.failed} 条失败` : '';
-        showMessage('success', `已在无痕窗口打开账号（注入 ${r.injected} 条 cookie${failNote}）。若未见新窗口，请到 chrome://extensions 勾选「在无痕模式下启用」`);
+        showMessage('success', '已确认无痕窗口中的账号已登录');
+    } else if (r.loginRequired) {
+        showMessage('error', r.error || '无痕窗口需要重新登录，请点「打开隐私窗口登录」扫码更新账号');
     } else {
-        showMessage('error', `打开失败: ${r.error || '未知错误'}`);
+        showMessage('error', r.error || '无法确认无痕窗口的登录状态');
     }
     chrome.storage.local.remove('accountSessionResult');
     chrome.action?.setBadgeText?.({ text: '' });
