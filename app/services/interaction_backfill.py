@@ -52,6 +52,7 @@ from typing import Any, Optional
 
 from loguru import logger
 from sqlalchemy import or_, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.browser.account_locks import account_locks
 from app.browser.browser_gate import browser_slot
@@ -478,6 +479,12 @@ def _no_plan(
     }
 
 
+def _valid_retry_note_ids(ids: object) -> bool:
+    return isinstance(ids, list) and bool(ids) and all(
+        isinstance(note_id, str) and note_id and note_id == note_id.strip() for note_id in ids
+    )
+
+
 async def plan_round(
     session,
     scope: str,
@@ -485,6 +492,7 @@ async def plan_round(
     actor_account_id: Optional[int] = None,
     limit: Optional[int] = None,
     now: Optional[datetime] = None,
+    retry_note_ids: list[str] | None = None,
 ) -> dict:
     """规划一轮补量:挑 actor + 挑篇,**已按四层闸里的前两层 + 两个断路器截断**。
 
@@ -543,6 +551,8 @@ async def plan_round(
     now = now or datetime.utcnow()
     if scope not in SCOPES:
         return _no_plan(f"未知 scope: {scope}")
+    if retry_note_ids is not None and not _valid_retry_note_ids(retry_note_ids):
+        return _no_plan("retry_note_ids 必须是非空笔记 ID 列表")
 
     accounts = (await session.execute(select(XhsAccount))).scalars().all()
     by_id = {a.id: a for a in accounts}
@@ -594,6 +604,15 @@ async def plan_round(
         .scalars()
         .all()
     )
+
+    # 定向重试只收窄候选。限额、冷却和熔断仍按完整台账计算。
+    retry_pairs = None
+    if retry_note_ids is not None:
+        requested = set(retry_note_ids)
+        retry_pairs = {
+            (row.actor_account_id, row.note_id) for row in ledger
+            if row.note_id in requested and row.action in ACTIONS and row.status == "error"
+        }
 
     # ── 不计入「号半死」连败的篇(2026-09-08)──
     # hold 名单 = 我方翻页够不着;platform_missing = 平台上已经没了。
@@ -768,6 +787,7 @@ async def plan_round(
         eligible = [
             n for n in notes
             if n.account_id != aid  # 不给自己点赞
+            and (retry_pairs is None or (aid, n.note_id) in retry_pairs)
             and not any(_note_state(ledger, aid, n.note_id, now))
         ]
         if not eligible:
@@ -817,6 +837,14 @@ async def plan_round(
         }
         for n in eligible[:take]
     ]
+    for target in targets:
+        done = tuple(
+            row.action for row in ledger
+            if row.actor_account_id == actor_id and row.note_id == target["note_id"]
+            and row.action in ACTIONS and row.status in _COMPLETE_STATUSES
+        )
+        if done:
+            target["completed_actions"] = done
     return {
         "actor_account_id": actor_id,
         "targets": targets,
@@ -984,16 +1012,42 @@ async def execute(account_id: int, payload: dict) -> dict:
     scope = payload.get("scope") or SCOPE_ACCOUNT
     target_account_id = payload.get("target_account_id")
     limit = payload.get("limit")
+    options = {}
+    if "retry_note_ids" in payload:
+        if not _valid_retry_note_ids(payload["retry_note_ids"]):
+            return {"error": "retry_note_ids 必须是非空笔记 ID 列表"}
+        options["retry_note_ids"] = payload["retry_note_ids"]
+    # 内部重试单保留独立 scope，旧执行器不认识它时只能拒绝，不能扩大到全池。
+    if scope == "retry":
+        actor = payload.get("actor_account_id")
+        if not options or type(actor) is not int or actor != account_id:
+            return {"error": "定向重试必须指定本账号和非空笔记 ID 列表"}
+        scope = SCOPE_NEWCOMER
+    verify_only = payload.get("verify_only", {})
+    if not isinstance(verify_only, dict) or any(
+        note_id not in options.get("retry_note_ids", ())
+        or not isinstance(actions, list) or not actions or any(a not in ACTIONS for a in actions)
+        for note_id, actions in verify_only.items()
+    ):
+        return {"error": "verify_only 必须按重试笔记 ID 指定只读核验的动作列表"}
     try:
         async with get_session() as session:
             # 执行时重挑一次(不是用登记时的快照):排队期间日配额可能已被别的轮次吃掉
             plan = await plan_round(
-                session, scope, target_account_id, account_id, limit
+                session, scope, target_account_id, account_id, limit, **options
             )
         targets = plan["targets"]
         if not targets:
             # 没得可做**不是失败**:补完了、达上限了都走这条路,任务落 done 附 reason
             return {**_empty_result(), "reason": plan["reason"]}
+
+        for target in targets:
+            actions = verify_only.get(target["note_id"], ())
+            verify = tuple(
+                a for a in ACTIONS if a in actions and a not in target.get("completed_actions", ())
+            )
+            if verify:
+                target["verify_only_actions"] = verify
 
         cookies = await load_account_cookies(account_id)
         if not cookies:
@@ -1140,6 +1194,8 @@ def _interact_one(page, account_id: int, target: dict) -> tuple[dict, Optional[d
     profile_url = (
         f"https://www.xiaohongshu.com/user/profile/{target['publisher_user_id']}"
     )
+    completed = target.get("completed_actions", ())
+    options = {k: target[k] for k in ("completed_actions", "verify_only_actions") if target.get(k)}
     try:
         outcome = interact_with_note(
             page,
@@ -1148,6 +1204,7 @@ def _interact_one(page, account_id: int, target: dict) -> tuple[dict, Optional[d
             target["title"],
             note_id=target["note_id"],
             xsec_token=target.get("xsec_token") or "",
+            **options,
         )
         entry["actions"] = outcome.get("actions") or {}
         entry["error"] = outcome.get("error")
@@ -1158,7 +1215,14 @@ def _interact_one(page, account_id: int, target: dict) -> tuple[dict, Optional[d
     except Exception as exc:  # noqa: BLE001 — 单篇异常不阻断整轮(墙由下面统一判)
         logger.warning(f"[interaction_backfill] 账号{account_id} 单篇互动异常: {exc}")
         entry["error"] = f"interact_exception: {exc}"
-    return entry, _wall_if_any(page, profile_url)
+    wall = _wall_if_any(page, profile_url)
+    # 未打开就遇验证页，不得仅凭旧台账把这一篇计入本轮已处理。
+    if wall and not any(a not in completed for a in entry["actions"]):
+        entry["actions"] = {}
+    else:
+        for action in completed:
+            entry["actions"][action] = {"status": "skipped", "reason": "台账已完成"}
+    return entry, wall
 
 
 def _wall_if_any(page, target_url: str) -> Optional[dict]:
@@ -1221,7 +1285,7 @@ async def _record_outcome(actor_account_id: int, results: list[dict]) -> None:
     失败动作的 ``detail`` 里**带上失败当场的现场取证**(``_detail_with_forensics``):
     这张表是排查时最先被翻的地方,只写一句「like_button_not_found」等于什么都没说。
 
-    定位失败(整篇没打开)记成两个动作都 error:页确实开过了,当日配额与冷却都该算上。
+    定位失败仅更新未到位的动作，保留历史成功证据及原时间。
     **记账失败只告警**:台账是效率优化不是正确性依据,为它把已经做完的互动判成失败
     毫无意义(平台状态才是真相)。
     """
@@ -1230,21 +1294,7 @@ async def _record_outcome(actor_account_id: int, results: list[dict]) -> None:
     now = datetime.utcnow()
     try:
         async with get_session() as session:
-            existing = {
-                (row.note_id, row.action): row
-                for row in (
-                    await session.execute(
-                        select(NoteInteraction).where(
-                            NoteInteraction.actor_account_id == actor_account_id,
-                            NoteInteraction.note_id.in_(
-                                [r["note_id"] for r in results]
-                            ),
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            }
+            rows = []
             for result in results:
                 note_id = result["note_id"]
                 for action in ACTIONS:
@@ -1257,22 +1307,17 @@ async def _record_outcome(actor_account_id: int, results: list[dict]) -> None:
                         detail = _detail_with_forensics(
                             outcome.get("reason"), outcome.get("forensics")
                         )
-                    row = existing.get((note_id, action))
-                    if row is None:
-                        session.add(
-                            NoteInteraction(
-                                actor_account_id=actor_account_id,
-                                note_id=note_id,
-                                action=action,
-                                status=status,
-                                detail=detail,
-                                done_at=now,
-                            )
-                        )
-                    else:
-                        row.status = status
-                        row.detail = detail
-                        row.done_at = now
+                    rows.append({
+                        "actor_account_id": actor_account_id, "note_id": note_id,
+                        "action": action, "status": status, "detail": detail, "done_at": now,
+                    })
+            # 在写入时检查当前状态，迟到的旧任务也不能覆盖成功证据。
+            stmt = sqlite_insert(NoteInteraction).values(rows)
+            await session.execute(stmt.on_conflict_do_update(
+                index_elements=["actor_account_id", "note_id", "action"],
+                set_={"status": stmt.excluded.status, "detail": stmt.excluded.detail, "done_at": now},
+                where=NoteInteraction.status.not_in(_COMPLETE_STATUSES),
+            ))
             await session.commit()
     except Exception:  # noqa: BLE001 — 记账失败不改变平台上已经发生的事实
         logger.exception(

@@ -684,13 +684,14 @@ def _icon_action(
     api: InteractionResponses,
     publisher_user_id: str,
     expected_title: str = "",
+    verify_only: bool = False,
 ) -> Dict[str, Any]:
     """失败时保留当时的现场，已激活的按钮不再点击。"""
     return _with_forensics(
         page,
         _icon_action_steps(
             page, human, name, selectors, off_href, on_href, verify_timeout_s,
-            api, publisher_user_id, expected_title,
+            api, publisher_user_id, expected_title, verify_only=verify_only,
         ),
     )
 
@@ -706,6 +707,8 @@ def _icon_action_steps(
     api: InteractionResponses,
     publisher_user_id: str,
     expected_title: str,
+    *,
+    verify_only: bool = False,
 ) -> Dict[str, Any]:
     """只点一次。必须同时收到对应动作的明确成功回执，并看到该图标稳定点亮。"""
     sel = _resolve_selector(page, selectors)
@@ -737,6 +740,8 @@ def _icon_action_steps(
         if state and (state.get("href") or "").endswith(on_href):
             return {"status": "skipped", "reason": f"已{name}"}
         return {"status": "error", "reason": f"{name}_button_changed"}
+    if verify_only:
+        return {"status": "error", "reason": f"{name}_verify_only_unconfirmed"}
     key = off_href[1:]
     off_icons = ("#like", "#like_b") if key == "like" else (off_href,)
     if not href.endswith(off_icons):
@@ -745,9 +750,20 @@ def _icon_action_steps(
         return {"status": "error", "reason": f"{name}_listener_missing"}
 
     point = (picked["x"], picked["y"])
-    human.hover(point, reason=f"核对{name}图标")
-    if read(button) != picked:
-        return {"status": "error", "reason": f"{name}_button_changed"}
+    # 悬停可能改变布局。仅允许原控件平移，等两次读到的中心稳定后再点击。
+    for _ in range(5):
+        human.hover(point, reason=f"核对{name}图标")
+        page.wait_for_timeout(80)
+        state = read(button)
+        if not state or state.get("href") != href:
+            return {"status": "error", "reason": f"{name}_button_changed"}
+        center = (state["x"], state["y"])
+        stable = abs(center[0] - point[0]) <= 0.5 and abs(center[1] - point[1]) <= 0.5
+        point = center
+        if stable:
+            break
+    else:
+        return {"status": "error", "reason": f"{name}_button_unstable"}
     seen = len(api.hits)
     human.click(point, reason=f"{name}按钮")
 
@@ -757,16 +773,15 @@ def _icon_action_steps(
     receipts = []
     while time.monotonic() < deadline:
         page.wait_for_timeout(150)
-        state = read(button)
-        if not state:
-            return {"status": "error", "reason": f"{name}_button_changed"}
+        # 点击后动画可临时隐藏图标或替换节点。按同篇、同作者、同动作重新只读定位。
+        state = read()
         receipts = [hit for hit in api.since(seen) if hit["action"] == key]
         if not receipts:
             continue
         if not all(hit["status"] == 200 and hit.get("success") is True
                    and type(hit.get("code")) is int and hit["code"] == 0 for hit in receipts):
             return {"status": "error", "reason": f"{name}_receipt_rejected"}
-        active = (state.get("href") or "").endswith(on_href)
+        active = bool(state) and (state.get("href") or "").endswith(on_href)
         if confirmed and active:
             return {"status": "done"}
         confirmed = active
@@ -906,6 +921,9 @@ def interact_with_note(
     title: str,
     note_id: Optional[str] = None,
     xsec_token: str = "",
+    *,
+    completed_actions: tuple[str, ...] = (),
+    verify_only_actions: tuple[str, ...] = (),
 ) -> Dict[str, Any]:
     """对发布者某篇笔记执行点赞 + 收藏(动作粒度汇总,互不阻断)。
 
@@ -921,6 +939,8 @@ def interact_with_note(
         xsec_token: 台账预存的签名 token。与 ``note_id`` 齐全时先走**直开** fast-path
             (免受主页翻页深度限制,见 ``_try_direct_open``);给不出或直开没成就照旧翻主页,
             行为与改造前逐字一致。
+        completed_actions: 台账已经确认的动作，直接记为 skipped。
+        verify_only_actions: 仅复核图标是否已亮，状态不符时也禁止点击。
 
     Returns:
         分别返回点赞和收藏的状态。任一项未确认时带 error，另一项的结果照常保留。
@@ -939,17 +959,23 @@ def interact_with_note(
     api = InteractionResponses(note_id or landing_id)
     api.attach(page)
 
-    actions: Dict[str, Dict[str, Any]] = {}
+    actions = {
+        key: {"status": "skipped", "reason": "历史已确认"}
+        for key in ("like", "collect") if key in completed_actions
+    }
     target = dict(api=api, publisher_user_id=publisher_user_id,
                   expected_title="" if note_id else _norm(title))
     steps = (
         ("like", lambda: _icon_action(
-            page, human, "点赞", _LIKE_SELECTORS, "#like", "#liked", **target)),
+            page, human, "点赞", _LIKE_SELECTORS, "#like", "#liked",
+            verify_only="like" in verify_only_actions, **target)),
         ("collect", lambda: _icon_action(
-            page, human, "收藏", _COLLECT_SELECTORS, "#collect", "#collected", **target)),
+            page, human, "收藏", _COLLECT_SELECTORS, "#collect", "#collected",
+            verify_only="collect" in verify_only_actions, **target)),
     )
     try:
-        _run_actions(page, human, account_id, steps, actions, api)
+        pending = [(key, step) for key, step in steps if key not in actions]
+        _run_actions(page, human, account_id, pending, actions, api)
     finally:
         api.detach()  # page 会被后续任务复用,监听留着会一直吃响应体
 
