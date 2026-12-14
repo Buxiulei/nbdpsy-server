@@ -28,5 +28,8 @@ jobs:
           python -m pip install -U pip
           pip install -r requirements.txt
 
+      - name: 安装离线页面测试需要的 Chromium 和系统依赖
+        run: python -m playwright install --with-deps chromium
+
       - name: 跑单测（排除 slow）
         run: pytest -m "not slow"
