@@ -1,4 +1,4 @@
-# 最小 CI：ubuntu-latest + 宿主同版本 python(3.12) + ffmpeg，跑 `pytest -m "not slow"`。
+# Playwright 1.60 与 Camoufox 共用，运行器使用它支持的 Ubuntu 24.04。
 # 宿主此前无 CI，本 workflow 从零建，单 job 即可——slow 用例需真小红书账号/浏览器/GPU 编码，
 # CI 里 deselect（e2e 由 lead 在生产环境手跑）。视频链非 slow 单测全 mock，ffmpeg 作安全网。
 name: CI
@@ -10,7 +10,7 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
