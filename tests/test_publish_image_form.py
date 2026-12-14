@@ -49,7 +49,7 @@ FORM = """
     <script>
         function switchTab() {
             setTimeout(() => {
-                area.innerHTML = '上传图片，或写文字生成图片<input class=upload-input type=file hidden multiple ' +
+                area.innerHTML = '<label for=photo>上传图片</label>，或写文字生成图片<input class=upload-input type=file hidden multiple ' +
                     'accept=".jpg,.jpeg,.png,.webp" id=photo onchange="preview()">';
             }, 30);
         }
@@ -64,11 +64,65 @@ FORM = """
 
 def test_switch_ignores_offscreen_and_covered_tabs_and_stale_video_active(upload, images):
     upload.page.set_content(FORM)
+    chosen = []
+    upload.page.on("filechooser", lambda chooser: chosen.append(chooser.element.get_attribute("id")))
     result = upload.step2_upload_images(images)
     assert result == {"success": True, "uploaded_count": 2}
     assert upload.page.evaluate("video.files.length") == 0
     assert upload.page.evaluate("Array.from(photo.files, file => file.name)") == ["first.jpg", "second.png"]
-    upload.human.click.assert_called_once()
+    assert chosen == ["photo"]
+    assert upload.human.click.call_count == 2  # 图文标签和「上传图片」
+
+
+def test_hidden_image_input_alone_cannot_receive_files(upload, images):
+    upload.page.set_content(FORM.replace('<label for=photo>上传图片</label>', ''))
+    assert not upload.step2_upload_images(images)["success"]
+    assert upload.page.evaluate("photo.files.length") == 0
+
+
+def test_multiple_clickable_image_tabs_stop_before_click(upload):
+    upload.page.set_content("""
+        <div class=creator-tab>上传图文</div>
+        <button>上传图文</button>
+    """)
+    assert not upload._click_image_text_tab()
+    upload.human.click.assert_not_called()
+
+
+@pytest.mark.parametrize("after_wheel", [False, True])
+def test_vertical_duplicate_image_tab_stops_click(upload, after_wheel):
+    upload.page.set_viewport_size({"width": 1280, "height": 720})
+    upload.page.set_content(f"""
+        <div style="height:{1500 if after_wheel else 0}px"></div>
+        <button>上传图文</button>
+        <div style="height:1200px"></div>
+        <button id=second {'hidden' if after_wheel else ''}>上传图文</button>
+        <script>document.onwheel = () => second.hidden = false;</script>
+    """)
+    assert not upload._click_image_text_tab()
+    assert upload.page.evaluate("second.getBoundingClientRect().top >= innerHeight && !second.hidden")
+    upload.human.click.assert_not_called()
+
+
+@pytest.mark.parametrize("duplicate_after_scroll", [False, True])
+def test_image_tab_rechecked_after_wheel(upload, duplicate_after_scroll):
+    upload.page.set_content("""
+        <button style="position:absolute;left:-8000px;top:1200px">上传图文</button>
+        <div style="height:1500px"></div>
+        <div class=creator-tab onclick="window.clicked=true"><span>上传图文</span></div>
+        <button id=copy hidden>上传图文</button>
+        <script>
+            document.onwheel = e => {
+                if (e.isTrusted) window.wheeled = true;
+                if (window.showCopy) document.getElementById('copy').hidden = false;
+            };
+        </script>
+    """)
+    upload.page.evaluate("duplicate => window.showCopy = duplicate", duplicate_after_scroll)
+    assert upload._click_image_text_tab() is not duplicate_after_scroll
+    assert upload.page.evaluate("!!window.wheeled")
+    assert upload.page.evaluate("!!window.clicked") is not duplicate_after_scroll
+    assert upload.human.click.call_count == int(not duplicate_after_scroll)
 
 
 @pytest.mark.parametrize("count", [0, 1, 3])
@@ -87,7 +141,7 @@ def test_legacy_untyped_input_needs_image_mode_evidence(upload, images):
     upload.page.evaluate("switchTab()")
     upload.page.wait_for_selector("#photo", state="attached")
     assert upload.step2_upload_images(images)["success"]
-    upload.human.click.assert_not_called()
+    upload.human.click.assert_called_once()
 
 
 @pytest.mark.parametrize("html", [

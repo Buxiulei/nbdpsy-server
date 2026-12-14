@@ -269,7 +269,10 @@ def _action_buttons(page, human: SyncHumanActions, card, title: str) -> List[Any
     结构不符即抛错、**一个都不点** —— 顺序或数量一变,靠 DOM 顺序区分的"①权限设置"
     就可能是别的东西(③编辑与①class 完全相同,④是删除)。
     """
-    human.scroll_to_element(card)
+    try:
+        human.scroll_to_element(card)
+    except RuntimeError:
+        raise NoteVisibilityError("card_no_box: 无法滚动至可见卡片，拒绝操作") from None
     box = card.bounding_box()
     if not box:
         raise NoteVisibilityError("card_no_box: 命中卡片坐标不可得,拒绝操作")

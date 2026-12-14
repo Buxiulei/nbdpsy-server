@@ -211,20 +211,9 @@
         }
     }
 
-    // 点击"我"进入个人主页
+    // 兼容旧消息，个人主页由用户手动打开。
     function clickMyProfile() {
-        try {
-            const myProfileLink = document.querySelector('a.link-wrapper[title="我"], a[title="我"]');
-            if (myProfileLink) {
-                console.log('[NBDpsy] 点击"我"进入主页');
-                myProfileLink.click();
-                return { success: true };
-            } else {
-                return { success: false, error: '找不到"我"链接' };
-            }
-        } catch (error) {
-            return { success: false, error: error.message };
-        }
+        return { success: false, error: '不支持自动打开个人主页，请在小红书页面手动点击「我」。' };
     }
 
     // 监听来自 popup 或 background 的消息

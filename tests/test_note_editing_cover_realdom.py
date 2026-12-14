@@ -123,6 +123,56 @@ def test_full_chain_resolves_with_real_constants(cover_page):
     assert "btn-confirm" not in human.clicked[0]
 
 
+def test_cover_upload_uses_the_dialog_button_before_confirming(cover_page, tmp_path):
+    """在弹窗外放同名按钮，只有点中正确入口并完成选图才允许确认。"""
+    cover = tmp_path / "cover.png"
+    cover.write_bytes(b"test cover")
+    cover_page.set_content("""
+      <div class="publish-page-content-cover">
+        <div class="cover"><div class="default column">默认首帧</div></div>
+        <div class="operator noCover"><button class="text">修改封面</button></div>
+      </div>
+      <button class="btn-upload">上传图片</button>
+    """ + _COVER_MODAL_HTML + """
+      <script>
+        const dialog = document.querySelector('.d-modal:not(.creator-modal-style)');
+        const input = dialog.querySelector('.upload-input');
+        const upload = dialog.querySelector('.btn-upload');
+        const confirmButton = dialog.querySelector('.btn-confirm');
+        dialog.hidden = input.hidden = upload.hidden = true;
+        window.actions = [];
+        document.querySelector('body > .btn-upload').onclick = () => actions.push('wrong');
+        document.querySelector('.operator .text').onclick = () => {
+          actions.push('edit');
+          dialog.hidden = false;
+        };
+        dialog.querySelector('.d-tabs-header:not(.active)').onclick = () => {
+          actions.push('tab');
+          upload.hidden = false;
+        };
+        upload.onclick = event => {
+          actions.push(event.isTrusted ? 'upload' : 'wrong');
+          input.showPicker();
+        };
+        input.onchange = () => {
+          actions.push(input.files[0].name);
+          confirmButton.disabled = false;
+          confirmButton.classList.remove('disabled');
+        };
+        confirmButton.onclick = () => {
+          actions.push('confirm');
+          document.querySelector('.operator').classList.remove('noCover');
+          dialog.remove();
+        };
+      </script>
+    """)
+    human = bnc.SyncHumanActions(cover_page)
+    human.wait = lambda *args, **kwargs: None
+    result = bnc.apply_cover_change(cover_page, human, str(cover))
+    assert result["status"] == "done", result
+    assert cover_page.evaluate("window.actions") == ["edit", "tab", "upload", cover.name, "confirm"]
+
+
 @pytest.mark.parametrize(
     "const_name, prefixed",
     [

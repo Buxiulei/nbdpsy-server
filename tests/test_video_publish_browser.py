@@ -6,6 +6,8 @@
 后面 step5 打字打进一个还没转码完的编辑器,失败还查不出原因。
 """
 
+from unittest.mock import Mock
+
 import app.browser.atomic_tasks as atomic_mod
 from app.browser.atomic_tasks import (
     XHSPublishAtomicTasks,
@@ -97,14 +99,6 @@ class _FakeHuman:
         self.clicks.append((target, reason))
 
 
-class _FakeInput:
-    def __init__(self):
-        self.files = None
-
-    def set_input_files(self, paths):
-        self.files = paths
-
-
 class _FakePage:
     """最小 page 替身:按脚本吐 evaluate 结果,记录选择器查询。"""
 
@@ -148,9 +142,12 @@ def _make_tasks(page):
     return tasks
 
 
-def test_step2v_sets_input_files_without_native_dialog(monkeypatch):
-    """step2v 直接 set_input_files 灌视频,不点任何上传按钮(避原生文件框卡死)。"""
-    file_input = _FakeInput()
+def test_step2v_uses_video_chooser(monkeypatch):
+    """只将视频文件交给与当前视频 input 对应的选择框。"""
+    file_input = Mock()
+    file_input.get_attribute.return_value = ".mp4,.mov"
+    choose = Mock()
+    monkeypatch.setattr(atomic_mod, "choose_files", choose)
     page = _FakePage()
     tasks = _make_tasks(page)
     monkeypatch.setattr(
@@ -159,9 +156,7 @@ def test_step2v_sets_input_files_without_native_dialog(monkeypatch):
     )
     r = tasks.step2v_upload_video("/data/note.mp4")
     assert r["success"] is True
-    assert file_input.files == ["/data/note.mp4"]
-    # 拟人层一次点击都不该发生 —— 点「上传视频」按钮会弹原生 GTK 框
-    assert tasks.human.clicks == []
+    choose.assert_called_once_with(page, tasks.human, file_input, ["/data/note.mp4"])
 
 
 def test_step2v_fails_when_no_file_input(monkeypatch):

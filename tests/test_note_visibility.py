@@ -15,6 +15,7 @@ patch 纪律:打在被测模块的命名空间(顶层 import 的依赖),不是�
 """
 
 from datetime import datetime
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
@@ -214,6 +215,18 @@ def _raw(note_id, code, msg=""):
 
 
 # ---------------- 定位:命中必须恰好 1 张,否则绝不猜 ----------------
+
+
+def test_card_scroll_failure_stops_before_hover_or_click():
+    card, human = _FakeElement(), _FakeHuman()
+    human.scroll_to_element = Mock(side_effect=RuntimeError("private detail"))
+
+    with pytest.raises(bnv.NoteVisibilityError, match="^card_no_box:") as exc:
+        bnv._action_buttons(_FakePage(), human, card, "标题")
+
+    assert "private detail" not in exc.value.reason
+    human.scroll_to_element.assert_called_once_with(card)
+    assert not human.hovers and not human.clicks
 
 
 def test_empty_title_is_not_locatable(no_readback):

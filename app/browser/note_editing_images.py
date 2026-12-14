@@ -25,7 +25,7 @@
 
 ## 尚未真号验证的部分(读代码的人必须知道)
 
-- **E3 灌入行为**(`set_input_files` 灌进更新页后到底会不会上传、追加在哪)从未实证;
+- **E3 追加图片** 通过可见入口选择文件后，仍需检查图片是否上传并按序追加。
 - **E2 的「-1 计数」路径**只在 6 图回放夹具里模拟过(真号那次牺牲品只有 1 张图,删到 0
   被平台「至少 1 张」拦下)。
 
@@ -49,6 +49,7 @@ from loguru import logger
 
 from app.browser.note_editing import plan_image_removal
 from app.browser.sync_human_actions import SyncHumanActions
+from app.browser.visible_upload import choose_files
 
 # ---------------- 选择器(全部有 T1 只读夹具背书,见 tests/test_update_editor_replay.py)----
 
@@ -525,25 +526,17 @@ def _wait_removed(page, expected_after: int) -> bool:
 
 
 def add_images(page, human: SyncHumanActions, local_paths: List[str]) -> Dict[str, Any]:
-    """把本地图片追加到图序末尾:``set_input_files`` 直传隐藏 input,**不点上传按钮**。
-
-    不点按钮是实测坑(``atomic_tasks.step2_upload_images``):真桌面上点「上传图片」会弹
-    **原生 GTK 文件框**(Playwright 的 file_chooser 拦不住),模态卡死整条流程。直接把文件
-    灌进隐藏 ``<input type=file>`` 触发 change 事件,平台上传逻辑照常接管。
+    """通过可见的追加图片入口选择本地文件，等待末尾出现连续编号的新图。
 
     通道选择是本函数最要紧的一步:页面上 3 个 file input 长得很像但用途完全不同,必须
     **唯一命中**"accept 含 .jpg 且带 multiple"那个。不唯一就 error,**绝不回退到裸
     ``input[type=file]`` 取首个**(会撞同 accept 无 multiple 的单张替换通道 → 多图丢图),
     **更不碰 accept 含 .pdf 的那个**(灌进去等于往笔记里塞附件)。
 
-    ``human`` 只用于灌入后的拟人等待:这条路径没有可点的元素(不点按钮就是全部要点)。
-
     Returns:
         ``{"status": "done"|"error", "reason"?, "added": 实增数, "count_before", "count_after"}``。
 
-    **E3 未实证**:灌入后到底会不会上传、图追加在末尾还是别处,从未在真号上验证过
-    (第一次真验证在 T7)。所以这里 fail-safe:渲染不达预期(数不对/序号不是拼在末尾)
-    一律 error,不做"大概成了"。
+    选完文件后核对图片总数与连续序号，渲染不符合预期时返回 error。
     """
     if not local_paths:
         return {"status": "error",
@@ -563,14 +556,13 @@ def add_images(page, human: SyncHumanActions, local_paths: List[str]) -> Dict[st
 
     expected_after = before + len(local_paths)
     logger.info(
-        f"[note_editing_images] set_input_files 直传 {len(local_paths)} 张"
-        f"(现有 {before} 张,期望 {expected_after} 张),不点上传按钮"
+        f"[note_editing_images] 选择追加 {len(local_paths)} 张，预计 {before} → {expected_after} 张"
     )
     try:
-        picked["input"].set_input_files(list(local_paths))
-    except Exception as exc:  # noqa: BLE001 — 灌不进去就是灌不进去,不猜别的通道
+        choose_files(page, human, picked["input"], list(local_paths))
+    except Exception as exc:  # noqa: BLE001 — 不猜别的通道
         return {"status": "error",
-                "reason": f"set_input_files_failed: 往图片通道灌 {len(local_paths)} 张失败({exc})",
+                "reason": f"set_input_files_failed: 选择 {len(local_paths)} 张图片失败({exc})",
                 "added": 0, "count_before": before, "count_after": count_images(page)}
 
     human.wait(0.5, 1.2, context="等图片上传")

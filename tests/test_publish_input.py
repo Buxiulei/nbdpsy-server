@@ -20,7 +20,7 @@ def task(browser, monkeypatch):
         page = context.new_page()
         page.set_default_timeout(1000)
         task = XHSPublishAtomicTasks(page, enable_debug=False)
-        # 保留真实鼠标和逐字键盘事件，缩短等待并消除随机打字错误。
+        # 保留真实鼠标和键盘事件，缩短操作间隔。
         monkeypatch.setattr(sync_human_actions, "time", Mock())
         task.human.params = dict(task.human.params, typo_prob=0, type_char_delay=(0, 0))
         yield task
@@ -36,7 +36,8 @@ def test_fill_after_scrolling_to_visibility_options(task):
         <div class="tiptap ProseMirror" contenteditable=true><p><br></p></div>
         <div style="height:1100px">私密</div>
     """)
-    page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+    page.mouse.wheel(0, 1600)
+    page.wait_for_function("scrollY > 400")
     assert page.locator(".d-text").bounding_box()["y"] < 0
     result = task.step5_fill_content("今日随笔", "第一行\r\n第二行\t有空格\n#话题")
     assert result["success"], result
@@ -44,6 +45,27 @@ def test_fill_after_scrolling_to_visibility_options(task):
     assert page.locator(".tiptap").inner_text().split() == ["第一行", "第二行", "有空格"]
     assert page.locator("input").first.input_value() == ""
     assert page.locator("div").first.inner_text() == "其他编辑器"
+
+
+def test_editor_brought_into_view_with_wheel(task):
+    task.page.set_content("""
+        <input placeholder="搜索标题"><input hidden placeholder="填写标题">
+        <div style="height:1100px"></div>
+        <textarea placeholder="填写标题"></textarea>
+        <script>document.onwheel = e => { window.wheeled = e.isTrusted }</script>
+    """)
+    assert task.ensure_editor_interactable()
+    assert task.page.evaluate("!!window.wheeled")
+    assert 0 < task.page.locator("textarea").bounding_box()["y"] < 480
+
+
+def test_no_content_click_through_overlay(task):
+    task.page.set_content("""
+        <div contenteditable=true>正文</div>
+        <div style="position:fixed;inset:0" onclick="window.clicked=true"></div>
+    """)
+    assert not task._focus_content_box(task._find_content_box(), "聚焦正文")
+    assert not task.page.evaluate("!!window.clicked")
 
 
 @pytest.mark.parametrize("obstacle", [

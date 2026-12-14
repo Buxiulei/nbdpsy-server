@@ -80,6 +80,7 @@ from app.browser.note_editing_images import (
     remove_images as remove_images_step,
 )
 from app.browser.sync_human_actions import SyncHumanActions, sanitize_typing_text
+from app.browser.visible_upload import choose_files
 
 # 更新页深链(设计 2.1,三次独立验证成功)。**优先用它定位**,不走"笔记管理页悬停点第 3
 # 个图标"那条路 —— 那条路上①权限设置与③编辑的 class 完全相同、④是删除,调研期间已真的
@@ -3981,7 +3982,7 @@ def read_catalog(page, account_id: int, note_id: str) -> Dict[str, Any]:
 # 发布路径。
 #
 # **为什么废掉发布页原来那条内联链**(``apply_video_cover``,已删):它的交互模型是「往
-# 封面区里的隐藏 file input 直接 set_input_files」,依据是 2026-08-07 那三轮探针 —— 探针
+# 封面区里的隐藏 file input 直接填文件」,依据是 2026-08-07 那三轮探针 —— 探针
 # 点「设置封面」没弹出任何弹窗,于是判定发布页封面区是内联的。**生产数据把这个判定推翻了**:
 # 上线 30 天 43 次调用 43 次 error,成功率 0%,而失败被设计成不阻断发布,于是白封面笔记
 # 照常上线。探针那个"没有弹窗"的结论**不成立的方式已经清楚**:它点的是**区标题**
@@ -3998,8 +3999,7 @@ def read_catalog(page, account_id: int, note_id: str) -> Dict[str, Any]:
 #   - 任何封面定位都必须收口在 ``.publish-page-content-cover`` 容器内,**绝不全页找**
 #     ``[class*='cover']`` —— 第一轮探针就误点过页面底部无关的 activity-cover 横幅
 #     (同名 cover 咬人,与活动区/话题区那个「更多」同型);
-#   - **绝不点**任何"上传图片"按钮,灌文件一律走 ``set_input_files`` —— 真桌面上原生 GTK
-#     文件框会卡死整条流程(Playwright 拦不住,见 atomic_tasks §2.4)。
+#   - 先监听文件选择器，再点封面弹窗内的上传入口。选择器不对应时停止。
 _COVER_SECTION = ".publish-page-content-cover"
 # 封面区内的 file input:**只给取证用**(灌文件走的是弹窗里那个 ``input.upload-input``,
 # 不从区里找)。区内 0 而页面级 >0 = 控件挂在 body 级 portal 里,是排查平台改版的关键一格。
@@ -4088,8 +4088,7 @@ def _first_match(page, selectors):
 #      不先切 tab 就永远 ``file_inputs=[]``(phase-1 整轮就卡在这)。
 # 弹窗内实测:``input.upload-input[type=file]`` accept=image/png,image/jpeg,image/*;
 # 「确定」``.btn-confirm`` 选图前 **class 带 disabled 且有 disabled 属性**(两处都要判);
-# 「取消」``.cancelBtn``;「上传图片」``.btn-upload`` —— **绝不点它**,真桌面上会弹原生
-# GTK 文件框卡死整条流程(见 atomic_tasks §2.4),灌文件一律走 set_input_files。
+# 「取消」``.cancelBtn``，弹窗内「上传图片」``.btn-upload`` 关联图片输入控件。
 _COVER_OPERATOR_TEXT = f"{_COVER_SECTION} .operator .text"
 # 缩略图(悬停它才唤出 .operator)。``.operator`` 自己也带 ``default column`` 两个 class,
 # 故首选带 :not(.operator) 收口,退化候选靠 DOM 顺序(缩略图在前)兜住。
@@ -4372,8 +4371,8 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str,
                        *, context: str = "update") -> Dict[str, Any]:
     """走「设置封面」弹窗链给这条笔记换自定义封面 → ``{"status": "done"|"skipped"|"error"}``。
 
-    链路(每一步都由更新页真号取证钉过,见本段顶部):悬停缩略图唤出浮层 → 按矩形中心点
-    「修改封面」→ 弹窗里**先切「上传封面」tab** → 往 ``input.upload-input`` 灌文件 →
+    悬停缩略图唤出浮层 → 点「修改封面」→ 弹窗里先切「上传封面」tab →
+    点「上传图片」并在文件选择器中选择封面 →
     等「确定」解禁 → 点确定 → 等弹窗关 → **回读封面区真变了才算成功**。
 
     Args:
@@ -4391,8 +4390,7 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str,
 
     另两条红线(两个语境都一样):
 
-    - **绝不碰**「智能推荐封面」「PK封面」「优质封面示例」「遇到问题?」,也**绝不点**
-      「上传图片」按钮(原生文件框会卡死整条流程);
+    - **绝不碰**「智能推荐封面」「PK封面」「优质封面示例」「遇到问题?」。
     - 判据是**封面区变了**,不是"点了就成功";任何一步失败都先把弹窗关掉再报。
 
     调用方对失败的处置**按语境完全相反**,别照抄:更新页失败**不阻断**其余组件(原封面
@@ -4540,17 +4538,17 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str,
     human.click(tab, reason=f"切到弹窗的「{_COVER_UPLOAD_TAB_TEXT}」tab")
     human.wait(0.5, 1.0, context="等上传 tab 挂载")
 
-    # ⑤ 灌文件:**绝不点**「上传图片」按钮(.btn-upload),真桌面上会弹原生 GTK 文件框
+    # ⑤ 仅使用已认领弹窗里的图片通道，避免误传到页面的其他上传入口。
     upload = _poll_cover(page, lambda: _cover_file_input(page), _COVER_INPUT_TIMEOUT_S)
     if upload is None:
         return _cover_error(
             page, human,
             f"cover_file_input_not_found: 切到「{_COVER_UPLOAD_TAB_TEXT}」tab 后 "
             f"{_COVER_INPUT_TIMEOUT_S}s 内仍没挂出 {_COVER_MODAL_FILE_INPUT};"
-            "**不退回去点「上传图片」按钮**(原生文件框会卡死整条流程)",
+            "无法确认封面文件选择器，已停止上传",
         )
     try:
-        upload.set_input_files([cover_path])
+        choose_files(page, human, upload, [cover_path])
     except Exception as exc:  # noqa: BLE001
         return _cover_error(page, human, f"cover_set_input_failed: {exc}")
     human.wait(1.0, 2.0, context="等平台收下这张封面图")
