@@ -24,6 +24,7 @@ from typing import Callable, Optional, Sequence
 # 与 scheduler.finish 的缺省文案逐字一致(I1 / F3)
 NEED_MANUAL_LOGIN_ERROR = "需要人工登录/重新扫码"
 ACCOUNT_RESTRICTED_ERROR = "账号被小红书限制发布(违规/处罚态)"
+SUBMISSION_UNCERTAIN_ERROR = "发布结果未确认，请人工核对后再操作"
 
 
 def decide_finish(
@@ -34,6 +35,7 @@ def decide_finish(
     retries: int,
     retry_delays: Sequence[int],
     *,
+    submission_uncertain: bool = False,
     jitter: Callable[[float, float], float] = random.uniform,
 ) -> dict:
     """裁决一次发布结果应落的终态(纯函数,语义 = scheduler.finish)。
@@ -66,6 +68,13 @@ def decide_finish(
         return {
             "status": "failed",
             "error": error or ACCOUNT_RESTRICTED_ERROR,
+            "next_retry_delta_s": None,
+            "retries_increment": False,
+        }
+    if submission_uncertain:
+        return {
+            "status": "failed",
+            "error": error or SUBMISSION_UNCERTAIN_ERROR,
             "next_retry_delta_s": None,
             "retries_increment": False,
         }

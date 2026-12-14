@@ -227,6 +227,13 @@ MANIFEST_ENTRIES = [
                       "**体积上限按任务类型分档**:视频封面不限、播客音频封面 ≤32MB(平台规格),"
                       "超限 422。**图文任务传 cover → 422**(图文的封面就是第一张图,没有独立"
                       "封面这个概念)。不传:视频 = 用平台自动截取的第一帧,播客 = 不设封面。"
+                      "⚠️ **视频任务传了 cover 就是原子的**(0.24.16 起):封面设不上 → "
+                      "**整单弃发,笔记不会发出去**,job 落 failed 且 error 以 "
+                      "`cover_failed_publish_aborted` 开头(一次「发布」都没点)。想要"
+                      "「有封面更好、没有也行」的**别传 cover** —— 不传 cover 的发布行为"
+                      "一步没改,笔记发出去之后再用 POST "
+                      "/api/accounts/{account_id}/note-components 的 cover 补封面即可。"
+                      "**播客的 cover 仍是老语义**(在音频上传弹窗里设,失败不阻断发布)。"
                       "封面图很小,不必走分片:POST /api/uploads/images 传完即落在 "
                       "DATA_DIR/uploads/{batch_id}/NN.ext,把那个服务器侧路径填进来即可",
             "podcast_collection": "body,str|None(**仅播客任务**:发布时把这一集加进哪个播客合集,"
@@ -238,6 +245,15 @@ MANIFEST_ENTRIES = [
                                    "**不阻断发布**(笔记照发、不进合集),结果见 "
                                    "applied.components.podcast_collection",
             "topics": "body,list[str]|None(默认[];去重后截断 ≤10,静默不报错)",
+            "mentions": "body,list[str]|None(正文末尾 @ 哪几个账号,填**昵称**不带 @)。"
+                         "**三态语义**:省略/null = 用服务端默认(小红书官方运营号"
+                         "「人文薯 / 心理薯 / 薯队长」,蹭官方流量,所有笔记默认带);"
+                         "显式列表 = 以你为准,默认一个都不掺;显式 `[]` = 这篇不 @ 任何人。"
+                         "@ 谁在建任务这一刻定死落库,事后查 job 就知道当时 @ 了谁。"
+                         "**@ 是尽力而为,绝不阻断发布**:昵称在下拉里找不到精确同名项就"
+                         "跳过这一个(其余照 @、笔记照发),逐个成败见 applied.mentions_*。"
+                         "@ 文本计入正文长度,正文+话题+@ 拼装后要超平台 1000 字硬上限时"
+                         "自动跳过 @ 并记 mention_body_limit_exceeded(发布成功优先于蹭流量)",
             "schedule_time": "body,str|None(ISO8601,务必带时区偏移,如 "
                               "2026-01-01T09:00:00+08:00;不传则立即入队;不带偏移按 UTC 解释)",
             "collection_id": "body,str|None(加入合集,取自 GET /api/accounts/{id}/collections)",
@@ -287,10 +303,18 @@ MANIFEST_ENTRIES = [
                  "VIDEO_UPLOAD_TIMEOUT_* 配置);播客同理 —— 音频上传完才会放行「去发布」,"
                  "1GB 上限下 publishing 可能到 20 分钟级,轮询别设短超时。"
                  "**封面**:传 cover 用你的自定义封面;不传时视频用平台自动截取的第一帧、"
-                 "播客不设封面。**封面设置失败绝不阻断发布**(与三组件同语义):笔记照发、"
-                 "退回平台默认,失败原因在 `applied.components.cover.status='error'` 与 "
-                 "`.reason` 里可查(所以传了 cover 的任务发完请顺手看一眼这个字段,"
-                 "别默认封面一定换上了);"
+                 "播客不设封面。⚠️ **视频封面在场即原子**(0.24.16;与三组件语义**相反**,"
+                 "别照抄):封面设不上就**整单弃发** —— 一次「发布」都不点,笔记不会发出去,"
+                 "job 落 failed,error 以 `cover_failed_publish_aborted` 开头并内插**内层"
+                 "封面码**与当场取证。处置看那个内层码(拿去 GET /api/error-codes 查),"
+                 "**别惯性重发**:发布任务本身已按 2/10/30 分钟退避自动重试过三次,你看到 "
+                 "failed 时额度已经用光,再发一遍就是又一轮真号会话 + 视频重传。弃发是安全的:"
+                 "笔记一个字都没发出去,不会产生重复笔记(平台侧可能残留一个未提交的草稿,"
+                 "重发前可以不管它 —— 发布页会重新走一遍)。"
+                 "旧语义「封面失败照发、退回平台默认」已被推翻:那条内联封面链 30 天 43/43 "
+                 "全败,所谓「退回平台默认」实际产出的是 43 篇白封面笔记。"
+                 "封面**设上了**的成功单照旧回显在 `applied.components.cover`;"
+                 "**播客的 cover 不在这条规则里**(在音频上传弹窗里设,失败只回显不阻断);"
                  "视频页独有的「添加章节 / 关联直播预告」不设置。"
                  "⚠️ **播客链路的取证覆盖度仍低于图文/视频**:「发播客」tab、播客合集创建页、"
                  "**音频上传弹窗内部、「去发布」之后的发布表单、合集卡**均已真号取证换成真值;"
@@ -341,8 +365,9 @@ MANIFEST_ENTRIES = [
         "returns": "{job_id, account_id, title, status, note_id, note_url, error, "
                     "retries, schedule_time, next_retry_at, created_at, "
                     "applied?:{topics_requested, topics_applied, topics_failed, "
-                    "components:{collection?/quote?/activity?/original_declaration: "
-                    "{status, ...}}}}",
+                    "mentions_requested, mentions_applied, mentions_failed, "
+                    "components:{collection?/quote?/activity?/original_declaration/"
+                    "cover?/podcast_collection?: {status, ...}}}}",
         "errors": "403=无该账号 access;404=job 不存在",
         "notes": "status 枚举五态:pending(排队中,含定时未到期/失败等待重试)、publishing"
                  "(发布中,常态 1-3 分钟)、published(成功,保证有 note_url,note_id 可能为空)、"
@@ -359,6 +384,33 @@ MANIFEST_ENTRIES = [
                  "`layer_class`=浮层容器 class、`editor_tail`=正文框末尾回读。"
                  "reason=`no_exact_match` 时看这几项即可定性:候选是一排不相干的默认推荐话题 "
                  "→ 搜索没被触发;候选确是相关词但差一点 → 这个话题平台真没有,换词即可。"
+                 "mentions_* 是 @ 账号的同款回显(requested/applied/failed 三件套),"
+                 "但 **`mentions_applied` 不是字符串数组**:每条是 "
+                 "`{name, user_id, official}` —— `user_id` 是发布当场从正文 DOM 里读回来的"
+                 "被 @ 者主页 id,`official` 是下拉里那一行有没有显示认证标记。"
+                 "**它的语义是「正文里真有这个锚点」而不是「我们点过那一项」**:判据为"
+                 "「该 @ 在正文 DOM 里是锚点元素 **且** 其 user_id 记下了」,缺一不算。"
+                 "有 user_id 才答得了「@ 的到底是谁」—— 平台存在与官方号逐字同名的山寨号,"
+                 "只记昵称的回执核对不了。**渲染时别再当字符串用**(会显示 [object Object])。"
+                 "failed 每条带 mention/reason + 同一组取证字段。**reason 共 8 种**,分三族:"
+                 "① @ 独有的六种(带 `mention_` 前缀):`mention_no_exact_match`=下拉里没有"
+                 "**昵称完全相同**的号(@ 只认逐字同名,「人文薯官方」之于「人文薯」一律不认,"
+                 "宁可不 @ —— 请核对昵称,重试无用);`mention_dropdown_not_shown`=联想浮层"
+                 "没弹出来或弹了个空壳(时序问题,**别据此改名字**,可重试);"
+                 "`mention_dropdown_not_found`=有浮层但没认出真下拉(**我们的定位判据失灵**,"
+                 "请带 job_id 上报);`mention_body_limit_exceeded`=正文+话题已顶到 1000 字"
+                 "硬上限,装不下这个 @ 故跳过(要 @ 就把正文写短点);"
+                 "`mention_editor_length_unknown`=正文框回读失败量不到长度,过不了上面那道闸"
+                 "故不 @(可重试);`mention_not_anchored`=**点中了下拉项,正文里那个 @ 却只是"
+                 "一串文字、没成锚点**——不通知任何人、零流量,故不算 applied(可重试,"
+                 "**重试前不必换名字**:名字是对的,坏的是这一次的落地)。这一条带两个额外取证:"
+                 "`anchor_html`=当场那段 outerHTML,`anchor_nodes`=正文里文字命中的元素数"
+                 "(0 说明这段字整个没落进正文)—— 以上共 6 种。"
+                 "② **与话题路径同码同处置**的两种(故意不加前缀,同一件事不该有两个码):"
+                 "`content_box_not_found` / `content_box_focus_failed`,都是正文框没找到或"
+                 "点不进去,话题那边同时也会全军覆没,查页面结构或视口。"
+                 "③ 兜底自由文本 `exception: …`(意料外异常的原文前 80 字,带 job_id 上报)。"
+                 "**@ 失败一律不阻断发布**,笔记照发。"
                  "components 是逐项组件结果,键只含**请求过的**组件,外加一个恒有的 "
                  "**original_declaration ——「原创声明」每次发布无条件打开,不需要传参**。"
                  "它和其余组件同为三态:done=点开成功;skipped=**本来就是开的,零点击**"
@@ -454,6 +506,13 @@ class PublishNoteRequest(BaseModel):
     # 落库复用 collection_id 列(列级多态,见 app/models/publish_job.py 注释)。
     podcast_collection: str | None = None
     topics: list[str] = []
+    # 正文末尾 @ 哪几个账号(昵称,不带 @;带了也收,服务端剥)。**三态语义**:
+    #   省略 / null → 用 settings.default_mentions(默认三薯,老板直令:所有笔记都蹭);
+    #   显式列表   → 以调用方为准,默认一个都不掺;
+    #   显式 []    → 这篇不 @ 任何人。
+    # 所以类型必须是 ``| None`` 而不是 ``= []``:``[]`` 当默认值就把"省略"和"显式关闭"
+    # 糊成同一件事,调用方再也关不掉默认三薯。
+    mentions: list[str] | None = None
     schedule_time: str | None = None
     # 笔记三组件(全可选,字段名与 POST /api/accounts/{id}/note-components 一致):
     # 在发布链路的 step6 之后、step7 之前设置,失败只告警不阻断发布。
@@ -650,6 +709,13 @@ async def _create_publish_job(
         audio_path=audio_path,
         cover_path=(payload.cover or "").strip() or None,
         topics_json=json.dumps(payload.topics or [], ensure_ascii=False),
+        # @ 谁在**建 job 这一刻**定死(与上面的 quoted_note_id 同纪律):落库的就是最终值,
+        # 事后翻 job 行即知当时 @ 了谁,不必去猜发布那一刻的配置长什么样。
+        # ``is None`` 而非 ``or``:显式 ``[]`` 必须留成 ``[]``(这篇不 @),不能掉回默认三薯。
+        mentions_json=json.dumps(
+            settings.default_mentions if payload.mentions is None else payload.mentions,
+            ensure_ascii=False,
+        ),
         schedule_time=job_scheduled_at,
         status="pending",
         created_by=operator.id,

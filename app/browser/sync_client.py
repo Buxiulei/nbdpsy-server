@@ -19,6 +19,7 @@
   返回契约**允许 success=True 但 note_id=""**(只有 note_url)。
 """
 import os
+import subprocess
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,8 +39,8 @@ from app.browser.login_detector import (
 from app.browser.note_components import (
     ComponentResponses,
     apply_components,
+    apply_cover_change,
     apply_original_declaration,
-    apply_video_cover,
 )
 from app.browser.podcast import select_podcast_collection
 from app.browser.profile_guard import (
@@ -104,10 +105,32 @@ def _resolve_headed_display() -> Optional[Tuple[str, str]]:
             disp = (env.get("DISPLAY") or "").strip()
             if disp and disp != ":99":  # 排除 Xvfb 虚拟屏
                 xauth = (env.get("XAUTHORITY") or "").strip() or f"/run/user/{uid}/gdm/Xauthority"
+                # gnome 进程活着 ≠ 它那块 X server 还活着:会话崩过(loginctl 显示 closing)
+                # 时 environ 里的 DISPLAY 是**死值**,交给 camoufox 就是
+                # "Error: cannot open display",且所有真号任务一起瘫。故握手验一次再用,
+                # 不通就当没找到——回落调用方环境(systemd 给的 :99),让业务继续跑。
+                if not _display_alive(disp, xauth):
+                    logger.warning(
+                        f"[SyncClient] 图形会话 DISPLAY={disp} 已不可连接(进程残留),"
+                        "回落调用方环境 DISPLAY"
+                    )
+                    continue
                 return (disp, xauth)
         except Exception:
             continue
     return None
+
+
+def _display_alive(disp: str, xauth: str) -> bool:
+    """该 X display 现在能不能真连上(不是"环境变量里有")。"""
+    try:
+        env = {**os.environ, "DISPLAY": disp, "XAUTHORITY": xauth}
+        return subprocess.run(
+            ["xdpyinfo"], env=env, timeout=5,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode == 0
+    except Exception:
+        return False
 
 
 @dataclass
@@ -130,6 +153,51 @@ class PublishResult:
     # 服务端**实际应用**了什么(话题逐个成败 + 三组件逐项结果)。回显给调用方:
     # "参数被静默丢弃"这类问题没有回显就只能事后人工抽查(2026-08-03 运营为此白删一篇)。
     applied: Optional[Dict[str, Any]] = None
+    # 已尝试提交但无法确认平台是否收稿，禁止自动重发。
+    submission_uncertain: bool = False
+
+
+# 封面步异常原文的硬上限:playwright TimeoutError 自带几 KB call log,而这段要内插进
+# publish_job.error 长期落库。认出异常类型与首行现场 400 字够了,全文在 worker 日志里。
+_COVER_EXCEPTION_CHARS = 400
+# 封面步弃发时,回执里那段现场证据的 HTML 硬上限。它比 _cover_probe 自己的 2000 字更狠:
+# 这段要**内插进 publish_job.error** 长期躺在库里,而那一列同时还要装内层码与现场文案。
+_COVER_ABORT_HTML_CHARS = 800
+# 取证摘要里带哪几格(``_cover_probe`` 的键子集):都是"平台改版了没有"一眼可判的量,
+# 不含随每次渲染变化的噪声。
+_COVER_ABORT_DIGEST_KEYS = (
+    "cover_section_present", "cover_section_text", "imgs_in_cover",
+    "file_inputs_in_cover", "file_inputs_in_page", "image_inputs_in_page",
+)
+
+
+def _cover_abort_error(cover_result: Dict[str, Any]) -> str:
+    """把封面步的失败回执压成一条**带现场取证**的发布 error 串。
+
+    为什么取证必须内插进这一条串:发布失败时 ``publish_once`` 不带 ``applied``
+    (见其 ``applied=None if not success`` 分支),回执里的 ``observed`` 没有第二条出路——
+    这条串是调用方唯一拿得到的现场。内层码也必须原样在里面:``cover_failed_publish_aborted``
+    只回答"笔记没发出去",**该怎么办由内层码决定**(去 GET /api/error-codes 查那一个)。
+
+    封面区 outerHTML 带上但硬截断:发布页封面区的真实结构**至今没有取证**(停发窗口取不到),
+    首验那几单的这段 HTML 就是钉死它的唯一凭据。结构一钉死这段就该撤——它是取证不是常设
+    字段,保质期挂在 guide 的 known_limitations 上。
+    """
+    reason = (cover_result.get("reason")
+              or f"封面步回执没有 reason,status={cover_result.get('status')!r}")
+    observed = cover_result.get("observed") or {}
+    digest = {k: observed.get(k) for k in _COVER_ABORT_DIGEST_KEYS if k in observed}
+    html = str(observed.get("cover_section_html") or "")[:_COVER_ABORT_HTML_CHARS]
+    parts = [
+        f"cover_failed_publish_aborted: 封面没设上,整单弃发——**一次「发布」都没点,"
+        f"这篇笔记没有发出去**(平台侧可能残留一个未提交的草稿,重试前可以不管它:"
+        f"发布页会重新走一遍)。封面步回执:{reason}"
+    ]
+    if digest:
+        parts.append(f"当场取证:{digest}")
+    if html:
+        parts.append(f"封面区 HTML(截断 {_COVER_ABORT_HTML_CHARS} 字):{html}")
+    return " | ".join(parts)
 
 
 # sameSite 兜底映射(上游 cookie_service 已 normalize,这里防御性再收口一次)
@@ -284,11 +352,31 @@ class SyncClient:
                         f"XAUTHORITY={resolved[1]}"
                     )
                 else:
-                    logger.warning(
-                        "[SyncClient] 未找到 roots 真实图形会话(可能掉回 gdm greeter);"
-                        f"沿用环境 DISPLAY={os.environ.get('DISPLAY', '?')}——"
-                        "若是 :99/greeter,headed 接 4090 会失败,请检查 autologin 会话"
-                    )
+                    # 回落值**也要验一次**:探测值验了、回落值不验,等于只堵了一半。
+                    # 2026-09-03 实测过这一格怎么被绕开的:supervisor 常驻进程里
+                    # EgressGuard 每 6h 起一次 headed 会话,上面那行 os.environ 赋值
+                    # **没有还原点**——:0 活着时它把 environ 改成 :0 并持续到下次重启,
+                    # 之后派生的每个 account_worker 都继承 :0;等 :0 再崩,子进程这里
+                    # 正确地拿不到 resolved,却"沿用"了继承来的**死 :0**,于是 camoufox
+                    # 报 cannot open display —— 与 9/01-9/03 全瘫那次同一形态。
+                    env_disp = (os.environ.get("DISPLAY") or "").strip()
+                    if env_disp and not _display_alive(
+                        env_disp, os.environ.get("XAUTHORITY", "")
+                    ):
+                        logger.error(
+                            f"[SyncClient] 环境里的 DISPLAY={env_disp} **也连不上**"
+                            "(多半是进程 environ 里残留的死 display),清掉它交给 camoufox "
+                            "自己按 systemd 配置来;若仍失败请查 worker 的 DISPLAY 配置"
+                        )
+                        os.environ.pop("DISPLAY", None)
+                        os.environ.pop("XAUTHORITY", None)
+                    else:
+                        logger.warning(
+                            "[SyncClient] 未找到 roots 真实图形会话(可能掉回 gdm greeter);"
+                            f"沿用环境 DISPLAY={env_disp or '?'}(已验连通)——"
+                            "若要恢复真屏 4090 硬件渲染,修好 :0 图形会话后**必须重启 worker**"
+                            "(本进程 environ 里的 DISPLAY 不会自己回退,见上面注释)"
+                        )
 
             # 从 UA 推断操作系统
             ua = fp.user_agent or ""
@@ -521,7 +609,7 @@ class SyncClient:
     def _api_login_status(self) -> Optional[bool]:
         """用小红书官方 API 权威判定登录态（在浏览器页内 fetch，用真实会话 cookie）。
 
-        返回 ``True``=已登录 / ``False``=登录已过期 / ``None``=不可达(降级 DOM 启发式)。
+        返回 ``True``=已登录 / ``False``=游客或登录已过期 / ``None``=未决(降级 DOM 启发式)。
 
         为什么需要它：``DETECT_LOGIN_JS`` 是 DOM 启发式，explore 页登出态下仍会渲染
         笔记内容，容易把"未登录"误判成"已登录"(假阳性)—— 实测过期 cookie 也被判 valid，
@@ -530,35 +618,34 @@ class SyncClient:
         fetch 同站子域 edith.xiaohongshu.com 合法(小红书自家前端亦如此调用)。
         """
         js = """async () => {
-          try {
-            const r = await fetch('https://edith.xiaohongshu.com/api/sns/web/v2/user/me',
-                                  {credentials: 'include'});
-            const j = await r.json();
-            if (j && j.success && j.data && j.data.guest === false) return 'valid';
-            if (j && (j.code === -100 || String(j.msg || '').indexOf('登录已过期') >= 0)) return 'expired';
-            return 'unknown';
-          } catch (e) { return 'error'; }
+          const r = await fetch('https://edith.xiaohongshu.com/api/sns/web/v2/user/me',
+                                {credentials: 'include'});
+          return r.json();
         }"""
         try:
             res = self.page.evaluate(js)
         except Exception as e:
             logger.warning(f"[api_login] 验活 API 调用异常，降级 DOM 启发式: {e}")
             return None
-        if res == "valid":
-            return True
-        if res == "expired":
-            return False
-        logger.warning(f"[api_login] 验活 API 未决(res={res})，降级 DOM 启发式")
+        if isinstance(res, dict):
+            if res.get("code") == -100 or "登录已过期" in str(res.get("msg", "")):
+                return False
+            data = res.get("data")
+            if res.get("success") is True and isinstance(data, dict):
+                guest = data.get("guest")
+                if isinstance(guest, bool):
+                    return not guest
+        logger.warning("[api_login] 验活 API 未决，降级 DOM 启发式")
         return None
 
     def check_login(self, probe_user_id: Optional[str] = None) -> Dict[str, Any]:
         """检查登录态,返回 ``{status, user_info, wall?}``。
 
         status: 'valid'(已登录,附 user_info)| 'invalid'(未登录)| 'captcha'(验证码拦截)
-        | 'restricted'(cookie 有效但账号被挂风控验证墙,附 ``wall`` 取证)。
+        | 'restricted'(cookie 有效但账号被挂风控验证墙,附 ``wall`` 取证) | 'error'(无法确认)。
 
         判定优先级：官方 API 地面真值 > DOM 启发式。API 明确过期 → 直接 invalid；
-        API 明确登录 → valid；API 不可达才回落到原 DOM 启发式(避免 API 抖动误杀好号)。
+        API 明确登录 → valid；API 未决时，DOM 必须有“我”的主页链接才能判定登录。
 
         ``probe_user_id`` 给定时,在判定为 valid 后**再加一次**他人主页导航探风控墙
         (见 ``_probe_peer_profile``);不给或探测失败则退化为原来的首页判定。
@@ -576,8 +663,16 @@ class SyncClient:
 
         detect = self._last_detect or self._detect_login()
         # API 不可达时才用 DOM 结论把关；API 明确登录(True)则不被 DOM 假阴性否决。
-        if api is None and not detect.get("is_logged_in"):
-            return {"status": "invalid", "user_info": None}
+        if api is None:
+            if not detect.get("is_logged_in"):
+                return {"status": "invalid", "user_info": None}
+            if not detect.get("profile_url"):
+                # 游客也可见笔记作者头像，不能用它刷新账号的有效状态。
+                return {
+                    "status": "error",
+                    "user_info": None,
+                    "reason": "登录接口未能确认身份，页面也未找到“我”的主页链接，请稍后重试",
+                }
 
         user_info = self._get_user_info(detect.get("profile_url"))
         # cookie 本身有效,但账号可能被挂验证墙:探他人主页可达性。撞墙 → restricted,
@@ -599,6 +694,7 @@ class SyncClient:
         cover_path: Optional[str] = None,
         audio_path: Optional[str] = None,
         podcast_collection: Optional[str] = None,
+        mentions: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """走 step1-6 录入内容 + 三组件(可选)+ step7 真发布。
 
@@ -611,8 +707,12 @@ class SyncClient:
           ``cover_path`` 是自定义封面,不给就用平台自动截取的第一帧。
         - 都不给:一行不变走图文老路(step2/3/4)。
 
-        三者互斥由入口 POST /api/publish-jobs 钉死,这里只按有无路由。封面与播客合集
-        失败均**只告警不阻断发布**(语义对齐三组件)。
+        三者互斥由入口 POST /api/publish-jobs 钉死,这里只按有无路由。
+
+        失败语义**按步分两档**:播客合集与三组件失败只告警不阻断发布;而
+        **视频封面(``video_path`` + ``cover_path``)设不上直接整单弃发**、一次发布都不点
+        (step6.4,0.24.16)。不传 ``cover_path`` 的发布**一步都不多走**,行为与该版之前
+        逐字节一致。
 
         ⚠️ 播客那条分支的取证覆盖度低于图文/视频:tab 已取证,音频上传弹窗内部与
         「去发布」之后的发布表单未取证 —— 相关步骤写成 fail-loud(见 atomic_tasks
@@ -623,6 +723,13 @@ class SyncClient:
 
         step1 会打开新窗口并把内部 page 引用切到创作中心;这里发布结束后把
         ``self.page`` 同步到 atomic 的最终 page,供 stop() 正确收尾。
+
+        ``mentions``:正文末尾要 @ 的账号昵称列表(空/None = 不 @)。紧跟 step6 话题之后
+        跑(step6b),因为打的是同一个正文框、同一个光标位置,而三组件那几步会把焦点带走。
+        **失败只告警不阻断发布**,语义与话题、三组件一致;逐个成败记在返回值的
+        ``mentions_applied`` / ``mentions_failed`` 里。``mentions_applied`` 的每条是
+        ``{"name", "user_id", "official"}`` 而**不是昵称字符串**:判据是"正文 DOM 里真成了
+        锚点且 userid 记下了",没有 userid 就答不了"@ 的到底是谁"(平台有逐字同名的山寨号)。
 
         ``components``:``{"collection_id","quoted_note_id","activity_id"}``,值全空即
         完全跳过组件那一步(行为与本功能上线前逐字节一致)。设置在 step6 之后、step7 之前
@@ -748,23 +855,49 @@ class SyncClient:
                         f"{r6.get('topics_failed')}"
                     )
 
+            # step6b @ 账号:必须紧跟 step6 —— 打的是同一个正文框、光标接着话题往后走,
+            # 而下面三组件那几步会把焦点带去别处。同样"失败只告警不阻断发布"。
+            r6b = {}
+            if mentions:
+                r6b = atomic.step6b_add_mentions(mentions)
+                if r6b.get("mentions_failed"):
+                    logger.warning(f"步骤6b:部分 @ 未上 | 明细: {r6b.get('mentions_failed')}")
+
             # step6.4 视频封面(仅视频 + 传了 cover_path 才跑):必须排在 step3v 转码完成
             # 之后(封面 UI 在上传未完成时不可交互),又必须赶在发布门之前。
-            # 失败**只告警不阻断发布** —— 平台自动截取的第一帧就是兜底,不值得为它废掉
-            # 一条已经传完转好的视频。
+            #
+            # **封面在场即原子**(0.24.16,老板 08-21 裁定「宁可不发,不发素脸」):设不上
+            # 就**整单弃发,一次「发布」都不点**。这一条推翻的是上线时的原设计——那时
+            # 封面失败只告警、笔记照发退回平台首帧,配上一条从未成功过的内联链
+            # (43/43 全 error),产出的就是 43 篇白封面。"退回平台自动封面"这个兜底听着
+            # 温和,代价却是运营眼里最不能接受的那种成品。
+            #
+            # 弃发是**安全**的:这一步排在 step7 之前,笔记一个字都没发出去,重发不会
+            # 产生重复笔记(与编辑链 aborted_before_submit 同族语义)。
+            # 只有 ``done`` 才算封面就位:``error`` 固然弃发,任何**别的**状态同样弃发——
+            # 发布语境下 ``skipped`` 由 apply_cover_change 自己判成 error(新笔记不可能
+            # 已有自定义封面),真出现没见过的状态说明判据在这个页面上不成立,那更不能发。
             cover_result = None
             if video_path and cover_path:
                 try:
-                    cover_result = apply_video_cover(
-                        atomic.page, SyncHumanActions(atomic.page), cover_path
+                    cover_result = apply_cover_change(
+                        atomic.page, SyncHumanActions(atomic.page), cover_path,
+                        context="publish",
                     )
-                except Exception as exc:  # noqa: BLE001 — 辅助步绝不阻断发布
-                    cover_result = {"status": "error", "reason": f"cover_exception: {exc}"}
-                if cover_result.get("status") == "error":
-                    logger.warning(
-                        f"[SyncClient] 封面未设上(不阻断发布,退回平台自动封面): "
+                except Exception as exc:  # noqa: BLE001 — 转成回执,由下面那道闸统一弃发
+                    # 异常原文截断:playwright 的 TimeoutError 自带**几 KB 的 call log**,
+                    # 而这条 reason 会被内插进 publish_job.error 长期躺在库里。头 400 字
+                    # 足够认出异常类型与首行现场,剩下的在 worker 日志里(下面那行 logger)。
+                    cover_result = {
+                        "status": "error",
+                        "reason": f"cover_exception: {str(exc)[:_COVER_EXCEPTION_CHARS]}",
+                    }
+                if cover_result.get("status") != "done":
+                    logger.error(
+                        f"[SyncClient] 封面没设上,整单弃发(没点发布,笔记未发出): "
                         f"{cover_result.get('reason')} | 取证: {cover_result.get('observed')}"
                     )
+                    return {"success": False, "error": _cover_abort_error(cover_result)}
 
             # step6.45 播客合集(仅播客 + 传了名称才跑):按名称在发布表单里选中。
             # ⚠️ **控件形态完全未取证**(E4:「去发布」之后的表单从未到达),故走
@@ -848,12 +981,13 @@ class SyncClient:
             r = atomic.step7_click_publish_and_wait(max_wait=30)
             self.page = atomic.page
             if not r.get("success"):
-                # 透出 step7 的账号禁发独立信号(命中禁发 toast),交状态机直接置 failed
-                # 而非徒劳重试——重发反而是更强的高频封号信号。
+                # 需要重新登录、账号禁发或提交结果未知时都不能自动重试。
                 return {
                     "success": False,
                     "error": r.get("error"),
+                    "need_manual_login": r.get("need_manual_login", False),
                     "account_restricted": r.get("account_restricted", False),
+                    "submission_uncertain": r.get("submission_uncertain", False),
                 }
 
             logger.info("🎉 发布成功")
@@ -864,6 +998,8 @@ class SyncClient:
                 "components": component_result,
                 "topics_applied": r6.get("topics_applied", []),
                 "topics_failed": r6.get("topics_failed", []),
+                "mentions_applied": r6b.get("mentions_applied", []),
+                "mentions_failed": r6b.get("mentions_failed", []),
             }
 
         except Exception as e:
@@ -943,6 +1079,7 @@ def publish_once(
     cover_path: Optional[str] = None,
     audio_path: Optional[str] = None,
     podcast_collection: Optional[str] = None,
+    mentions: Optional[List[str]] = None,
 ) -> PublishResult:
     """一次性:建 client → start → 录入内容 → 三组件(可选)→ step7 真发布 → stop。
 
@@ -951,6 +1088,8 @@ def publish_once(
     ``video_path`` 给了就发**视频笔记**、``audio_path`` 给了就发**播客笔记**(两种情况下
     ``image_paths`` 都应为空列表);``cover_path`` 是二者的自定义封面(可空);
     ``podcast_collection`` 仅播客用,是要加入的合集**名称**。
+    ``mentions`` 是正文末尾要 @ 的账号昵称列表(空 = 不 @);默认值由 REST 入口在建 job
+    那一刻落库,这里不再兜第二次默认 —— 默认值有两处来源就迟早会漂。
     """
     client = SyncClient(account_id, cookies)
     try:
@@ -962,6 +1101,7 @@ def publish_once(
             title, content, image_paths, topics, components,
             job_tag=job_tag, video_path=video_path, cover_path=cover_path,
             audio_path=audio_path, podcast_collection=podcast_collection,
+            mentions=mentions,
         )
         return PublishResult(
             success=bool(result.get("success")),
@@ -970,10 +1110,14 @@ def publish_once(
             error=result.get("error"),
             need_manual_login=bool(result.get("need_manual_login", False)),
             account_restricted=bool(result.get("account_restricted", False)),
+            submission_uncertain=bool(result.get("submission_uncertain", False)),
             applied={
                 "topics_requested": list(topics or []),
                 "topics_applied": result.get("topics_applied", []),
                 "topics_failed": result.get("topics_failed", []),
+                "mentions_requested": list(mentions or []),
+                "mentions_applied": result.get("mentions_applied", []),
+                "mentions_failed": result.get("mentions_failed", []),
                 "components": result.get("components") or {},
             } if result.get("success") else None,
         )

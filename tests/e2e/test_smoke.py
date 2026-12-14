@@ -97,6 +97,13 @@ async def test_publish_chain_real_account(tmp_path, monkeypatch):
     """
     account_name = os.getenv("NBDPSY_E2E_ACCOUNT_NAME", "e2e-号")
 
+    # 入口闸(tests/conftest.py)把 NBDPSY_ROLE 钉成 api,进程内不消费任务 —— 那对
+    # 其余用例是保命的(不开浏览器),但**这一条的全部意义就是真执行**:不放开的话
+    # cookie-check 永远停在 checking,轮询超时后撞上下面那句 assert,报出来的却是
+    # 「cookie 已失效,先重新导出再跑」——把人支去查一个根本不存在的 cookie 问题。
+    # 这不是给闸开逃生口:库与推送密钥仍是中和的,这里只声明"我要进程内执行"。
+    monkeypatch.setenv("NBDPSY_ROLE", "all")
+
     async with rest_client(tmp_path, monkeypatch) as c:
         # 1. 灌 cookie(admin 建号即拥有 access)
         r = await c.post(

@@ -42,6 +42,7 @@ from app.browser.creator_note_list import (
     fetch_posted_notes,
     permission_code_of,
     permission_msg_of,
+    tab_status_of,
 )
 from app.browser.sync_client import SyncClient
 from app.core.db import get_session
@@ -395,6 +396,12 @@ def _apply_platform_fields(row: PublishedNote, raw: dict, now: datetime) -> None
     if permission_code is not None:
         row.permission_code = permission_code
         row.permission_msg = permission_msg_of(raw)
+    # 审核状态是**独立于 permission_code 的另一条轴**:未通过的笔记 permission_code 仍是 0,
+    # 只认 permission_code 会把它当公开笔记派单(见 published_notes.tab_status 注释)。
+    # 同样"读不到就不覆盖"——None 是未知,不能把已知值擦成未知。
+    tab_status = tab_status_of(raw)
+    if tab_status is not None:
+        row.tab_status = tab_status
     row.likes = _safe_int(raw.get("likes"))
     row.collects = _safe_int(raw.get("collected_count"))
     row.comments = _safe_int(raw.get("comments_count"))

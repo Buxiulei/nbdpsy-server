@@ -20,6 +20,16 @@ from app.imagegen import openai_image
 from app.imagegen.openai_image import OpenAIImageProvider, _is_rate_limit_error
 
 
+@pytest.fixture(autouse=True)
+def _stub_usage_ledger(monkeypatch):
+    """这里只测 provider 行为，记账另由 test_ai_usage.py 用隔离库覆盖。"""
+
+    async def _noop(_meta, **_kwargs):
+        return None
+
+    monkeypatch.setattr(openai_image.ai_usage, "record_image_call", _noop)
+
+
 class _FakeUsage:
     """仿 OpenAI 图像响应的 usage 对象。"""
 

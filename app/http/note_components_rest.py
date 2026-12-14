@@ -154,8 +154,20 @@ MANIFEST_ENTRIES = [
                                         "status='skipped'、applied.original_declaration=true、"
                                         "**零点击**,可安全批量重跑)",
             "title": "body,str|None(整体替换标题;省略/null=不改;**空串=清空标题**,"
-                     "与 null 语义不同;显示长度 >20 直接 422,**不截断**)",
+                     "与 null 语义不同;显示长度 >20 直接 422,**不截断**;"
+                     "**图文与视频笔记都受理**,0.24.13 起)",
             "content": f"body,str|None(整体替换正文;省略/null=不改;"
+                       f"**图文与视频笔记都受理**,0.24.13 起;"
+                       f"**话题实体自动保留**(0.24.14 起,不用再自己带 topics):正文**尾部**"
+                       f"连排的 #xx[话题]# 标记会被剥下来(中段的不动),与**替换前**正文里的"
+                       f"既有实体并集,在同一次编辑里重新挂成真实体再提交;挂不回去就**整单"
+                       f"弃提交**(aborted_before_submit=true,笔记原样未动,可安全重试)。"
+                       f"回执 topics_tail_stripped / topics_preserved / topics_dropped 分别是"
+                       f"「从正文尾剥了谁 / 最后保住了谁 / 替换前有谁」。"
+                       f"⚠️ **判据边界**:只有**尾部连排**的标记会被剥离重挂;写在**正文中段**的 "
+                       f"#xx[话题]# 是死文字(不会变实体),而且服务端读回正文时认的是文本形态、"
+                       f"分不出真 chip 与字面文本,于是会把它计为「已经在正文里」从而**不再重挂**"
+                       f"——想让哪个话题成为真实体,就把它写进正文末尾那一串;"
                        f"≤{XHS_MAX_BODY_LENGTH} 字(编辑既存超 {XHS_MAX_BODY_LENGTH} 字笔记时"
                        f"放宽至 max({XHS_MAX_BODY_LENGTH}, 原文长度),**绝不允许变得比原来更长**;"
                        f"硬天花板 {XHS_ABS_BODY_LIMIT});**不支持清空**,空串 422)",
@@ -183,6 +195,18 @@ MANIFEST_ENTRIES = [
                       "去重。回读判据是**平台实况**(applied.topics 反映真挂上的全量话题,不是"
                       "点了就算);逐个话题独立成败,失败进 failed[](component=`topic:话题名`)"
                       "带原因、**不连坐**其余话题;请求的全已挂 → 零点击零提交(幂等)。"
+                      "**与 content 同传 = 正文替换之后重挂话题**:整体替换正文会把正文内的话题"
+                      "实体一并冲掉(topics_dropped 如实上报),差集按**替换后**的正文算,故这个"
+                      "场景下追加即达成设置(运营批量改正文的标准用法)。"
+                      "⚠️ **0.24.14 起本参数只管「新增」**:旧实体的保留已经做进 content 编辑"
+                      "本身(见 content 参数),不必也不用再把旧话题抄进 topics。两者**失败语义"
+                      "分两档**:保留失败=整单弃提交(笔记原样未动),本参数里新增的话题失败只"
+                      "记进 topics_failed、**不连坐**也不弃提交。同一个话题两边都占的,按「保留」"
+                      "档算(保留步先挂上,补挂步看到它已在正文里,幂等跳过)。"
+                      "话题实体的字数计入正文,"
+                      f"正文+话题超 {XHS_ABS_BODY_LIMIT} 字硬天花板的那几个**不挂、当场报 "
+                      "topic_body_limit_exceeded**(平台对超长是静默剪尾巴,宁可当场报也不交给它剪;"
+                      "处置=缩短正文或少给话题,原样重发只会再被闸一次)。"
                       "**任何 note_type 都受理**(视频/图文都靠正文编辑器输话题,与封面只对视频"
                       "不同);单独给它就构成一次有效请求)",
         },
@@ -199,7 +223,11 @@ MANIFEST_ENTRIES = [
                   f"判 max({XHS_MAX_BODY_LENGTH}, 原文长度),不合格是 job 内该步失败不是 422)/ "
                   "给了图片操作却没给 expected_image_count / remove 下标重复或越界 / "
                   "删完原图剩 <1 / 改完总数 >18 / add_images 落盘失败 / "
-                  "台账 note_type 不是图文(视频笔记与 null 一律拒绝);"
+                  "带图片增删时台账 note_type 不是图文(视频没有图列) / "
+                  "只改标题/正文时 note_type 为 null 或未知(图文与视频都受理,0.24.13 起) / "
+                  "**台账已标记删除的笔记,一切请求(编辑/cover/纯组件)一律 422**"
+                  "(死笔记更新页对任何操作都打不开;台账**查无此行**的纯组件请求仍照旧放行,"
+                  "deleted_at 为空不保证活着——同步不对账平台消失行);"
                   "422 还包括 cover 自身不合法:扩展名不在白名单 / 文件不存在 / "
                   "**台账 note_type 不是视频**(图文笔记与 null 一律拒绝,图文的封面是第一张图);"
                   "带 cover 时台账查无此 note_id 同样 404;"
@@ -301,12 +329,21 @@ MANIFEST_ENTRIES = [
                  "同样留空**)。"
                  "── 编辑标题/正文/图片(title / content / add_images / "
                  "remove_image_indexes)另有四条必读:"
-                 "① **正文替换会丢既有话题实体**——旧正文里的 #xx[话题]# 实体在整体替换后"
-                 "不复存在,本期**不做重建**,结果里 topics_dropped 如实列出丢了哪些;"
-                 "要保话题只能自己在新 content 里重新安排;"
+                 "① **正文替换会冲掉既有话题实体,但 0.24.14 起服务端自动挂回去**——旧正文里的 "
+                 "#xx[话题]# 实体在整体替换后不复存在(topics_dropped 仍如实列出替换前有哪些),"
+                 "服务端把它们与**请求 content 尾部连排**剥下来的标记并集,在同一次编辑、同一次"
+                 "提交里重新挂成真实体,保住了谁看 topics_preserved;**挂不回去就整单弃提交**"
+                 "(宁可这次编辑不做,也不让笔记静默丢话题)。"
+                 "⚠️ 两条判据边界,写正文时按它安排:**尾部连排**的 #xx[话题]# 会被剥离并重挂成"
+                 "真实体;**正文中段**的同款文本**不会**变成实体(是死文字),而且会被计为「已经在"
+                 "正文里」从而不再重挂 —— 想让哪个话题成为真实体,就把它写在正文末尾那一串里。"
+                 "两条旧指引均已作废:0.24.14 之前那句「话题只能自己在新正文里重排」、以及 "
+                 "08-19 那句「必须同传才保得住」——现在都不必了,漏传也不会再丢实体,"
+                 "**topics 参数只管「新增」的话题**(DEBT #52:≈23 篇曾按旧指引丢实体);"
                  "② **aborted_before_submit=true 时笔记原样未动,可安全重试**——它表示"
-                 "标题/正文/图片这类**破坏性编辑步**中途失败,系统主动放弃了提交(编辑器里"
-                 "的改动不落库);**其余失败(尤其提交后)必须先人工核对笔记当前状态再决定**;"
+                 "标题/正文/图片这类**破坏性编辑步**、或**保留话题重挂**中途失败,系统主动"
+                 "放弃了提交(编辑器里的改动不落库);**其余失败(尤其提交后)必须先人工核对"
+                 "笔记当前状态再决定**;"
                  "③ **图片下标以发布态图序为准**,且必须同时给 expected_image_count;"
                  "页面实数与它对不上 → 整个图片操作拒绝,一次点击都不发生(文本/组件照常);"
                  "④ **台账自动回写**——title / content 回读确认生效后,自动把**回读到的平台"
@@ -322,9 +359,11 @@ MANIFEST_ENTRIES = [
         "returns": "{status, result_status?, applied?:{collection/collection_remove/quote/"
                    "activity/original_declaration/cover/title/content/image_add/image_remove: "
                    "true|false|null, **topics: [平台实况话题名] | null**}, "
-                   "failed?:[{component,reason}], submitted?, permission_before?, "
+                   "failed?:[{component,reason}], submitted?, submit_confirmed?, "
+                   "permission_before?, "
                    "permission_after?, permission_preserved?, permission_restored?, "
                    "body_appended?, topics_injected?, topics_dropped?, "
+                   "topics_tail_stripped?, topics_preserved?, "
                    "topics_existing?, topics_added?, topics_truncated?, topics_failed?, "
                    "images_before?, images_after?, ledger_synced?, aborted_before_submit?, "
                    "readback_summary?:{content_length,content_head,content_tail,topics_count,"
@@ -351,7 +390,12 @@ MANIFEST_ENTRIES = [
                  "封面真的换了再放量**;components.cover.reason / observed 给出当场取证"
                  "(封面区状态、弹窗开没开、file input 挂没挂、封面区 outerHTML)。"
                  "一项都没生效时整体落 error(reason 里带 note_components_all_failed)。"
-                 "submitted=有没有观察到那次提交请求的响应;"
+                 "submitted=有没有观察到那次提交请求的响应(**老键,语义不变**);"
+                 "**submit_confirmed 是提交的三态**(0.24.14 新增,submitted 把两种处境压成了"
+                 "同一个 false):true=点了发布且收到响应;false=**一次发布都没点**(弃提交/"
+                 "幂等零点击,笔记原样未动可安全重试);**null=点了发布但 25s 内没等到响应 ——"
+                 "改没改成未知,别当成没提交**,必须人工核对笔记当前状态(超时永不是终态)。"
+                 "此时回读到的 applied / topics_preserved 仍是**页面实况**,照它判;"
                  "permission_preserved=false 表示可见性档位被这次提交改动了(严重),"
                  "permission_restored 给自动改回的结果,ok=false 时**必须人工处理**;"
                  "topics_injected 是关联活动往正文追加的话题名(可能与活动名不同)。"
@@ -368,15 +412,39 @@ MANIFEST_ENTRIES = [
                  "正文未编辑时 content_* / topics_count 为 null,图片未编辑时 image_count / "
                  "last_image 为 null。**拿它当场判生效内容,别用 explore 公开页即时值验收 ——"
                  "公开页有分钟级传播滞后**。"
-                 "**aborted_before_submit=true 是特殊终态**:破坏性编辑步失败导致主动放弃"
-                 "提交,**笔记原样未动,可直接安全重试**——与「提交了但只成一半」完全不同,"
-                 "别按同一套处理。"
+                 "**aborted_before_submit=true 是特殊终态**:破坏性编辑步**或保留话题重挂**"
+                 "失败导致主动放弃提交,**笔记原样未动,可直接安全重试**——与「提交了但只成"
+                 "一半」完全不同,别按同一套处理。"
+                 "── 编辑内保留(0.24.14 / 只在请求了 content 时出现)的键:"
+                 "topics_tail_stripped=从请求 content **尾部**剥下来的话题标记名(中段的不剥);"
+                 "topics_preserved=**提交后回读平台实况**确认真挂回去的保留话题 —— "
+                 "**null=平台正文没能回读、不知道**(不是「一个都没保住」),"
+                 "**[]=一个保留话题都没有**,两种来路:①这篇本来就没话题、新正文尾部也没写"
+                 "标记(此时 topics_dropped 与 topics_tail_stripped 也都是空,一看便知);"
+                 "②真弃提交(一次发布都没点,笔记连同原话题原样未动)。"
+                 "⚠️ **提交响应超时不属于这两种**——那种情况照平台实况给名单,别读成「没保住」。"
+                 "⚠️ 「保留名单」= 替换前正文里的既有实体 **∪** 从请求 content 尾部剥下来的标记,"
+                 "所以它**可以含这篇笔记上从来没有过的话题**(你在新正文末尾新写的那些)——"
+                 "它不是「原有话题」的同义词,别拿它跟 topics_dropped 做差集当「新增了什么」。"
+                 "保留话题在平台实况里少了 → failed 里出现 component=`topic_preserve`、"
+                 "reason=`topic_preserve_lost_on_platform`(带 lost_topics),整体 status 从 "
+                 "done 降为 partially_applied:提交已经发生收不回来,但绝不谎报全绿。"
+                 "弃提交时 failed 里的 component=`topic_preserve` 给的是**为什么没挂回去**"
+                 "(逐个话题的成因在同一条目的 failed 明细里)。"
                  "── 补话题(topics)相关的键:**applied.topics 是列表不是三态 bool**——它是"
-                 "提交后回读到的**平台实况全量话题名**(null=没能回读,未确认);topics_existing="
-                 "补之前笔记已有的话题;topics_added=本次 to_add 里回读确认真挂上的;"
+                 "提交后回读到的**平台实况全量话题名**(null=没能回读,未确认)。"
+                 "null 有三条来路,靠同一份回执里的别的字段分辨:①平台正文没能回读;"
+                 "②**弃提交**(aborted_before_submit=true —— 补话题步压根没执行,明细见 "
+                 "failed 里那条 component=`topics`、reason=`skipped_due_to_abort`);"
+                 "③**提交响应超时**(submit_confirmed=null)且平台正文没能回读。"
+                 "三条都是「确认不了」,都**不能**读成「一个话题都没有」;topics_existing="
+                 "补之前笔记已有的话题;topics_added=本次 to_add 里回读确认真挂上的"
+                 "(**平台正文读不出时同样是 null=不知道**,不是「确认 0 个」);"
                  "topics_truncated=因超 10 上限没补的;topics_failed=[{component:`topic:话题名`,"
-                 "reason}] 逐个失败原因(下拉没中/回读没确认/超上限截断),**不连坐**其余话题也"
-                 "不连坐其余组件。验收「补 4 个后结果 5 个、原 1 个保留」看的就是 applied.topics 的长度。"
+                 "reason}] 逐个失败原因(下拉没中/回读没确认/超话题数上限截断/超正文字数天花板),"
+                 "**不连坐**其余话题也不连坐其余组件。"
+                 "reason=`topic_body_limit_exceeded` 的条目额外带 projected_length(正文加上"
+                 "这个话题的投影字数)与 limit(平台硬天花板),据此缩正文或少给话题。验收「补 4 个后结果 5 个、原 1 个保留」看的就是 applied.topics 的长度。"
                  "topics_failed 条目在浮层类失败时可含 poll_timeline(逐 tick 轮询取证,每 tick 带"
                  "with_items=本 tick 带话题选项的层数)、rejected_with_items(被判据拒掉却带话题"
                  "选项的层,最多 3 层)与 caret_rect(光标矩形 {x,y},取不到为 null)"
@@ -517,7 +585,11 @@ class NoteComponentsRequest(BaseModel):
                     f"会让它们连缩短正文的改动都提不进来);硬天花板 {XHS_ABS_BODY_LIMIT} 字,"
                     f"超了直接 422。**max(…, 原文长度) 这一档在浏览器层判**(REST 拿不到原文"
                     f"长度):不合格时该步 reason=`content_too_long_for_note`,**零点击零清空**、"
-                    f"笔记原样未动",
+                    f"笔记原样未动。"
+                    f"**话题实体自动保留**(0.24.14 / DEBT #52):正文**尾部**连排的 #xx[话题]# "
+                    f"标记会被剥下来(中段的不动),与替换前的既有实体并集后在**同一次编辑、"
+                    f"同一次提交**里重新挂成真实体;挂不回去 → 整单弃提交、笔记原样未动。"
+                    f"不必再把旧话题抄进 topics",
     )
     add_images: list | None = Field(
         default=None, min_length=1, max_length=_MAX_IMAGES,
@@ -550,7 +622,15 @@ class NoteComponentsRequest(BaseModel):
                     "(一次手滑清空别人的话题),故只追加。回读判据是**平台实况**:提交后重进"
                     "页面读正文里的话题实体,applied.topics 反映真挂上的全量话题(不是点了就算);"
                     "逐个话题独立成败,失败进 topics_failed 带原因、不连坐其余。请求的全已挂 → "
-                    "零点击零提交(幂等)。带 # 或不带都行,内部规整去重",
+                    "零点击零提交(幂等)。带 # 或不带都行,内部规整去重。"
+                    "**与 content 同传时话题在正文替换之后重挂**:整体替换正文会把正文内的话题"
+                    "实体一并冲掉(topics_dropped 如实上报),差集按**替换后**的正文算,故这个"
+                    "场景下「追加」即达成「设置」。"
+                    "⚠️ **0.24.14 起本参数只管「新增」**:旧实体的保留已做进 content 编辑本身,"
+                    "不必再把旧话题抄进来。失败语义分两档:保留失败=整单弃提交,本参数里新增的"
+                    "失败只记账不连坐。话题实体的字数计入正文长度,正文+话题超"
+                    f"{XHS_ABS_BODY_LIMIT} 字硬天花板的那几个**不挂、当场报 "
+                    "topic_body_limit_exceeded**(平台对超长是静默剪尾巴,不交给它剪)",
     )
 
     @model_validator(mode="after")
@@ -734,12 +814,41 @@ class NoteComponentsRequest(BaseModel):
         }
 
 
-async def _assert_editable_note(session, account_id: int, note_id: str) -> None:
-    """请求带文本/图片编辑时的台账前置校验:这篇必须在台账里、且是**图文**笔记。
+async def _assert_note_not_deleted(session, account_id: int, note_id: str) -> None:
+    """**一切**指向这篇笔记的请求共用的死行闸(0.24.13,对抗审查 P1 收口)。
 
-    编辑走的是更新页深链,只对图文(``noteType=normal``)验证过;视频笔记的更新页结构
-    完全没碰过,而这是一次全量覆盖提交 —— 与其让它排队两分钟后在浏览器层撞墙,不如在
-    入口按台账拦掉(设计 3.1 服务层前置校验)。
+    死笔记的更新页对编辑/封面/补话题/挂合集**同样**打不开 —— 闸只挂两条入口时,纯组件
+    请求照样白烧 70-90s 会话,契约却写着「一律 422」。台账**查无此行不拦**(纯组件请求
+    "台账里没有也照常 202"的老语义一字不变);查到了且 deleted_at 非空才拒。
+    ⚠️ 台账同步不对账平台消失行(#49),deleted_at 为空不保证活着——这道闸只挡记上了的。
+    """
+    row = await session.scalar(
+        select(PublishedNote).where(
+            PublishedNote.account_id == account_id,
+            PublishedNote.note_id == note_id,
+        )
+    )
+    if row is not None and row.deleted_at is not None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"note_id={note_id} 在台账里已标记删除(deleted_at={row.deleted_at}),"
+                   f"死笔记的更新页对任何操作都打不开;若别的来源显示它还活着,"
+                   f"先核实台账删除标记",
+        )
+
+
+async def _assert_editable_note(session, account_id: int, note_id: str,
+                                *, has_image_ops: bool) -> None:
+    """请求带文本/图片编辑时的台账前置校验,准入按编辑内容分层(0.24.13)。
+
+    - **标题/正文编辑:图文与视频都受理** —— 2026-08-19 号5 6a7b4a62 只读探针实证:
+      视频更新页与图文**同构**(同一条深链就绪、同一批标题框/正文框选择器命中、话题
+      chip 同为 tiptap 原子节点),且**没有图片预览区**(hover 遮罩宿主不存在,聚焦链
+      风险反而更低)。此前"视频一律拒"的依据只是"没取证过",不是"结构不同"。
+    - **图片增删:仍只对图文** —— 视频更新页没有图列,add/remove 在那里没有语义。
+    - **已删笔记一律拒**(DEBT #39/#49,2026-08-19 号8 选锚与号1 探针两起实锤):
+      死笔记的更新页永远 editor_not_ready,放进队列就是白烧一个 70-90s 浏览器会话。
+      ⚠️ 台账同步不对账平台消失行,deleted_at 为空不保证活着——这道闸只挡记上了的。
 
     只对**带编辑字段**的请求生效:纯三组件请求的台账要求与老版本一字不变。
     """
@@ -752,15 +861,31 @@ async def _assert_editable_note(session, account_id: int, note_id: str) -> None:
     if row is None:
         raise NotFoundError(
             f"账号 {account_id} 的台账里没有 note_id={note_id} 的笔记;"
-            f"改标题/正文/图片要按台账认这篇是不是图文笔记,查不到就不编辑"
+            f"改标题/正文/图片要按台账认这篇的类型与存活,查不到就不编辑"
         )
-    if row.note_type not in _IMAGE_NOTE_TYPES:
+    if has_image_ops:
+        if row.note_type not in _IMAGE_NOTE_TYPES:
+            if row.note_type in _VIDEO_NOTE_TYPES:
+                remedy = ("视频更新页没有图列。标题/正文编辑视频可用(0.24.13 起),"
+                          "把 add_images/remove_image_indexes 去掉再发")
+            else:
+                # 类型未知时不能给"去掉图片再发"的指引:照做重发照样 422(先同步才是正解)
+                remedy = ("note_type 为 null/未知,台账还没同步到这篇的平台类型 —— 先 "
+                          "POST /api/accounts/{account_id}/note-ledger-syncs 同步,再决定"
+                          "怎么编辑")
+            raise HTTPException(
+                status_code=422,
+                detail=f"note_id={note_id} 的台账 note_type={row.note_type!r};"
+                       f"**图片增删只对图文笔记**(图文为 {'/'.join(_IMAGE_NOTE_TYPES)})。"
+                       f"{remedy}",
+            )
+    elif row.note_type not in _IMAGE_NOTE_TYPES + _VIDEO_NOTE_TYPES:
         raise HTTPException(
             status_code=422,
-            detail=f"note_id={note_id} 的台账 note_type={row.note_type!r},不是图文笔记"
-                   f"(图文为 {'/'.join(_IMAGE_NOTE_TYPES)});"
-                   f"文本/图片编辑只对图文笔记验证过,视频笔记与未知类型一律拒绝。"
-                   f"note_type 为 null 说明台账还没同步到这篇的平台类型,先同步再编辑",
+            detail=f"note_id={note_id} 的台账 note_type={row.note_type!r} 未知;"
+                   f"标题/正文编辑受理图文({'/'.join(_IMAGE_NOTE_TYPES)})与视频"
+                   f"({'/'.join(_VIDEO_NOTE_TYPES)})。note_type 为 null 说明台账还没"
+                   f"同步到这篇的平台类型,先同步再编辑",
         )
 
 
@@ -826,8 +951,12 @@ async def start_note_components_endpoint(
         await assert_account_access(operator, account_id, session)
         if await session.get(XhsAccount, account_id) is None:
             raise NotFoundError(f"账号 {account_id} 不存在")
+        await _assert_note_not_deleted(session, account_id, payload.note_id)
         if edits is not None:
-            await _assert_editable_note(session, account_id, payload.note_id)
+            await _assert_editable_note(
+                session, account_id, payload.note_id,
+                has_image_ops=bool(payload.add_images or payload.remove_image_indexes),
+            )
         if payload.cover:
             await _assert_video_note(session, account_id, payload.note_id)
         # 引用哪篇:显式 quoted_note_id 优先;推导**仅在显式给了 related_counselor 时**
@@ -910,12 +1039,18 @@ async def get_note_components_endpoint(job_id: str) -> dict:
             # image_add / image_remove 走上面 applied 那一项原样透传,不必单列。
             "topics_dropped", "images_before", "images_after", "ledger_synced",
             "aborted_before_submit",
+            # 提交三态(0.24.14):老 submitted 把"没点"与"点了没等到响应"压成同一个 false,
+            # 两者处置相反,不透传新键调用方就分不开
+            "submit_confirmed",
             # 正文/图片改过时的"当场可判定"回读摘要(2026-08-09 内容运营取证):零成本从
             # read_back / images_after 切出,调用方据此当场判生效内容,不必拿公开页即时值验收。
             "readback_summary",
             # 补话题(2026-08-08):applied.topics 走上面 applied 那一项透传;这里补它的
             # 明细键。存量视频笔记补话题的回执靠它们(追加语义 + 平台实况 + 逐项失败)。
             "topics_existing", "topics_added", "topics_truncated", "topics_failed",
+            # 编辑内保留(0.24.14 / DEBT #52):content 编辑时正文尾部剥了哪些话题标记、
+            # 旧实体最后保住了哪些。不透传的话浏览器层报了调用方也拿不到。
+            "topics_tail_stripped", "topics_preserved",
         ):
             if key in result:
                 view[key] = result[key]

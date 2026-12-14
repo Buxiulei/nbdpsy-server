@@ -75,13 +75,15 @@ async def _grant(op_id: int, account_id: int) -> None:
         await s.commit()
 
 
-async def _seed_note(account_id: int, note_id: str, published_at: datetime) -> None:
+async def _seed_note(account_id: int, note_id: str, published_at: datetime,
+                     *, deleted_at: datetime | None = None) -> None:
     async with db_module.async_session() as s:
         s.add(
             PublishedNote(
                 account_id=account_id, note_id=note_id, title="某篇笔记",
                 published_at=published_at, sync_status="linked",
                 first_seen_at=published_at, last_synced_at=published_at,
+                deleted_at=deleted_at,
             )
         )
         await s.commit()
@@ -371,6 +373,27 @@ async def test_collections_uses_latest_ledger_note_as_entry(tmp_path, monkeypatc
         assert r.json()["collections"][0]["id"] == "c1"
         assert r.json()["note_id"] == "new-note"
         assert seen == {"account_id": acc, "note_id": "new-note"}
+
+
+async def test_collections_skips_deleted_note_as_entry(tmp_path, monkeypatch):
+    """选锚滤掉已删行(0.24.12,DEBT #39 现行实例):最近一篇已删 → 落脚点取上一篇活的。
+
+    号8 生产实锤:选锚选中平台侧已删的「测试｜勿发」,死笔记更新页永远 editor_not_ready,
+    collections 连挂 6 次、每次白烧 70-90s 浏览器会话。
+    """
+    _api_role(monkeypatch)
+    seen = _stub_catalog(monkeypatch)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("目录删号", "uCatDel", _COOKIES)
+        await _seed_note(acc, "alive-note", datetime(2026, 7, 1))
+        await _seed_note(acc, "dead-note", datetime(2026, 7, 30),
+                         deleted_at=datetime(2026, 8, 1))
+
+        r = await c.get(f"/api/accounts/{acc}/collections", headers=bearer(ADMIN_KEY))
+
+        assert r.status_code == 200, r.text
+        assert r.json()["note_id"] == "alive-note"
+        assert seen["note_id"] == "alive-note", "死笔记不许当编辑器落脚点"
 
 
 async def test_collections_explicit_note_id_wins(tmp_path, monkeypatch):

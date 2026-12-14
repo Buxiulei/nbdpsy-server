@@ -174,9 +174,13 @@ async def test_note_view_fields_and_time_offsets(tmp_path, monkeypatch):
             # 保护位:淘汰的显式豁免。只给 protected_count 那个聚合数的话,运营看得到
             # "保了几篇"却看不出"保的是哪几篇",没法核对自己标对没有
             "protected",
+            # 死活标记(0.24.13,DEBT #39 一天三咬):没有它,调用方按标题/曝光挑笔记
+            # 必然撞死行;语义(空≠活着)随 meta.field_notes 下发
+            "deleted_at",
         ):
             assert key in note, f"缺字段 {key}"
         assert note["protected"] is False
+        assert note["deleted_at"] is None
         # 本机记录的发布时刻永不为空,且带显式 UTC 偏移
         assert note["published_at"] == "2026-07-20T01:02:03+00:00"
         assert note["platform_published_at"] is None
@@ -184,6 +188,27 @@ async def test_note_view_fields_and_time_offsets(tmp_path, monkeypatch):
         assert note["interaction"] == {
             "likes": 7, "collects": 3, "comments": 1, "shares": 2, "views": 88
         }
+
+
+async def test_deleted_at_is_exposed_with_field_note(tmp_path, monkeypatch):
+    """已删行下发 deleted_at(ISO+UTC 偏移),meta.field_notes 带「空≠活着」口径。
+
+    2026-08-19 一天三咬(按标题清查命中死行/号8 选锚/验收差点拿死行当样本)的读取侧
+    收口:没有这个字段,调用方"判死活只能靠现读"。
+    """
+    _api_role(monkeypatch)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("死行号", "uDeadRow", _COOKIES)
+        await _seed_note(acc, note_id="n-dead", title="死行",
+                         published_at=datetime(2026, 7, 21),
+                         deleted_at=datetime(2026, 8, 11, 7, 30))
+
+        body = (await c.get(
+            f"/api/accounts/{acc}/published-notes", headers=bearer(ADMIN_KEY)
+        )).json()
+        assert body["notes"][0]["deleted_at"] == "2026-08-11T07:30:00+00:00"
+        assert "deleted_at" in body["meta"]["field_notes"]
+        assert "空≠活着" in body["meta"]["field_notes"]["deleted_at"]
 
 
 async def test_list_pagination_and_order(tmp_path, monkeypatch):

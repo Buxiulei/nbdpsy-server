@@ -29,11 +29,13 @@ import time
 from loguru import logger
 
 from app.browser.atomic_tasks import (
+    XHS_ABS_BODY_LIMIT,
     XHS_MAX_BODY_LENGTH,
     XHS_MAX_TITLE_DISPLAY,
     XHS_MAX_TOPICS,
     topic_failure_detail,
 )
+from app.browser.sync_human_actions import sanitize_typing_text
 from app.browser.text_formatter import get_display_length
 from app.browser.topic_dropdown import (
     COLLECT_LAYERS_JS,
@@ -56,6 +58,13 @@ _TOPIC_PATTERN = re.compile(r"#([^#\[\]]+)\[话题\]#")
 # 后面也接不上一个完整 chip)。空白类含半角/全角(``[\s　]``,与 ``atomic_tasks``
 # 的 ``_TRAILING_HASHTAGS_RE`` 同口径)。
 _TOPIC_CHIP_SEP_PATTERN = re.compile(r"(\[话题\]#)[\s　]+(?=#[^#\[\]]+\[话题\]#)")
+
+# 正文**尾部连排**的话题标记段(0.24.14「编辑内保留」)。chip 口径与 ``_TOPIC_PATTERN`` 一致,
+# 标记之间与末尾允许半角/全角空白(与 ``_TOPIC_CHIP_SEP_PATTERN`` 同口径)。``$`` 锁死"一路
+# 连排到结尾"——中间夹一个正文字符,这一段就整体不算尾部,正则在那个位置根本匹配不上,于是
+# 只会命中真正贴着结尾的那一串。``re.search`` 取的是**最左**的可行起点,故整串尾部标记会被
+# 一次剥净,不会只剥掉最后一个。
+_TAIL_TOPICS_PATTERN = re.compile(r"(?:[\s　]*#[^#\[\]]+\[话题\]#)+[\s　]*$")
 
 
 def plan_image_removal(indexes: list[int]) -> list[int]:
@@ -124,6 +133,40 @@ def normalize_topic_separators(body: str | None) -> str:
     匹配。归一只减不增长度(吞空白),故不改变"编辑不许变长"的语义。
     """
     return _TOPIC_CHIP_SEP_PATTERN.sub(r"\1", body or "")
+
+
+def split_tail_topics(body: str | None) -> tuple[str, list[str]]:
+    """把正文**尾部连排**的话题标记段剥出来:返回 ``(剥完的正文, 尾部话题名单)``。
+
+    0.24.14「编辑内保留」的第一步(DEBT #52)。调用方(运营工具)拿平台现读的正文当基底
+    回写,那份文本末尾就带着 ``…#A[话题]# #B[话题]#`` 一串标记;它们逐字打进编辑器只是
+    **字面文本**,不是能参与分发的实体。剥出来交给话题步重挂,才是真实体。
+
+    **只剥尾部连排的那一段**,正文中段的标记一个都不动:中段标记多半是作者行文里真写了
+    这么一串(引用、举例),把它挪到末尾就是替调用方改内容。判「尾部」的口径是**这段
+    标记一路连排到字符串结尾**(标记之间、以及末尾允许有半角/全角空白,与
+    ``normalize_topic_separators`` 同口径),中间只要夹了一个正文字符,这一段就整体不算尾部。
+
+    **剥完什么都不剩时不剥**(返回原串 + 空名单):``content`` 整篇只有话题标记,剥完正文
+    为空,而清空整篇正文不是本端点支持的意图(``apply_content_edit`` 的
+    ``content_sanitized_to_empty`` 会拒)。这种退化输入保持接线之前的行为逐字节不变 ——
+    宁可让它照旧走老路,也不为一个没人要的形态造一条新语义。
+
+    Returns:
+        ``(head, names)``:``head`` 是剥掉尾部标记段之后的正文(**不 strip 其余空白**,
+        只吞掉被剥那段自带的前导空白);``names`` 按**从左到右**的原始顺序给话题名
+        (不带 ``#``、不带 ``[话题]#``),重复的原样保留 —— 去重保序交给
+        ``normalize_topic_names``,本函数只负责"剥"这一件事。
+    """
+    text = body or ""
+    match = _TAIL_TOPICS_PATTERN.search(text)
+    if match is None:
+        return text, []
+    names = extract_topics(match.group(0))
+    head = text[:match.start()]
+    if not names or not _norm(head):
+        return text, []
+    return head, names
 
 
 def content_prefix_ok(read_back: str | None, target: str) -> bool:
@@ -412,8 +455,15 @@ def _type_into(
     intent: str,
     clear_first: bool = True,
     read_current=None,
+    focus=None,
 ) -> tuple[bool, str | None]:
     """拟人化把 ``value`` 打进目标框。返回 ``(ok, 最后一次错误)``。
+
+    ``focus`` 是**可选的聚焦策略**,签名 ``() -> (ok, forensic)``。不传时按老样子点矩形
+    中心(标题框:单行 input,页面上没有东西压着它,实测一直够用)。正文框传
+    ``_focus_body_editor`` —— 它点之前会挪开鼠标去 hover 遮罩、复核落点身上是不是编辑器,
+    复核不过就换点/再滚,拒绝盲点(2026-08-16/17 生产实证,见该函数)。**两条路共用它**,
+    别在这里再写第二份聚焦逻辑。
 
     仿写 ``atomic_tasks._type_into_robust``,**刻意不复用它**:那个方法绑死
     ``XHSPublishFlow`` 实例(``self.page / self.human / self._take_screenshot /
@@ -443,9 +493,24 @@ def _type_into(
                 last_err = f"未找到{intent}输入框"
                 human.wait(0.4, 0.8, context="定位输入框重试")
                 continue
-            cx, cy = _click_point(box)
-            human.click((cx, cy), reason=f"聚焦{intent}")
-            human.wait(0.2, 0.5, context="聚焦后停顿")
+            if focus is not None:
+                focused, focus_forensic = focus()
+                if not focused:
+                    # 聚焦不上 = 一个字都不打(框里还是旧内容,笔记原样未动,可整体重试)。
+                    # 证据挤进 reason:本函数的调用方回执只带得动字符串(见 summarize_focus_forensic)。
+                    #
+                    # **当场返回,不走外层重试**:聚焦入口自己已经把预算跑满了(每次调用
+                    # 最多 3 轮「挪鼠标 + 重滚 + 整串候选点复核」、真点击封顶 4 次),外层
+                    # 再套 3 次就是同一套动作复读三遍 —— 换不来新信息,只把点击/滚动次数
+                    # 乘到 12 次撞风控。这与补话题那支"聚焦失败即整步失败"语义一致。
+                    return False, (
+                        f"content_box_focus_failed: "
+                        f"{summarize_focus_forensic(focus_forensic)}"
+                    )
+            else:
+                cx, cy = _click_point(box)
+                human.click((cx, cy), reason=f"聚焦{intent}")
+                human.wait(0.2, 0.5, context="聚焦后停顿")
             if clear_first:
                 # **清完必须读回为空再输入**(2026-08-03 真号打脸):E5 受控写只测了标题
                 # (input 单行,Ctrl+A 可靠),正文没测 —— tiptap 富文本的 Ctrl+A 在多节点
@@ -507,6 +572,21 @@ def apply_title_edit(page, human, new_title: str) -> dict:
     把残缺真发布。怎么处置(设计 4.4 的弃提交)是编排层 T6 的事,本函数只如实报状态,
     不点发布、不做补救。
     """
+    # 与正文/打字层同一把尺子(0.24.12 审查):下游 type_text 入口会清洗控制字符,这里若拿
+    # 未清洗目标做全等,含 C0/DEL 的标题就永远 title_readback_mismatch(mismatch 串两边
+    # 肉眼全同的黑箱假失败)。清洗后为空而原请求非空 = 纯控制字符垃圾输入,不当「清空标题」
+    # 执行 —— 清空是合法意图,但必须显式传 ""。
+    cleaned_title = sanitize_typing_text(new_title)
+    if new_title and not _norm(cleaned_title):
+        return {
+            "status": "error",
+            "reason": "title_sanitized_to_empty: 标题清洗控制字符后为空/纯空白;"
+                      "要清空标题请显式传空串",
+            "title_before": read_title_value(page),
+            "title_read_back": None,
+        }
+    new_title = cleaned_title
+
     title_before = read_title_value(page)
     box = _scroll_into_view(page, human, [_TITLE_INPUT], intent="标题框")
     if box is None:
@@ -565,10 +645,17 @@ def apply_content_edit(page, human, new_content: str) -> dict:
 
     Returns:
         ``{"status": "done"|"error", "reason"?: str, "body_before": str|None,
-        "topics_dropped": list[str], "body_read_back": str|None}``。
+        "topics_dropped": list[str], "body_read_back": str|None,
+        "length_limit": int}``。
+
+    ``length_limit`` = ``max(XHS_MAX_BODY_LENGTH, L0)``,即**这篇的「不变长」上限**。它随
+    每一条 return 带出去,是给紧随其后的 ``apply_topic_preserve`` 用的:保留话题要挂回去多少
+    字,得跟正文步用**同一把尺**去量,编排层重算一遍就是两把尺子(0.24.14)。
 
     ``topics_dropped`` 取自**替换前**的旧正文:正文整体替换会把既有话题实体一并冲掉,
-    本期明确不重建(设计 1.2),只如实上报丢了哪些(设计 3.2)。
+    **本函数自己不重建**(设计 1.2),只如实上报丢了哪些(设计 3.2)。0.24.14 起重建由
+    紧随其后的独立一步 ``apply_topic_preserve`` 做(DEBT #52),``topics_dropped`` 正是
+    它的名单来源之一 —— 所以这个键的语义没变,变的是编排层拿它去做了什么。
 
     **判据是编辑器内全等,不是 ``content_prefix_ok``**,两条别混用:
 
@@ -581,13 +668,97 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     全等失败 → error → 编排层弃提交,残缺态不会被发出去。
     """
     body_before = read_body_value(page)
+    if not body_before:
+        # 旧正文**读到可疑值**(``None`` 读不出 / ``""`` 空)= 算不出要保留哪些话题
+        # (0.24.14 审查 P1)。此前这里靠 ``extract_topics(None) == []`` 一路往下走:
+        # topics_dropped 静默为空 → 保留步整个跳过 → 正文被替换、旧实体一个不剩 ——
+        # 正是本车要堵的那起事故在源头复发,而且回执全绿(空名单看着就像"这篇本来没话题")。
+        #
+        # **缺席不是证据**。两个可疑值同一味药:**先换个时刻再读一次**(渲染/hydrate 抖动
+        # 占多数),但二读之后的处置**按值分开**——
+        #
+        # - ``None``(选择器压根没命中 / 读抛异常)→ **fail-closed 整单判败**:正文框都定位
+        #   不到,后面每一步都建立在猜上;
+        # - ``""``(框在、``innerText`` 为空)→ **fail-open 照常放行**:只有标题和图、正文
+        #   真空的笔记是合法存在的,一律拒会让那类笔记从此改不动;二读仍空就认它真空,
+        #   ``topics_dropped`` 给空列表是诚实的。
+        #
+        # 二读堵死的是 tiptap **还没 hydrate** 那段窗口:框已挂上但 innerText 还是空,
+        # 首读拿到 "" 会把一篇有话题的笔记误判成"没话题"。
+        #
+        # 与下面长度闸那条"读不出就退到 900 继续跑"**性质不同,不要照抄**:退 900 是往
+        # **收紧**方向兜底(宁可拒收合法请求),而把名单当空是往**放松**方向兜底(放行一次
+        # 会真丢数据的编辑)。同样是"读不出",安全的默认方向相反。
+        human.wait(0.4, 0.9, context="正文读到可疑值,换个时刻重读一次")
+        body_before = read_body_value(page)
+    if body_before is None:
+        return {
+            "status": "error",
+            "reason": "content_baseline_unreadable: 旧正文连读两次都读不出,算不出这篇原有哪些"
+                      "话题实体(**读不出不等于没有**);正文整体替换会把它们冲掉,基线不可确认"
+                      "就不动手 —— 一个字都没打,笔记原样未动",
+            "body_before": None,
+            "topics_dropped": [],
+            "body_read_back": None,
+            "length_limit": XHS_MAX_BODY_LENGTH,
+        }
     topics_dropped = extract_topics(body_before)
+
+    # 归一+清洗**两道都过**再量(0.24.12 审查):新正文侧是先归一话题分隔再清洗才量的,
+    # 原文侧少归一这半道,chip 间分隔空格就会白送等量额度,「编辑不许变长」被超出 s 字。
+    # 算在这里(所有 return 之前)是 0.24.14 的要求:``length_limit`` 要**随每一条 return
+    # 带出去**给保留步当同一把尺子(见下方 Returns),放在长度闸旁边就有两条 return 带不上。
+    #
+    # **基线按「剥尾 + 投影」算,与保留步同构**(0.24.15 热修,生产首咬):0.24.14 这里量的是
+    # 旧正文**字面长度**——尾部话题在里面是 ``#名[话题]#`` = 名+6;而保留步重挂时按
+    # ``topic_entity_text`` 投影 = ``" #名[话题]#"`` = 名+7(多一个分隔空格)。**两侧差一把尺**,
+    # 每个尾部话题净差 1 字;L0>900 的篇上限恰是 L0 精确值、零余量,于是**同内容原样回写必被拒**
+    # (号6 6a69df0a:926 字带 6 个尾部话题,投影到第 6 个 932>926,整单弃提交)。
+    #
+    # 现在两侧逐项同构:正文侧量剥尾之后的文本,话题侧一律走投影尺。于是同内容回写两边逐项
+    # 相等 → **必过**;真把正文写长一个字 → 仍拒。
+    #
+    # ⚠️ 投影只算**会被重挂的那些**(尾部、且不在剥尾后正文里),不是旧正文全部实体:
+    # **中段**的 ``#x[话题]#`` 剥不掉、原样留在 head 里当字面文本,保留步读它时算 ``existing``
+    # → 进 ``already`` → 一个字都不重打。把中段也投影一遍就是同一段字数算两次,等于白送
+    # ``Σ(名+7)`` 的额度,「不变长」在带中段标记的笔记上就松了。
+    base_head, base_tail = split_tail_topics(body_before)
+    base_head_length = len(sanitize_typing_text(normalize_topic_separators(base_head)))
+    base_already = set(extract_topics(base_head))
+    base_remount = [n for n in normalize_topic_names(base_tail) if n not in base_already]
+    original_length = base_head_length + sum(
+        len(topic_entity_text(name)) for name in base_remount
+    )
+    length_limit = max(XHS_MAX_BODY_LENGTH, original_length)
 
     # 话题 chip 空格分隔 → 连写归一,**注入前**做(纯字符串变换,见 ``normalize_topic_separators``)。
     # 调用方常直接拿台账 content_text(话题空格分隔)当新正文回写,不归一编辑器认不出 chip 会
     # 丢话题(内容运营实测一篇丢 8 个)。归一只吞 chip 之间的分隔空白、长度只减不增,放在长度
     # 闸**之前** —— 闸量的就是真正注入的那份文本;读回全等比对也对这份归一后的文本比。
     new_content = normalize_topic_separators(new_content)
+
+    # 控制字符清洗,**打字前、长度闸前**做(RCA 2026-08-17):平台回读正文的段落分隔实际
+    # 形态是 ``\n\n\t\n\n``(带制表符),调用方改用平台现读当基底就把它带了回来;而 ``\t``
+    # 在 tiptap 里是 Tab = 跳到下一个可聚焦元素,敲下去焦点当场离开正文框,后面的字全落在
+    # 别处。08-17 真号 20 单按制表符数 100% 分离:制表 23/18/17/12 的 4 单全败,制表 0 的
+    # 16 单一个真失败都没有。清洗口径与打字层兜底**共用同一个函数**(见 sanitize_typing_text),
+    # 两边各写一份迟早漂移成"拿两把尺子量"。
+    new_content = sanitize_typing_text(new_content)
+    # 清洗后空目标守卫(0.24.12 审查 P0):REST 的 min_length=1 只拦字面空串,纯控制字符
+    # ("\x01" / 单个 "\t"…)会被清洗成空/纯空白 —— 不拦的话,长度闸 0≤900 放行、清空后
+    # 打零字、空==空全等闸再报 done:一篇好笔记被静默清空且回执全绿。清洗之前这类输入
+    # 是 fail-closed 的(readback_mismatch),不能让清洗把它翻成毁数据。清空整篇正文
+    # 不是本端点支持的意图,一律拒。
+    if not _norm(new_content):
+        return {
+            "status": "error",
+            "reason": "content_sanitized_to_empty: 正文清洗控制字符后为空/纯空白,拒绝执行"
+                      "(否则等于清空整篇笔记);请检查调用方的基底数据来源",
+            "body_before": body_before,
+            "topics_dropped": topics_dropped,
+            "body_read_back": None,
+            "length_limit": length_limit,
+        }
 
     # 长度闸,**动手之前判**(判据先于破坏):不合格就零点击、零清空,笔记原样未动。
     # 放在这里而不是 REST 层,是因为判据要用**这篇的原文长度**,REST 拿不到(台账里的
@@ -600,19 +771,27 @@ def apply_content_edit(page, human, new_content: str) -> dict:
     #   拒,调价被整个卡死;
     # - 上界仍是 L0 而不是无限:编辑只允许**不变长**,不许借编辑把笔记撑得比原来更长。
     #
-    # ``body_before`` 读不回来(None)时 L0 记 0 → 闸退到 900,**fail-closed**:读不到原文
-    # 就没有放宽的依据,宁可拒收让调用方重试,也不拿一个猜的上限去做全量覆盖提交。
-    length_limit = max(XHS_MAX_BODY_LENGTH, len(body_before or ""))
+    # ``body_before`` 读不回来的分支已在函数开头被 ``content_baseline_unreadable`` 拦死
+    # (0.24.14 审查 P1),走到这里它一定非 None;``or ""`` 只是留给静态检查看的。原先那条
+    # "L0 记 0 → 闸退到 900" 的 fail-closed 兜底因此不再可达 —— 拒得更早、更彻底了。
+    #
+    # L0 也按**清洗后**算(2026-08-17):新正文已经清洗过,拿"带制表符的原文"当上界就是
+    # 两边两把尺子 —— 平台现读里那 50 个 CRLF 会白送 50 字额度。清洗只减不增,所以这只会
+    # 让闸更严不会更松;代价是**存量笔记里控制字符越多、可写回的余量越小**(下界 900 仍在,
+    # 900 字以内的编辑不受影响)。
     if len(new_content) > length_limit:
         return {
             "status": "error",
             "reason": (
                 f"content_too_long_for_note: 新正文 {len(new_content)} 字超过该笔记允许上限 "
-                f"max({XHS_MAX_BODY_LENGTH}, 原 {len(body_before or '')} 字)"
+                f"max({XHS_MAX_BODY_LENGTH}, 原文投影 {original_length} 字)。"
+                f"「原文投影」= 旧正文剥掉尾部话题标记后的长度 + 这些话题按实体投影的字数"
+                f"(与重挂时同一把尺),所以**同内容原样回写必过**;这里被拒说明新正文真的更长"
             ),
             "body_before": body_before,
             "topics_dropped": topics_dropped,
             "body_read_back": None,
+            "length_limit": length_limit,
         }
 
     box = _scroll_into_view(page, human, [_BODY_EDITOR], intent="正文框")
@@ -623,11 +802,15 @@ def apply_content_edit(page, human, new_content: str) -> dict:
             "body_before": body_before,
             "topics_dropped": topics_dropped,
             "body_read_back": None,
+            "length_limit": length_limit,
         }
 
     ok, err = _type_into(
         page, human, [_BODY_EDITOR], new_content, intent="正文",
         read_current=read_body_value,
+        # 正文框与补话题点的是同一个框、踩同一个 hover 遮罩:共用聚焦入口(挪鼠标 +
+        # 落点复核 + 换点/再滚),别在这里退回"点矩形中心"那条旧路。
+        focus=lambda: _focus_body_editor(page, human, intent="正文框"),
     )
     if not ok:
         return {
@@ -636,6 +819,7 @@ def apply_content_edit(page, human, new_content: str) -> dict:
             "body_before": body_before,
             "topics_dropped": topics_dropped,
             "body_read_back": read_body_value(page),
+            "length_limit": length_limit,
         }
 
     human.wait(0.3, 0.8, context="等正文渲染稳定")
@@ -660,12 +844,14 @@ def apply_content_edit(page, human, new_content: str) -> dict:
             "body_before": body_before,
             "topics_dropped": topics_dropped,
             "body_read_back": read_back,
+            "length_limit": length_limit,
         }
     return {
         "status": "done",
         "body_before": body_before,
         "topics_dropped": topics_dropped,
         "body_read_back": read_back,
+        "length_limit": length_limit,
     }
 
 
@@ -694,23 +880,47 @@ def normalize_topic_names(topics: list[str] | None) -> list[str]:
     return out
 
 
+def topic_entity_text(name: str) -> str:
+    """一个话题挂上之后在**正文里占的整段文本**(含前导分隔空格)。
+
+    与 ``mention_text`` 对称,长度闸按它算而**不是**按打字文本 ``" #名字"`` 算:点选之后
+    编辑器把 ``#名字`` 变成实体 ``#名字[话题]#``,平台计长认的是实体这一版。按打字文本算
+    每个话题会低估 6 个字符,正好在天花板边界上把尾巴送给平台静默剪掉。
+    """
+    return f" #{(name or '').lstrip('#').strip()}[话题]#"
+
+
 def plan_topic_appends(
     existing: list[str] | None,
     requested: list[str] | None,
     cap: int = XHS_MAX_TOPICS,
+    body_len: int = 0,
+    limit: int = XHS_ABS_BODY_LIMIT,
 ) -> dict:
     """算出真正要补的话题**差集**(追加语义的纯逻辑,零 DOM 假设,单测直接覆盖)。
 
-    追加语义三步:
+    追加语义三步 + 一道字数闸:
     1. **去重**:``requested`` 规整成纯名字并去重;
     2. **剔除已在**:已经挂在笔记上的(``existing``)不再补——这就是"原话题保留、不重复挂"
        (验收:job278 已有 1 个,补 4 个后应是 5 个,原 1 个保留);
     3. **总数封顶 cap**:``existing`` 占掉的名额先扣掉,``requested`` 里的新话题只补到把
-       总数填满 ``cap``(小红书单篇 ≤10)为止,补不下的进 ``truncated`` 如实回执。
+       总数填满 ``cap``(小红书单篇 ≤10)为止,补不下的进 ``truncated`` 如实回执;
+    4. **正文字数闸**:话题实体的字数**计入正文长度**,正文 + 话题不得超平台硬天花板
+       ``XHS_ABS_BODY_LIMIT``。超了的进 ``over_limit``,**一个字都不打进去**。
+
+    第 4 步存在的理由是平台对超长正文的处理是**静默截断**(运营实锤):挂上去再被剪掉,
+    我们这边一路"成功"、笔记实际缺尾巴 —— 这条产品线最忌讳的假成功。故宁可当场报码让
+    调用方缩正文 / 少给话题,也不把尾巴交给平台去剪。逐个而非整批裁决(与 ``plan_mentions``
+    同款口径):装得下几个是几个,不为最后一个装不下就把前面的也扔了。
+
+    ``body_len`` 默认 0 = **不设字数闸**,老调用方(纯补话题、不改正文)行为不变;编排层
+    在正文可能被替换过的场景下必须显式传入**编辑之后**回读到的正文长度。
 
     Returns:
         ``{"existing":[...规整后...], "to_add":[...要补且补得下的...],
-        "truncated":[...因超上限没补的...], "already":[...请求里本就已挂的...]}``。
+        "truncated":[...因超话题数上限没补的...],
+        "over_limit":[{"tag","projected_length","limit"}...因超正文字数没补的],
+        "already":[...请求里本就已挂的...]}``。
         ``to_add`` 保持 ``requested`` 的原始顺序(先来先补,截断截的是靠后的)。
     """
     existing_names = normalize_topic_names(existing)
@@ -719,10 +929,28 @@ def plan_topic_appends(
     already = [t for t in requested_names if t in existing_set]
     new = [t for t in requested_names if t not in existing_set]
     available = max(0, cap - len(existing_names))
+    within_cap = new[:available]
+
+    to_add: list[str] = []
+    over_limit: list[dict] = []
+    projected = body_len
+    for name in within_cap:
+        cost = len(topic_entity_text(name))
+        if projected + cost > limit:
+            over_limit.append({
+                "tag": name,
+                "projected_length": projected + cost,
+                "limit": limit,
+            })
+            continue
+        projected += cost
+        to_add.append(name)
+
     return {
         "existing": existing_names,
-        "to_add": new[:available],
+        "to_add": to_add,
         "truncated": new[available:],
+        "over_limit": over_limit,
         "already": already,
     }
 
@@ -736,8 +964,15 @@ _BODY_FOCUS_JS = r"""() => {
     return !!(ae.closest && ae.closest("[contenteditable='true']"));
 }"""
 
-# 聚焦正文框的尝试次数(与 atomic_tasks step6 同为 2)
-_FOCUS_TRIES = 2
+# 聚焦正文框的尝试次数。原为 2(与 atomic_tasks step6 同),2026-08-18 加到 3:每轮之间
+# 现在有"再滚一格"这个**真会改变几何**的动作(见 _nudge_editor_into_view),旧代码每轮做
+# 的事完全一样、重试纯属复读,加轮数没意义;现在多一轮就多一次把正文框拉进视口的机会。
+_FOCUS_TRIES = 3
+
+# 一次聚焦调用里**真点下去**的次数上限。落点复核不过的候选一次都不点(只读探测不花点击),
+# 所以这个闸管的是"复核过了、点了却没聚上焦"那类:小红书对短时高频点击有风控,宁可判败
+# 让编排层重试,也不在同一个框上连点十几下。
+_FOCUS_MAX_CLICKS = 4
 
 
 # 聚焦失败取证(RCA 2026-08-09 号6播客):补话题第一步就报 ``content_box_focus_failed`` 时,
@@ -762,7 +997,10 @@ _FOCUS_FORENSICS_JS = r"""(pt) => {
     let inside = null;
     if (Array.isArray(pt) && pt.length === 2) {
         let el = document.elementFromPoint(pt[0], pt[1]);
-        inside = !!(primary && el && primary.contains(el));
+        // 「读不出」与「确定不在」分开(0.24.12 审查):elementFromPoint 返回 null(视口外/
+        // 边缘像素)或 primary 瞬时不在(重渲染中)时留 null —— 写成 false 会把「不知道」
+        // 当成「被什么挡住了」送进取证,下游 RCA 按候选链归因就走偏了
+        inside = (primary && el) ? primary.contains(el) : null;
         const parts = [];
         for (let i = 0; i < 5 && el; i++) {   // 落点元素本身 + 最多 4 层祖先
             const cls = typeof el.className === 'string' ? el.className.slice(0, 40) : '';
@@ -801,6 +1039,136 @@ def _focus_forensics(page, point: tuple[float, float] | None) -> dict:
         return {"probe_error": str(exc)[:120]}
 
 
+# ── 图片区 hover 遮罩:只读探测 + 中性停靠(RCA 2026-08-16/17 生产实证)──
+#
+# 生产失败回执把成因指得很死:``point_element_chain = "div.mask hover-mask <
+# div.img-container < … < div.img-preview-area"``、``active_tag="body"``。**上一步操作
+# 结束时鼠标停在图片区**,该区的 hover 遮罩显形、盖住正文框落点,点击被它接管,焦点没进
+# 编辑器,后续打字全部落空。绑定证据:同传 content+topics 时 24% 概率话题全灭(6/21 单),
+# 而单独传 topics 无前置动作、鼠标不在图片区,100% 成功。
+#
+# 修法是**把鼠标挪到中性位置让遮罩自己消失**,而不是绕着遮罩找落点(遮罩在生产几何下盖满
+# 正文框可见区,绕不开)。挪完必须**回读**确认它真的消失了 —— "做了动作就当动作生效"正是
+# 这个缺陷的另一半(见 _scroll_into_view 与 scrolled_into_view 那笔账)。
+#
+# 探测只读:数遮罩、取矩形、顺带把视口尺寸带回来(中性停靠位算得着)。判"显形"要连
+# display/visibility/opacity 一起看 —— hover 遮罩常年在 DOM 里,靠样式收起来。
+_HOVER_MASK_JS = r"""() => {
+    // hover-mask probe:图片区悬停遮罩(生产链 div.mask hover-mask < div.img-container)
+    const sels = ".hover-mask, .img-preview-area .mask";
+    const rects = [];
+    for (const el of document.querySelectorAll(sels)) {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden') continue;
+        if (parseFloat(st.opacity || '1') === 0) continue;
+        rects.push({x: Math.round(r.x), y: Math.round(r.y),
+                    w: Math.round(r.width), h: Math.round(r.height)});
+        if (rects.length >= 12) break;      // 取证有硬上限,不把整页 DOM 拖进回执
+    }
+    return {visible: rects.length, rects: rects,
+            iw: window.innerWidth, ih: window.innerHeight};
+}"""
+
+# 回执里最多留几个遮罩矩形(临时取证的长度纪律,同 point_element_chain 的 300 字上限)
+_HOVER_MASK_RECT_CAP = 3
+
+
+def _read_hover_masks(page) -> dict | None:
+    """只读回当前显形的图片区悬停遮罩;**读不出返回 None(= 不知道,不是"没有")**。
+
+    调用方必须把 None 当"不知道"处理:回执里写 None + probe_error,绝不当成 0 个遮罩
+    然后照旧盲点 —— 数据缺失时给结论正是这条产品线反复付学费的地方。
+    """
+    try:
+        data = page.evaluate(_HOVER_MASK_JS)
+    except Exception as exc:  # noqa: BLE001 — 探测绝不制造新异常
+        logger.warning(f"[note_editing] 悬停遮罩探测失败: {str(exc)[:120]}")
+        return None
+    if not isinstance(data, dict) or "visible" not in data:
+        return None
+    return data
+
+
+def _rect_contains(rect: dict, point: tuple[float, float]) -> bool:
+    x, y = point
+    return (rect["x"] <= x <= rect["x"] + rect["w"]
+            and rect["y"] <= y <= rect["y"] + rect["h"])
+
+
+def _neutral_park_point(page, view: dict) -> tuple[float, float] | None:
+    """鼠标的中性停靠位:优先标题输入框,否则视口左侧空白带;都不成立返回 None。
+
+    停靠位**自己不能压在遮罩上**(停到另一张图上等于没挪),所以两个候选都要过一遍遮罩
+    矩形。返回 None 时调用方如实上报"没找到中性位",不硬挑一个坐标去 hover。
+    """
+    rects = view.get("rects") or []
+    box = _locate(page, [_TITLE_INPUT])
+    if box and _point_in_viewport(box):
+        point = _click_point(box)
+        if not any(_rect_contains(r, point) for r in rects):
+            return point
+    iw, ih = view.get("iw"), view.get("ih")
+    if not iw or not ih:
+        return None
+    point = (iw * 0.02, ih * 0.5)          # 视口左侧空白带(正文区从 x=442 才开始)
+    return None if any(_rect_contains(r, point) for r in rects) else point
+
+
+def _park_mouse_off_masks(page, human) -> dict:
+    """点正文框**之前**把鼠标挪到中性位置让图片区 hover 遮罩消失,并**回读确认**。
+
+    返回的是要挂进失败回执的取证片段(全部带 ``hover_mask_`` / ``mouse_parked_`` 前缀,
+    与聚焦取证的键不打架):
+
+    - ``hover_masks_before`` / ``hover_masks_after``:挪之前/之后显形的遮罩数,``None``
+      表示**读不出**(不知道),``hover_mask_probe_error`` 说明为什么;
+    - ``mouse_parked_at``:真挪到了哪(没挪就没有这个键);
+    - ``hover_mask_rects``:还在的遮罩矩形(封顶 ``_HOVER_MASK_RECT_CAP`` 个)。
+
+    这里**不判成败**:遮罩挪不掉不代表这次聚焦一定失败(遮罩可能压根不在落点上),真正
+    的闸是后面的落点复核。本函数只负责"尽力挪 + 如实回读",不许把"挪过了"当成"消失了"。
+    """
+    view = _read_hover_masks(page)
+    if view is None:
+        logger.warning("[note_editing] 悬停遮罩读不出 —— 不当作「没有遮罩」,交给落点复核把关")
+        return {"hover_masks_before": None, "hover_masks_after": None,
+                "hover_mask_probe_error": "hover_mask_probe_unreadable"}
+    if not view["visible"]:
+        return {"hover_masks_before": 0, "hover_masks_after": 0}
+    point = _neutral_park_point(page, view)
+    if point is None:
+        logger.warning("[note_editing] 有悬停遮罩但找不到中性停靠位,不硬挑坐标")
+        return {"hover_masks_before": view["visible"],
+                "hover_masks_after": view["visible"],
+                "hover_mask_rects": view["rects"][:_HOVER_MASK_RECT_CAP],
+                "hover_mask_probe_error": "no_neutral_park_point"}
+    human.hover(point, reason="鼠标移到中性位置(让图片区悬停遮罩消失)")
+    human.wait(0.3, 0.6, context="等悬停遮罩消退")
+    after = _park_readback(page, view, point)
+    if after["hover_masks_after"] != 0:
+        logger.warning(
+            f"[note_editing] 鼠标已挪到 {point} 但遮罩仍在/读不出:"
+            f"{after['hover_masks_after']} 个 —— 落点复核继续把关"
+        )
+    return after
+
+
+def _park_readback(page, before: dict, point: tuple[float, float]) -> dict:
+    """挪完鼠标的回读:遮罩到底还在不在(读不出记 None,不记 0)。"""
+    after = _read_hover_masks(page)
+    out = {
+        "hover_masks_before": before["visible"],
+        "hover_masks_after": None if after is None else after["visible"],
+        "mouse_parked_at": [round(point[0]), round(point[1])],
+        "hover_mask_rects": (after or before)["rects"][:_HOVER_MASK_RECT_CAP],
+    }
+    if after is None:
+        out["hover_mask_probe_error"] = "hover_mask_readback_unreadable"
+    return out
+
+
 # 聚焦落点在正文框**可见区带**里的相对高度:0.33 = 偏上三分之一(见 ``_focus_click_point``)
 _FOCUS_BAND_RATIO = 0.33
 
@@ -826,46 +1194,185 @@ def _focus_click_point(box: dict) -> tuple[float, float]:
     return box["x"] + box["w"] * 0.5, cy
 
 
-def _focus_body_end(page, human) -> tuple[bool, dict]:
-    """拟人滚进视口 → 点击聚焦正文框 → **验焦点** → 光标移末尾。
+# 备选落点在**可见区带**里的相对位置 (x, y)。首选沿用 ``_focus_click_point``(偏上带),
+# 其余是它被挡住时的换点顺序:先往下挪(躲开压在上半屏的图片预览区),再左右挪(躲开贴着
+# 中线的浮层),最后贴近带底(躲开顶栏)。**落点在框内哪个位置没有语义**(聚上焦后紧跟
+# Control+End 把光标移到末尾),所以这几个点等效,可以纯按几何安全性排。
+_FOCUS_CANDIDATE_RATIOS = ((0.5, 0.62), (0.28, 0.45), (0.72, 0.45), (0.5, 0.88))
+
+# 失败回执里最多留几条候选点复核明细(临时取证的硬上限,同 _HOVER_MASK_RECT_CAP)
+_FOCUS_CANDIDATE_LOG_CAP = 8
+
+# 可见区带的边长下限(px):比这还窄就算不出可信落点(同 _intersection_anchor 的 min_side
+# 纪律 —— 交集退化时**绝不回落**到几何中心,那等于把奇点请回来)。
+_FOCUS_MIN_BAND = 8.0
+
+
+def _focus_click_candidates(box: dict) -> list[tuple[float, float]]:
+    """正文框矩形 → **一串**候选落点(首选 + 换点重试序列)。
+
+    只在矩形与视口的**交集**里取点(``_intersection_anchor`` 的交集中心思路,这里是同一
+    条纪律的正文框版):落点在视口外时 ``mouse.move`` 会被夹到视口边缘,点击静默落到别处。
+    交集窄到 ``_FOCUS_MIN_BAND`` 以下 → 返回空列表(**算不出可信落点就一个都不给**,由
+    调用方去滚动改几何,而不是硬点一个)。
+    """
+    visible_top = max(box["y"], 0.0)
+    visible_bottom = min(box["y"] + box["h"], box["ih"])
+    band_h = visible_bottom - visible_top
+    if band_h < _FOCUS_MIN_BAND or box["w"] < _FOCUS_MIN_BAND:
+        return []
+    return [_focus_click_point(box)] + [
+        (box["x"] + box["w"] * rx, visible_top + band_h * ry)
+        for rx, ry in _FOCUS_CANDIDATE_RATIOS
+    ]
+
+
+def _nudge_editor_into_view(page, human, box: dict) -> dict | None:
+    """正文框上/下探出视口时,朝把它拉回来的方向**再滚一格**,返回重新取的矩形。
+
+    这是对 ``scrolled_into_view=true`` 与 ``y=-173`` 同时出现在同一份回执里那件事的直接
+    修:``_scroll_into_view`` 的判据是"**落点**在不在视口内",正文框上沿探出 173px 时死
+    中心仍在视口里,于是它一次都不滚就报告"滚好了"——做了(其实没做)动作就当动作生效。
+    落点复核不过时再走这里,把探出去的那截真拉回来。
+
+    整块已在视口内 → 原样返回(没什么可挪的,不做无谓滚动);滚完读不到矩形 → None
+    (交回调用方按"定位不到"处理,不假装还拿着旧几何)。
+    """
+    if box["y"] >= 0 and box["y"] + box["h"] <= box["ih"]:
+        return box
+    human.scroll("up" if box["y"] < 0 else "down")
+    human.wait(0.3, 0.7, context="微调正文框在视口里的位置")
+    return _locate(page, [_BODY_EDITOR])
+
+
+def _focus_body_editor(page, human, *, intent: str) -> tuple[bool, dict]:
+    """挪开鼠标去遮罩 → 拟人滚进视口 → **落点复核** → 点击聚焦 → **验焦点**。
+
+    **正文框的唯一聚焦入口**:改正文(``apply_content_edit`` 经 ``_type_into``)与补话题
+    (``_focus_body_end``)点的是同一个框、踩的是同一个遮罩,所以走同一条路径 —— 两支各写
+    一份的话,今天修好的这条几何明天必然只在一支上生效(``content_box_focus_failed`` 在
+    两条路上都出现过,2026-08-16/17 生产实证)。
 
     返回 ``(ok, forensic)``:``ok=True`` 时 ``forensic`` 为空 dict;失败时 ``forensic`` 带
     当场证据(见 ``_FOCUS_FORENSICS_JS``),供调用方塞进 ``content_box_focus_failed`` 回执,
     把这个黑箱失败变成下一次可诊断的事件(RCA 2026-08-09 号6播客两单全败无从下手)。
 
     与 atomic_tasks step6 同款纪律(2026-08-03 文字版事故):正文框可能被上传预览顶出
-    视口,``getBoundingClientRect`` 中心落在顶栏,点击根本没进正文框,后续 ``#话题`` 打进
-    虚空、下拉永不弹。所以每次都重新滚 + 重新取坐标 + 点完只读验 ``activeElement``。
+    视口,``getBoundingClientRect`` 中心落在顶栏,点击根本没进正文框,后续打的字(正文
+    全文 / ``#话题``)全部落空。所以每次都重新滚 + 重新取坐标 + 点完只读验 ``activeElement``。
+
+    2026-08-16/17 生产实证补上的三件(债务台账 #19 / #25①,同一批回执里都有):
+
+    1. **动手前把鼠标挪开**(``_park_mouse_off_masks``):上一步停在图片区的鼠标会让 hover
+       遮罩显形并接管落点,挪完**回读**确认它真消失了;
+    2. **点之前先复核落点**:``elementFromPoint`` 命中的是不是编辑器(或其后代),不是就
+       **换点**(``_focus_click_candidates`` 给一串)、再不行**再滚一格**
+       (``_nudge_editor_into_view``),而不是像以前那样一个点定生死、点空就判败;
+    3. 复核不过 / 读不出(``inside=None``)一律**不点** —— 不确定就不点,与删图落点复核
+       同一条纪律。全部候选都过不了才判 ``content_box_focus_failed``,并把候选点明细
+       (落点 + 反查链 + 点没点)、遮罩挪前挪后的计数、正文框矩形与视口高一起带回。
     """
     scrolled_into_view = False
     last_click: tuple[float, float] | None = None
-    for _ in range(_FOCUS_TRIES):
-        box = _scroll_into_view(page, human, [_BODY_EDITOR], intent="正文框(补话题)")
+    clicks = 0
+    park: dict = {}
+    candidates_log: list[dict] = []
+    for attempt in range(_FOCUS_TRIES):
+        # 顺序必须「先滚后停靠」(0.24.12 审查 P1):human.scroll 的滚轮打在**鼠标当前
+        # 位置**(创作中心翻页那条已付过学费的机制),而停靠的退化位在视口左侧空白带 ——
+        # 停靠完再滚,滚轮打在内容列之外,页面若由内层容器滚动则整轮空转,编辑器永远进
+        # 不了视口,假阴性判败。先用上一步留下的鼠标位滚(旧行为,生产验证过),滚到位
+        # 再停靠;停靠只挪鼠标不滚动,几何不变,矩形便宜地重取一次求稳。
+        box = _scroll_into_view(page, human, [_BODY_EDITOR], intent=intent)
         if box is None:
             continue
         scrolled_into_view = True
-        cx, cy = _focus_click_point(box)
-        last_click = (cx, cy)
-        human.click((cx, cy), reason="聚焦正文框(补话题)")
-        human.wait(0.2, 0.5, context="聚焦后停顿")
-        try:
-            if bool(page.evaluate(_BODY_FOCUS_JS)):
-                human.press_key("Control+End", reason="光标移到正文末尾(补话题)")
-                return True, {}
-        except Exception:  # noqa: BLE001 — 读焦点失败当没聚焦上,下一轮重滚重点
-            pass
-        logger.warning("[note_editing] 聚焦正文框后焦点不在编辑区,重滚动重点")
+        if attempt:
+            # 第二轮起先改几何再试:重复上一轮一模一样的动作只是复读
+            box = _nudge_editor_into_view(page, human, box) or box
+        # 每轮都停靠一次:上一轮的失败点击同样会把鼠标留在遮罩上
+        park = _park_mouse_off_masks(page, human)
+        box = _locate(page, [_BODY_EDITOR]) or box
+        for point in _focus_click_candidates(box):
+            probe = _focus_forensics(page, point)
+            inside = probe.get("point_inside_editor")
+            entry = {"point": [round(point[0]), round(point[1])], "inside": inside,
+                     "chain": probe.get("point_element_chain"), "clicked": False}
+            if len(candidates_log) < _FOCUS_CANDIDATE_LOG_CAP:
+                candidates_log.append(entry)
+            if inside is not True:
+                # 落点上不是编辑器(遮罩/底栏/视口外),或者复核**读不出**(inside=None,
+                # 不知道)—— 两种都不点,换下一个点。不确定就不点,这是删图落点复核同款纪律。
+                continue
+            if clicks >= _FOCUS_MAX_CLICKS:
+                logger.warning(f"[note_editing] 聚焦点击已达上限 {_FOCUS_MAX_CLICKS} 次,停手")
+                break
+            last_click = point
+            clicks += 1
+            entry["clicked"] = True
+            # 真点过的候选绝不因日志截断丢失(0.24.12 审查):截断发生在 clicked 置位之前,
+            # 第 9 个及以后的候选真点了回执里却全是 clicked=false,风控口径也会少记点击
+            if all(e is not entry for e in candidates_log):
+                candidates_log.append(entry)
+            human.click(point, reason=f"聚焦{intent}")
+            human.wait(0.2, 0.5, context="聚焦后停顿")
+            try:
+                if bool(page.evaluate(_BODY_FOCUS_JS)):
+                    return True, {}
+            except Exception:  # noqa: BLE001 — 读焦点失败当没聚焦上,换点/重滚
+                pass
+            logger.warning("[note_editing] 落点复核过了但焦点仍不在编辑区,换下一个候选点")
+        if clicks >= _FOCUS_MAX_CLICKS:
+            break                      # 点击预算用完,再滚再换点也不会真点下去了
     forensic = _focus_forensics(page, last_click)
     forensic["scrolled_into_view"] = scrolled_into_view
+    forensic["focus_candidates"] = candidates_log
+    forensic.update(park)
     logger.warning(
-        f"[note_editing] 补话题聚焦正文框失败 | 选择器命中={forensic.get('primary_matched')} "
+        f"[note_editing] 聚焦{intent}失败 | 选择器命中={forensic.get('primary_matched')} "
         f"contenteditable数={forensic.get('contenteditable_count')} "
         f"矩形={forensic.get('primary_rect')} 视口高={forensic.get('viewport_h')} "
         f"滚进视口={scrolled_into_view} 落点={last_click} "
         f"落点在编辑器内={forensic.get('point_inside_editor')} "
-        f"落点元素链={forensic.get('point_element_chain')}"
+        f"落点元素链={forensic.get('point_element_chain')} "
+        f"遮罩(挪前/挪后)={forensic.get('hover_masks_before')}/"
+        f"{forensic.get('hover_masks_after')} "
+        f"候选点复核={candidates_log}"
     )
     return False, forensic
+
+
+def _focus_body_end(page, human) -> tuple[bool, dict]:
+    """补话题版聚焦:走共用入口 ``_focus_body_editor``,聚上焦再把光标移到正文末尾。
+
+    ``Control+End`` 只属于**追加**语义(话题要挂在正文末尾);改正文那支紧接着是
+    ``Ctrl+A`` 全选清空,不需要也不该借这一步的语义。
+    """
+    ok, forensic = _focus_body_editor(page, human, intent="正文框(补话题)")
+    if ok:
+        human.press_key("Control+End", reason="光标移到正文末尾(补话题)")
+    return ok, forensic
+
+
+def summarize_focus_forensic(forensic: dict) -> str:
+    """把聚焦取证压成一行短串,给**只能带字符串**的回执用(如正文步的 ``reason``)。
+
+    正文编辑的回执键集被 ``test_content_result_keys_are_stable`` 钉死(加字段会红,那条
+    约束是有意的:调用方按固定形状解析),所以这条路上的证据只能挤进 ``reason``。压缩口径
+    是"够定性、不刷屏":遮罩挪前挪后 + 正文框矩形与视口高 + 前两个候选点的反查链。
+    完整明细仍在 ``logger.warning`` 那一行里(以及补话题回执的结构化字段里)。
+    """
+    cands = forensic.get("focus_candidates") or []
+    brief = "; ".join(
+        f"({c['point'][0]},{c['point'][1]})→{c['inside']}:{(c['chain'] or '')[:60]}"
+        for c in cands[:2]
+    )
+    return (
+        f"遮罩挪前/挪后={forensic.get('hover_masks_before')}/"
+        f"{forensic.get('hover_masks_after')} 矩形={forensic.get('primary_rect')} "
+        f"视口高={forensic.get('viewport_h')} 滚进视口={forensic.get('scrolled_into_view')} "
+        f"候选={brief or '无(算不出可信落点)'}"
+    )
 
 
 # ── 补话题:等联想浮层的条件轮询预算(RCA 2026-08-09)──
@@ -1015,3 +1522,147 @@ def append_topics(page, human, to_add: list[str]) -> dict:
     else:
         status = "error"
     return {"status": status, "in_editor_added": added, "failed": failed}
+
+
+def apply_topic_preserve(
+    page, human, preserve: list[str] | None, *, effective_limit: int | None = None,
+) -> dict:
+    """正文整体替换之后,在**同一编辑器会话**里把该保留的话题实体重新挂回去(0.24.14)。
+
+    DEBT #52 的修向。``apply_content_edit`` 的"整体替换冲掉既有话题实体"是设计内行为,
+    08-17 起调用方丢了配套的 ``topics`` 参数,≈23 篇笔记的话题实体被清零 —— 回执每单都
+    如实报了 ``topics_dropped``,却没人读。裁决是**把保留做进编辑动作本身**:不是提交完
+    再补一单(多步流程的第二步会安静地断),而是正文打完、**发布还没点**的时候就把话题挂
+    回去,挂不回就整单弃提交、笔记原样未动。
+
+    ``preserve`` 是编排层算好的名单(替换前的既有实体 ∪ 从请求 ``content`` 尾部剥下来的
+    标记),本函数不去重不排序 —— ``normalize_topic_names`` 会在里面再规整一次,但**顺序
+    由调用方定**(旧实体在前)。
+
+    挂话题走的是**现有话题步那一套**(``plan_topic_appends`` 算差集 → ``append_topics``
+    逐个输 #话题 → 正向判据点选),没有第二条挂话题的路。
+
+    **判据**(两道,都在提交之前):
+
+    1. 计划态:``truncated`` / ``over_limit`` 只要非空,就说明有保留话题**根本挂不回去**
+       (话题数超上限 / 正文加上它超平台硬天花板)。此时**一个字都不打**直接判败 ——
+       判据先于破坏,笔记原样未动;
+    2. 效果态:挂完在**编辑器里回读正文**,``preserve`` 里每一个都要能读到实体形态才算数。
+       "点选返回 success" 只是动作做了,不是效果达成。
+
+    ⚠️ 判据的已知边界(不粉饰):``extract_topics`` 认的是**文本形态** ``#名字[话题]#``,
+    真 chip 与字面文本读回来一模一样,本函数分辨不了。这是话题子系统一直以来的口径
+    (``topics_dropped`` / ``applied.topics`` / ``topics_count`` 全都建在它上面),这里
+    不引入新判据、也不假装能分辨。影响面:新正文**中段**恰好写了 ``#X[话题]#`` 字面量时,
+    X 会被当成"已经在正文里",既不重挂也判它已保留。
+
+    读不出正文时一律 ``error`` 且理由写明**是"读不出"不是"没有"** —— 提交是全量覆盖语义,
+    确认不了就不提交(fail-closed;弃提交的代价只是重来一次,提交错的代价是覆盖真笔记)。
+
+    **两条上限都在计划态闸里,一次判完**(``effective_limit``,0.24.14 收紧):
+
+    - ``effective_limit`` = ``max(XHS_MAX_BODY_LENGTH, L0)``,**这篇的「不变长」上限**,由
+      ``apply_content_edit`` 算好随结果带过来(0.23.2 文档化的不变量:编辑只许把笔记改短、
+      不许改长)。它在这里必须再判一次 —— 正文步的闸量的是**剥完尾部标记的正文**,重挂回去
+      的实体不在它账里,不补这一判,最终正文就能比上限长出"被保留话题的总字数"。L0 本来就
+      含着这些实体的字数,所以把它们放回去**恰好**能装下,判据因此是精确的、不是保守估计;
+    - ``XHS_ABS_BODY_LIMIT``:平台静默剪尾巴的硬顶,永远判。
+
+    实际闸口取两者的**小者**,回执里点名撞的是哪一条 —— 两种处置不同(撞不变长上限 =
+    新正文还得再短些;撞平台硬顶 = 同发布链那条老口径)。``effective_limit=None`` 时只判
+    硬顶,老调用方(直接调本函数、没有正文步给尺子的)行为不变。
+
+    ``body_len`` 也按"归一 + 清洗"量,与正文步那条闸**同一个表达式** —— 两边少一道就是拿
+    两把尺子,chip 间的分隔空格会白送等量额度。
+
+    Returns:
+        ``{"status": "done"|"skipped"|"error", "reason"?: str, "requested": [...规整后的
+        保留名单...], "in_editor_added": [...本次真点选上的...], "missing": [...没挂回的...]
+        | None(读不出,不知道), "failed": [...append_topics 的逐个失败明细...]}``;
+        ``done`` 时另带 ``body_read_back``(重挂之后的正文回读,编排层当差值基线用),
+        计划态判败时另带 ``truncated`` / ``over_limit`` 原始明细。
+    """
+    names = normalize_topic_names(preserve)
+    if not names:
+        return {"status": "skipped", "requested": [], "in_editor_added": [],
+                "missing": [], "failed": []}
+
+    body = read_body_value(page)
+    if body is None:
+        return {
+            "status": "error",
+            "reason": "topic_preserve_body_unreadable: 正文回读不出,算不出保留话题该补哪几个"
+                      "(**读不出不等于正文里没有**);提交是全量覆盖语义,确认不了就不提交",
+            "requested": names, "in_editor_added": [], "missing": None, "failed": [],
+        }
+
+    # 与正文步那条闸同一个表达式量长度(见 docstring):少一道就是两把尺子
+    body_len = len(sanitize_typing_text(normalize_topic_separators(body)))
+    # 闸口取两条上限的小者:平台硬顶永远判,这篇的「不变长」上限在调用方给了尺子时一起判
+    binding_limit = XHS_ABS_BODY_LIMIT
+    if effective_limit is not None:
+        binding_limit = min(binding_limit, effective_limit)
+    plan = plan_topic_appends(
+        extract_topics(body), names, body_len=body_len, limit=binding_limit,
+    )
+    over_limit_tags = [d["tag"] for d in plan["over_limit"]]
+    if over_limit_tags or plan["truncated"]:
+        # 挂不回去的保留话题 = 这次编辑会让笔记真丢话题。判据先于破坏:一个字都不打,
+        # 由编排层整单弃提交。两支成因分开报,不把可能性之一写成主叙述。
+        if over_limit_tags:
+            reason = (
+                f"topic_preserve_body_limit_exceeded: 保留话题 {over_limit_tags} 挂回去会让"
+                f"正文超过**这篇的「不变长」上限** {binding_limit} 字"
+                f"(= max({XHS_MAX_BODY_LENGTH}, 原文投影长度);两侧同一把投影尺,"
+                f"**同内容原样回写必过**,撞上说明新正文真的更长)——"
+                f"编辑只许把笔记改短、不许改长;一个字都没打,整单弃提交。"
+                f"处置:把新正文再改短些,给旧话题的实体字数腾出位置"
+                if binding_limit < XHS_ABS_BODY_LIMIT else
+                f"topic_preserve_body_limit_exceeded: 保留话题 {over_limit_tags} 挂回去会让"
+                f"正文超过平台硬天花板 {XHS_ABS_BODY_LIMIT} 字(话题实体的字数计入正文),"
+                f"挂上去平台会静默剪尾巴;一个字都没打,整单弃提交。处置:把新正文改短再发"
+            )
+        else:
+            reason = (
+                f"topic_preserve_over_cap: 保留话题 {plan['truncated']} 挂回去会超过单篇 "
+                f"{XHS_MAX_TOPICS} 个话题上限;一个字都没打,整单弃提交。"
+                f"处置:新正文里少写几个话题标记,给旧实体腾出名额"
+            )
+        return {
+            "status": "error", "reason": reason, "requested": names,
+            "in_editor_added": [], "missing": plan["truncated"] + over_limit_tags,
+            "truncated": plan["truncated"], "over_limit": plan["over_limit"], "failed": [],
+        }
+
+    step = (append_topics(page, human, plan["to_add"]) if plan["to_add"]
+            else {"status": "skipped", "in_editor_added": [], "failed": []})
+    added = list(step.get("in_editor_added") or [])
+    step_failed = list(step.get("failed") or [])
+
+    read_back = read_body_value(page)
+    if read_back is None:
+        return {
+            "status": "error",
+            "reason": "topic_preserve_readback_unreadable: 重挂之后正文回读不出,**不知道**挂回了"
+                      "没有(不是「没挂回」);提交是全量覆盖语义,确认不了就不提交",
+            "requested": names, "in_editor_added": added, "missing": None,
+            "failed": step_failed,
+        }
+    present = set(extract_topics(read_back))
+    missing = [t for t in names if t not in present]
+    if missing:
+        return {
+            "status": "error",
+            "reason": f"topic_preserve_not_remounted: 保留话题 {missing} 没能挂回编辑器,"
+                      f"提交出去这几个就真丢了;整单弃提交,笔记原样未动。"
+                      f"逐个成因见 failed[](下拉没弹 / 没精确匹配 / 聚焦失败)",
+            "requested": names, "in_editor_added": added, "missing": missing,
+            "failed": step_failed,
+        }
+    return {
+        "status": "done", "requested": names, "in_editor_added": added,
+        "missing": [], "failed": step_failed,
+        # 重挂之后的正文回读:编排层拿它当"活动往正文追加了什么"的差值基线 —— 拿正文步的
+        # 回读当基线的话,刚挂回去的旧话题会被算成"活动注入的"(topics_injected 假报)。
+        "body_read_back": read_back,
+    }

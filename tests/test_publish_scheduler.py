@@ -249,6 +249,22 @@ async def test_finish_need_manual_login_fails_immediately(db_factory):
     assert "创作中心未登录" in job.error
 
 
+async def test_finish_uncertain_submission_stops_scheduler_retry(db_factory):
+    """即使提交后没拿到错误文案，也应明确提示人工核对并停止重试。"""
+    account_id = await _make_account(db_factory)
+    job_id = await _make_job(db_factory, account_id, status="publishing")
+    scheduler = PublishScheduler(db_factory)
+    result = PublishResult(success=False)
+    result.submission_uncertain = True
+
+    await scheduler.finish(job_id, result)
+
+    job = await _get_job(db_factory, job_id)
+    assert job.status == "failed" and "人工核对" in job.error
+    assert job.retries == 0 and job.next_retry_at is None and job.started_at is None
+    assert not await scheduler.mark_publishing(job_id)
+
+
 # ---------------- 双重占用去重 ----------------
 
 
@@ -358,6 +374,7 @@ async def test_publish_runner_full_flow(db_factory, monkeypatch):
     def fake_publish_once(
         acc_id, cookies, title, content, image_paths, topics, components=None,
         video_path=None, cover_path=None, audio_path=None, podcast_collection=None,
+        mentions=None,
     ):
         # video_path:图文任务恒为 None(视频分支的路由另有用例覆盖)
         captured["args"] = (acc_id, cookies, title, content, image_paths, topics)

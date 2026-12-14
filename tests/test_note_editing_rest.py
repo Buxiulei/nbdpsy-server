@@ -48,8 +48,9 @@ def _api_role(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
 
 
-async def _seed_note(account_id: int, note_id: str = _NOTE, note_type="normal") -> None:
-    """种一行台账(编辑类请求的前置:得先认得这篇、且是图文)。"""
+async def _seed_note(account_id: int, note_id: str = _NOTE, note_type="normal",
+                     deleted_at=None) -> None:
+    """种一行台账(编辑类请求的前置:得先认得这篇的类型与存活)。"""
     now = datetime(2026, 8, 1)
     async with db_module.async_session() as s:
         s.add(
@@ -57,6 +58,7 @@ async def _seed_note(account_id: int, note_id: str = _NOTE, note_type="normal") 
                 account_id=account_id, note_id=note_id, title="旧标题",
                 note_type=note_type, content_text="旧正文", published_at=now,
                 sync_status="linked", first_seen_at=now, last_synced_at=now,
+                deleted_at=deleted_at,
             )
         )
         await s.commit()
@@ -276,22 +278,100 @@ async def test_ledger_check_is_scoped_by_account(tmp_path, monkeypatch):
         assert r.status_code == 404, r.text
 
 
-async def test_non_image_note_type_is_422(tmp_path, monkeypatch):
-    """非图文(视频 / 类型未知 null)→ 422:更新页结构只对图文验证过,这是全量覆盖提交。"""
+async def test_unknown_note_type_is_still_422(tmp_path, monkeypatch):
+    """note_type=null(台账还没同步到平台类型)→ 422:类型都不知道,不做全量覆盖提交。"""
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("编辑未知型号", "uEdUnknown", _COOKIES)
+        await _seed_note(acc, note_id="unknown-note", note_type=None)
+
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "unknown-note", "content": "新正文"},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 422, r.text
+        assert "note_type" in r.text
+        assert await _job_count() == 0
+
+
+async def test_video_note_content_edit_is_accepted(tmp_path, monkeypatch):
+    """视频笔记的标题/正文编辑受理(0.24.13):更新页与图文同构已真号取证。
+
+    2026-08-19 号5 6a7b4a62 只读探针:同一条深链就绪、`_TITLE_INPUT`/`_BODY_EDITOR`
+    同选择器命中、话题 chip 同为 tiptap 原子节点、**无图片预览区**。"视频一律拒"的
+    旧依据是"没取证过",不是"结构不同"——取证补上,闸按证据放行。
+    """
     _api_role(monkeypatch, tmp_path)
     async with rest_client(tmp_path, monkeypatch) as c:
         acc = await seed_account("编辑视频号", "uEdVideo", _COOKIES)
         await _seed_note(acc, note_id="video-note", note_type="video")
-        await _seed_note(acc, note_id="unknown-note", note_type=None)
 
-        for note_id in ("video-note", "unknown-note"):
-            r = await c.post(
-                f"/api/accounts/{acc}/note-components",
-                json={"note_id": note_id, "content": "新正文"},
-                headers=bearer(ADMIN_KEY),
-            )
-            assert r.status_code == 422, f"{note_id} -> {r.text}"
-            assert "note_type" in r.text
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "video-note", "title": "新标题", "content": "新正文"},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 202, r.text
+        assert await _job_count() == 1
+
+
+async def test_video_note_image_ops_stay_422(tmp_path, monkeypatch):
+    """视频笔记的图片增删仍拒:视频更新页没有图列,add/remove 在那里没有语义。"""
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("编辑视频图号", "uEdVideoImg", _COOKIES)
+        await _seed_note(acc, note_id="video-note", note_type="video")
+
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "video-note", "remove_image_indexes": [1],
+                  "expected_image_count": 3},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 422, r.text
+        assert "图片增删" in r.text
+        assert await _job_count() == 0
+
+
+async def test_deleted_note_edit_is_422(tmp_path, monkeypatch):
+    """台账已标记删除的笔记一律拒(DEBT #39/#49):死笔记更新页永远 editor_not_ready,
+    放进队列就是白烧一个 70-90s 浏览器会话。编辑与改封面两条入口都要拦。"""
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("编辑死行号", "uEdDead", _COOKIES)
+        await _seed_note(acc, note_id="dead-normal", note_type="normal",
+                         deleted_at=datetime(2026, 8, 11))
+        await _seed_note(acc, note_id="dead-video", note_type="video",
+                         deleted_at=datetime(2026, 8, 11))
+
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "dead-normal", "content": "新正文"},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 422, r.text
+        assert "已标记删除" in r.text
+
+        cover = tmp_path / "cover.png"
+        cover.write_bytes(b"fake-png")
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "dead-video", "cover": str(cover)},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 422, r.text
+        assert "已标记删除" in r.text
+
+        # 纯组件请求(补话题)同样拦(对抗审查 P1:死笔记更新页对任何操作都打不开,
+        # 闸只挂编辑/cover 两条入口时,契约的「一律 422」是假话)
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": "dead-normal", "topics": ["心理健康"]},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 422, r.text
+        assert "已标记删除" in r.text
         assert await _job_count() == 0
 
 
@@ -583,3 +663,159 @@ async def test_write_back_db_failure_is_swallowed_into_false(tmp_path, monkeypat
             _BoomSession(), acc, _NOTE, {"title": True}, {"title": "新标题"}
         )
         assert ok is False
+
+
+# ---------------- 编辑内保留(0.24.14 / DEBT #52):透传与 manifest ----------------
+
+
+async def test_poll_exposes_preserve_result_keys(tmp_path, monkeypatch):
+    """保留相关的两个结果键必须下发 —— 不透传的话浏览器层报了调用方也拿不到。
+
+    DEBT #52 的教训正是"如实上报了却没人读";这次连"读得到"都得先保证。
+    """
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("保留轮询号", "uEdPreserve", _COOKIES)
+        await _seed_job(
+            "ed-preserve-1", acc, "done",
+            {
+                "status": "done",
+                "applied": {"content": True},
+                "failed": [],
+                "submitted": True,
+                "topics_dropped": ["身边的心理学", "失眠"],
+                "topics_tail_stripped": ["失眠"],
+                "topics_preserved": ["身边的心理学", "失眠"],
+            },
+        )
+        body = (await c.get(
+            "/api/note-components/ed-preserve-1", headers=bearer(ADMIN_KEY)
+        )).json()
+
+        assert body["topics_tail_stripped"] == ["失眠"]
+        assert body["topics_preserved"] == ["身边的心理学", "失眠"]
+        # 三个键各答一个问题,别互相顶替
+        assert body["topics_dropped"] == ["身边的心理学", "失眠"]
+
+
+async def test_poll_preserve_unknown_is_null_not_empty(tmp_path, monkeypatch):
+    """``topics_preserved=null``(平台正文读不出、不知道)要原样下发,不许被抹成 []。
+
+    null 和 [] 的处置完全不同:前者"去核对",后者"确认一个都没保住"。
+    """
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("保留未知号", "uEdPreserveNull", _COOKIES)
+        await _seed_job(
+            "ed-preserve-2", acc, "done",
+            {"status": "done", "applied": {"content": True}, "failed": [],
+             "submitted": True, "topics_dropped": ["身边的心理学"],
+             "topics_tail_stripped": [], "topics_preserved": None},
+        )
+        body = (await c.get(
+            "/api/note-components/ed-preserve-2", headers=bearer(ADMIN_KEY)
+        )).json()
+
+        assert "topics_preserved" in body and body["topics_preserved"] is None
+
+
+async def test_poll_pure_component_result_has_no_preserve_keys(tmp_path, monkeypatch):
+    """纯组件请求的回执形状不变:没请求 content 就不该多出保留相关的键。"""
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("纯组件轮询号", "uEdNoPreserve", _COOKIES)
+        await _seed_job(
+            "ed-preserve-3", acc, "done",
+            {"status": "done", "applied": {"collection": True}, "failed": [],
+             "submitted": True},
+        )
+        body = (await c.get(
+            "/api/note-components/ed-preserve-3", headers=bearer(ADMIN_KEY)
+        )).json()
+
+        for key in ("topics_tail_stripped", "topics_preserved"):
+            assert key not in body, f"纯组件请求不该多出 {key}"
+
+
+def test_manifest_states_the_topic_preserve_contract():
+    """manifest 必须写清保留的四条语义:剥尾不剥中段 / 并集重挂 / 挂不回弃提交 / 两档失败。
+
+    manifest 是调用方唯一的说明书。旧版那句「本期不做重建,要保话题只能自己在新 content
+    里重新安排」现在是**错的**,照它做会让运营继续手工抄话题 —— 必须一并订正。
+    """
+    from app.http.note_components_rest import MANIFEST_ENTRIES
+
+    entry = next(
+        e for e in MANIFEST_ENTRIES
+        if e["method"] == "POST" and e["path"].endswith("/note-components")
+    )
+    text = entry["params"]["content"] + entry["params"]["topics"] + entry["notes"]
+    assert "尾部" in text and "中段" in text                 # 剥哪一段说清楚
+    assert "topics_tail_stripped" in text and "topics_preserved" in text
+    assert "弃提交" in text and "笔记原样未动" in text
+    assert "不连坐" in text                                  # 两档失败语义
+    # 作废的旧说明不许留着(留着就是让运营照错的做)
+    assert "本期**不做重建**" not in entry["notes"]
+
+
+def test_polling_manifest_documents_preserve_keys():
+    """轮询端点要列出保留键,并写清 null 与 [] 的区别 —— 两者处置完全不同。"""
+    from app.http.note_components_rest import MANIFEST_ENTRIES
+
+    entry = next(
+        e for e in MANIFEST_ENTRIES
+        if e["method"] == "GET" and "{job_id}" in e["path"]
+    )
+    assert "topics_preserved" in entry["returns"]
+    assert "topics_tail_stripped" in entry["returns"]
+    assert "null=平台正文没能回读" in entry["notes"]
+    assert "topic_preserve_lost_on_platform" in entry["notes"]
+
+
+async def test_content_with_tail_topics_lands_in_payload_verbatim(tmp_path, monkeypatch):
+    """尾部话题标记**原样进 payload**:剥离是浏览器层的事,REST 不替调用方改请求。
+
+    分层不是洁癖:剥离要跟"替换前正文里有哪些实体"并集才有意义,而那份实体只有打开编辑页
+    才读得到 —— REST 手里没有它,提前剥就等于把一半信息扔了。台账里存请求原文,事后翻
+    "当时到底发了什么"也才对得上。
+    """
+    _api_role(monkeypatch, tmp_path)
+    async with rest_client(tmp_path, monkeypatch) as c:
+        acc = await seed_account("尾标记落库号", "uEdTail", _COOKIES)
+        await _seed_note(acc)
+        raw = "新正文正文正文 #失眠[话题]# #焦虑[话题]#"
+        r = await c.post(
+            f"/api/accounts/{acc}/note-components",
+            json={"note_id": _NOTE, "content": raw},
+            headers=bearer(ADMIN_KEY),
+        )
+        assert r.status_code == 202, r.text
+
+        payload = await _payload_of(r.json()["job_id"])
+        assert payload["content"] == raw
+
+
+def test_manifest_notes_first_bullet_is_0_24_14_semantics():
+    """notes ① 必须是 0.24.14 语义,两条作废的旧指引不许以「可照做的指令」形态留着。
+
+    这一段被改过三轮(本期不做重建 → 与 content 同传 topics → 编辑内保留),每一轮的
+    文案在下一轮都成了错误指引。skill 线是**照 manifest 建客户端**的,留一句旧指令
+    就会有人照着继续手工抄话题 —— DEBT #52 那 ≈23 篇正是这么丢的。
+    """
+    from app.http.note_components_rest import MANIFEST_ENTRIES
+
+    entry = next(
+        e for e in MANIFEST_ENTRIES
+        if e["method"] == "POST" and e["path"].endswith("/note-components")
+    )
+    notes = entry["notes"]
+    # 新语义在,且两条判据边界都写了
+    assert "0.24.14" in notes and "topics_preserved" in notes
+    assert "尾部连排" in notes and "中段" in notes
+    assert "整单弃提交" in notes
+    # 正面钉死 topics 参数的现职责——写清了它只管新增,就不可能被读成"必须同传才保得住"
+    assert "**topics 参数只管「新增」的话题**" in notes
+    # 三轮里每一条作废的**指令原文**都不许还在(作废的历史交代可以留,指令不行)
+    assert "本期**不做重建**" not in notes
+    assert "要保话题只能自己在新 content 里重新安排" not in notes
+    assert "**要保话题,与 content 同传 topics**" not in notes

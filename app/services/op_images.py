@@ -83,7 +83,7 @@ def start_images_job(
     job_id = 1  # 对外 ext job_id 恒 1(session_id 全局唯一,复合主键不撞)
     session_id = uuid.uuid4().hex
     payload = {"prompts": list(prompts), "anchor_url": anchor_url,
-               "aspect_ratio": aspect_ratio}
+               "aspect_ratio": aspect_ratio, "session_id": session_id}
     ledger_id = browser_jobs_repo.enqueue_from_request(
         "op_images", payload, account_id=None, job_id=_ledger_id(session_id, job_id)
     )
@@ -137,7 +137,9 @@ async def execute(payload: dict) -> dict:
         # job 专属产物目录:不可猜 token 目录名即访问控制(/uploads 免鉴权直链)。
         dirname = f"opimg_{uuid.uuid4().hex[:12]}"
         out_dir = _uploads_root() / dirname
-        provider = OpenAIImageProvider(save_dir=str(out_dir))
+        # 生图台账按 session_id 关联；旧任务缺少该字段时仍可出图。
+        provider = OpenAIImageProvider(
+            save_dir=str(out_dir), job_id=(payload or {}).get("session_id"))
 
         results = await provider.generate_batch(
             prompts, anchor_path=anchor_path, save_prefix="p",

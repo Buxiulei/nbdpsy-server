@@ -471,3 +471,95 @@ def test_proc_timeout_takes_the_largest_payload(monkeypatch):
     small, big = 100 * mb, 500 * mb
     assert S._spawn_timeout_for(1800, [small, big]) == S._spawn_timeout_for(1800, [big])
     assert S._spawn_timeout_for(1800, [small, big]) > S._spawn_timeout_for(1800, [small])
+
+
+# ---------------- 派发心跳(整改 D-1)----------------
+
+
+class _LogSink:
+    """收 loguru 的 INFO 行,供心跳断言(生产 LOG_LEVEL=INFO,这一行必须真是 INFO)。"""
+
+    def __init__(self):
+        self.lines: list[str] = []
+        self._sink_id = None
+
+    def __enter__(self):
+        from loguru import logger
+
+        self._sink_id = logger.add(lambda m: self.lines.append(str(m)), level="INFO")
+        return self
+
+    def __exit__(self, *_exc):
+        from loguru import logger
+
+        logger.remove(self._sink_id)
+
+    def heartbeats(self) -> list[str]:
+        return [x for x in self.lines if "派发心跳" in x]
+
+
+async def test_heartbeat_logged_with_round_and_counts(db_factory, monkeypatch):
+    """单轮扫描记一行心跳:轮次 / 待派 / 在跑 / 本轮派出,四个数都在。
+
+    这一行是 8-22 事故的直接产物:派发循环停摆 56 分钟,journal 里一个字都没有,
+    连"循环还在不在转"都只能靠猜。
+    """
+    spawned = _install_spawn_recorder(monkeypatch)
+    await _seed_pending(db_factory, 1, 1)
+    sup = Supervisor(db_factory, repo=_FakeRepo())
+
+    with _LogSink() as sink:
+        await sup.scan_once()
+
+    beats = sink.heartbeats()
+    assert len(beats) == 1
+    assert "轮次=1" in beats[0]
+    assert "待派=1" in beats[0]
+    assert "本轮派出=1" in beats[0]
+    await _finish_all(sup, spawned)
+
+
+async def test_heartbeat_rate_limited_when_idle(db_factory, monkeypatch):
+    """空转时限频:12 轮才一行(5s 一轮 ≈ 一分钟),不把 journal 刷成一万七千行同样内容。"""
+    _install_spawn_recorder(monkeypatch)
+    sup = Supervisor(db_factory, repo=_FakeRepo())
+
+    with _LogSink() as sink:
+        for _ in range(13):
+            await sup.scan_once()
+
+    # 第 1 轮(数字首次出现=变化)+ 第 13 轮(距上次记满 12 轮)
+    assert len(sink.heartbeats()) == 2
+    assert sup._scan_round == 13
+
+
+async def test_heartbeat_logs_immediately_when_numbers_change(db_factory, monkeypatch):
+    """数字一变立刻记,不等限频窗口 —— 否则"刚开始积压"这个最该看见的时刻会被压掉。"""
+    spawned = _install_spawn_recorder(monkeypatch)
+    sup = Supervisor(db_factory, repo=_FakeRepo())
+
+    with _LogSink() as sink:
+        await sup.scan_once()          # 轮次 1:全 0,记一行
+        await sup.scan_once()          # 轮次 2:数字没变,不记
+        assert len(sink.heartbeats()) == 1
+        await _seed_pending(db_factory, 1, 1)
+        await sup.scan_once()          # 轮次 3:待派变了,立刻记
+        beats = sink.heartbeats()
+
+    assert len(beats) == 2
+    assert "轮次=3" in beats[-1]
+    await _finish_all(sup, spawned)
+
+
+async def test_scan_round_increments_before_any_step(db_factory, monkeypatch):
+    """轮次在单轮**最开头**自增:哪怕后面某步抛异常,日志里也看得出转到第几轮出的事。"""
+
+    class _BoomRepo(_FakeRepo):
+        async def list_dispatchable(self):
+            raise RuntimeError("台账读挂了")
+
+    sup = Supervisor(db_factory, repo=_BoomRepo())
+
+    await sup.scan_once()  # list_dispatchable 的异常在 scan_once 内被吞
+
+    assert sup._scan_round == 1

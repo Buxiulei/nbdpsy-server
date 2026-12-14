@@ -17,7 +17,7 @@ import app.core.db as db_module
 from app.auth.bootstrap import bootstrap_admin
 from app.auth.context import AccessDenied, AuthError
 from app.auth.middleware import ApiKeyMiddleware
-from app.core.config import assert_secret_key_configured
+from app.core.config import assert_secret_key_configured, settings
 from app.core.errors import NotFoundError
 from app.http import ALL_ROUTERS
 from app.mcp_facade import mcp
@@ -25,6 +25,7 @@ from app.browser.account_locks import account_locks
 from app.publish.runtime import set_active_scheduler
 from app.publish.scheduler import PublishScheduler
 from app.services import browser_jobs_repo
+from app.services.queue_sentinel import QueueSentinel
 
 
 def create_app() -> FastAPI:
@@ -50,6 +51,14 @@ def create_app() -> FastAPI:
         role = os.getenv("NBDPSY_ROLE", "all")
         scheduler: PublishScheduler | None = None
         janitor_task: asyncio.Task | None = None
+        # 只读台账哨兵(队列僵死 + 视频素脸):**不分角色都挂在这里**,因为经 server.py 起来的
+        # 只有 api 与 all 两种角色 —— worker 走独立进程入口,而它正是被监控者:派发循环死了,
+        # 它内部的任何自检也一起死(2026-08-22 僵死 56 分钟零日志的教训)。哨兵纯只读、
+        # 零浏览器、不吃账号会话闸,挂在 api 里对主功能无侵入。
+        sentinel: QueueSentinel | None = None
+        if settings.QUEUE_SENTINEL_INTERVAL > 0:
+            sentinel = QueueSentinel(db_module.async_session)
+            sentinel.start()
         if role == "all":
             # all(单进程回滚位/测试位)= **传统装配**:PublishScheduler 进程内发布
             # (与 spawn_inline 的四类 browser_jobs 共享同一把进程级 account_locks——
@@ -79,6 +88,8 @@ def create_app() -> FastAPI:
             yield
         finally:
             set_active_scheduler(None)
+            if sentinel is not None:
+                await sentinel.stop()
             if janitor_task is not None:
                 janitor_task.cancel()
                 try:

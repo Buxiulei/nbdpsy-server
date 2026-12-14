@@ -46,6 +46,10 @@ async def _wait_terminal(sid, jid, timeout=5.0):
 
 async def test_post_contract_202_and_poll_done(tmp_path, monkeypatch):
     """202 契约 + done 时 urls/errors 与 prompts 下标对齐(含单页失败位)。"""
+    # 入口闸把 NBDPSY_ROLE 钉成 api(进程内不消费任务),而本用例要的正是
+    # 「POST 后由进程内执行到终态」,故显式声明依赖。危险面(库/推送密钥/
+    # 事故台账)仍由入口闸中和 —— 这是依赖声明,不是给闸开逃生口。
+    monkeypatch.setenv("NBDPSY_ROLE", "all")
     async with rest_client(tmp_path, monkeypatch) as c:
         # 假 provider:第 2 页失败(额度错),其余成功
         def mapper(i, prompt, anchor):
@@ -95,6 +99,7 @@ async def test_post_contract_202_and_poll_done(tmp_path, monkeypatch):
 
 async def test_anchor_url_unresolvable_fails_loud(tmp_path, monkeypatch):
     """anchor_url 解析不到 → done + 全失败位 + 明确报错,绝不静默降级出图。"""
+    monkeypatch.setenv("NBDPSY_ROLE", "all")
     async with rest_client(tmp_path, monkeypatch) as c:
         called = {"n": 0}
 
@@ -123,6 +128,7 @@ async def test_anchor_url_unresolvable_fails_loud(tmp_path, monkeypatch):
 
 async def test_job_crash_is_failed(tmp_path, monkeypatch):
     """任务级意外崩溃 → failed + result.error(与额度错的 done+errors 区分)。"""
+    monkeypatch.setenv("NBDPSY_ROLE", "all")
     async with rest_client(tmp_path, monkeypatch) as c:
         async def boom(self, prompts, **kw):
             raise RuntimeError("底层爆炸")
@@ -332,7 +338,7 @@ def test_aspect_ratio_reaches_provider(tmp_path, monkeypatch):
     seen: dict = {}
 
     class FakeProvider:
-        def __init__(self, save_dir=None):
+        def __init__(self, save_dir=None, job_id=None):
             pass
 
         async def generate_batch(self, prompts, *, anchor_path=None,

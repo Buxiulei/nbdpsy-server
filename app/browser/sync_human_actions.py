@@ -49,6 +49,42 @@ PROFILES = {
 }
 
 
+# ── 打字前的控制字符清洗(RCA 2026-08-17)────────────────────────────────────
+#
+# ``\t`` **不是**"插入一个制表符":在 tiptap(小红书编辑器)里 Tab 的语义是**跳到下一个
+# 可聚焦元素**,敲下去焦点当场离开正文框,后面的字全落在别处。真号数据 100% 分离、零例外:
+#
+#     制表 23 / 18 / 17 / 12  → 真失败(4 单:号6 三篇 + 号7 一篇)
+#     制表 0                  → 其余 16 单一个真失败都没有
+#
+# 制表符从哪来:平台回读正文的段落分隔实际形态是 ``\n\n\t\n\n``(带制表符),而台账
+# ``content_text`` 是压平过的;调用方改用"更准的"平台现读当基底,就把制表符一起带回来了。
+#
+# 这里是**下游兜底**(上游清洗在 ``note_editing.apply_content_edit``)。两层都要,且共用
+# 这一个函数 —— 各写一份的话两边规则迟早漂移,上游清成 A、下游清成 B,读回比对就成了
+# 拿两把尺子量。
+#
+# 口径:``\t`` → **单个空格**(不是删除:行内制表符是词间分隔,删掉会把词粘成一坨);
+# ``\r\n`` / 裸 ``\r`` → ``\n``(直接删会把两行粘成一行);``\n`` 原样保留(它是正文的
+# 段落结构);其余 C0 控制字符与 DEL 剔除。**长度只减不增**,所以"编辑不许比原来更长"
+# 那道闸不会被清洗本身撑破。
+def sanitize_typing_text(text: str) -> str:
+    """剔除会改变焦点/语义的控制字符,返回可以安全逐字敲进编辑器的文本。"""
+    if not text:
+        return text
+    out = []
+    for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
+        if ch == "\n":
+            out.append(ch)
+        elif ch == "\t":
+            out.append(" ")
+        elif ch < " " or ch == "\x7f":
+            continue
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 class SyncHumanActions:
     """同步版拟人化操作层
 
@@ -188,8 +224,21 @@ class SyncHumanActions:
         clear_first: bool = False,
         click_first: bool = True,
     ):
-        """拟人化文本输入（逐字 + 随机暂停 + 偶尔打错退格）"""
+        """拟人化文本输入（逐字 + 随机暂停 + 偶尔打错退格）
+
+        入口先过 ``sanitize_typing_text`` 兜底:``\\t`` 敲下去 = Tab = 焦点跳出正文框,
+        后面的字全落在别处(RCA 2026-08-17,见该函数)。上游该清的仍要清,这里只保证
+        "漏了也不会把焦点敲飞"。
+        """
         self._action_count += 1
+
+        clean = sanitize_typing_text(text)
+        if clean != text:
+            logger.warning(
+                f"[SyncHuman] 待输入文本含控制字符,已清洗 "
+                f"({len(text)} → {len(clean)} 字符):制表符会被当 Tab 键把焦点敲出输入框"
+            )
+            text = clean
 
         if target and click_first:
             self.click(target, reason="聚焦输入框")

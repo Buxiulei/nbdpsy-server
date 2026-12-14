@@ -515,7 +515,26 @@ async function fetchAccountCookies(accountId) {
 async function injectCookiesIntoStore(cookies, storeId) {
     let injected = 0;
     let failed = 0;
+    // Chrome 后写同名 Cookie 会覆盖前值，写入已过期的条目甚至会删除前值。
+    // 主站冲突沿用后台验活规则：更晚过期优先，平局无前导点优先。只归一比较键。
+    const chosen = new Map();
+    const now = Date.now() / 1000;
     for (const cookie of cookies) {
+        if (!cookie?.name || typeof cookie.domain !== 'string') {
+            failed++;
+            continue;
+        }
+        const expires = Math.max(0, cookie.expires ?? cookie.expirationDate ?? 0);
+        if (expires > 0 && expires <= now) continue;
+        const domain = cookie.domain.replace(/^\.?(?:www\.)?xiaohongshu\.com$/i, 'xiaohongshu.com');
+        const key = JSON.stringify([cookie.name, domain, cookie.path || '/']);
+        const prev = chosen.get(key);
+        const hostOnly = !cookie.domain.startsWith('.');
+        if (!prev || expires > prev.expires || (expires === prev.expires && hostOnly && !prev.hostOnly)) {
+            chosen.set(key, { cookie, expires, hostOnly });
+        }
+    }
+    for (const { cookie, expires } of chosen.values()) {
         try {
             const domain = (cookie.domain || '').replace(/^\./, '');
             const path = cookie.path || '/';
@@ -534,12 +553,11 @@ async function injectCookiesIntoStore(cookies, storeId) {
                 storeId: storeId
             };
             // expires>0 才带 expirationDate（<=0 视为会话 cookie，不设过期）。
-            const expires = cookie.expires ?? cookie.expirationDate;
-            if (typeof expires === 'number' && expires > 0) {
+            if (expires > 0) {
                 details.expirationDate = expires;
             }
-            await chrome.cookies.set(details);
-            injected++;
+            if (await chrome.cookies.set(details)) injected++;
+            else failed++;
         } catch (e) {
             console.warn(`[NBDpsy] 注入 Cookie ${cookie && cookie.name} 失败:`, e.message);
             failed++;
@@ -549,15 +567,15 @@ async function injectCookiesIntoStore(cookies, storeId) {
 }
 
 // 开无痕窗口 + 注入某号 cookie + 导航到小红书（移植旧仓 openRemoteBrowser，适配路线 B）。
-async function openAccountSession(accountId) {
+async function openAccountSession(accountId, userId) {
     // 1. 从后台取该号解密 cookie。
     const fetched = await fetchAccountCookies(accountId);
     if (!fetched.ok) {
-        return { success: false, error: fetched.error };
+        return { success: false, accountId, error: fetched.error };
     }
     const cookies = fetched.cookies;
     if (cookies.length === 0) {
-        return { success: false, error: '该账号暂无可用 cookie（可能尚未登录采集）' };
+        return { success: false, accountId, error: '该账号暂无可用 cookie（可能尚未登录采集）' };
     }
 
     // 2. 创建无痕窗口（先空白页，拿到独立 cookieStore 后再导航，避免注入前就发请求）。
@@ -568,22 +586,41 @@ async function openAccountSession(accountId) {
     });
     // 同 startRemoteLogin:没无痕权限时窗口对插件返回 null,拦下来给人话而非 TypeError。
     if (!win) {
-        return { success: false, error: ERR_NO_INCOGNITO_ACCESS };
+        return { success: false, accountId, error: ERR_NO_INCOGNITO_ACCESS };
     }
     const windowId = win.id;
     console.log(`[NBDpsy] 无痕窗口已创建，窗口 ID: ${windowId}`);
 
-    // 3. 定位该无痕窗的 cookieStore（无痕有独立 store）；匹配不到回退 '1'（无痕常见值）。
-    let storeId = '1';
-    try {
-        const stores = await chrome.cookies.getAllCookieStores();
-        const winTabIds = (win.tabs || []).map(t => t.id);
-        const matched = stores.find(
-            s => (s.tabIds || []).some(id => winTabIds.includes(id))
-        );
-        if (matched) storeId = matched.id;
-    } catch (e) {
-        console.warn('[NBDpsy] 获取 cookieStore 失败，回退 storeId=1:', e.message);
+    // 3. 先确认目标标签页，再定位无痕窗口的 cookieStore。
+    let tabId = win.tabs?.[0]?.id;
+    if (tabId == null) {
+        const tabs = await chrome.tabs.query({ windowId });
+        tabId = tabs[0]?.id;
+    }
+    if (tabId == null) {
+        return { success: false, accountId, error: '未找到无痕窗口的标签页' };
+    }
+    async function failBeforeNavigation(error, loginRequired = false) {
+        try {
+            const tab = await chrome.tabs.get(tabId);
+            if (tab.windowId === windowId && tab.url === 'about:blank' &&
+                (!tab.pendingUrl || tab.pendingUrl === 'about:blank')) {
+                await chrome.tabs.remove(tabId);
+            }
+        } catch (e) { /* 标签页可能已被关闭 */ }
+        return { success: false, accountId, loginRequired, error };
+    }
+
+    let storeId;
+    for (let i = 0; i < 4 && !storeId; i++) {
+        if (i) await new Promise(resolve => setTimeout(resolve, 250));
+        try {
+            const stores = await chrome.cookies.getAllCookieStores();
+            storeId = stores.find(s => s.tabIds?.includes(tabId))?.id;
+        } catch (e) { /* 无痕窗口的 Cookie 存储可能还没就绪 */ }
+    }
+    if (!storeId) {
+        return failBeforeNavigation('无法定位该无痕窗口的 Cookie 存储，请重新打开账号');
     }
     console.log(`[NBDpsy] 使用 Cookie Store ID: ${storeId}`);
 
@@ -612,24 +649,38 @@ async function openAccountSession(accountId) {
     // 5. 逐条注入（sameSite 保原值；单条失败不中断）。
     const { injected, failed } = await injectCookiesIntoStore(cookies, storeId);
     console.log(`[NBDpsy] 注入完成 ${injected} 成功 / ${failed} 失败`);
-
-    // 6. 导航到小红书（无痕窗 tab 可能异步就绪，兜底查询一次）。
-    let tabId = win.tabs && win.tabs[0] && win.tabs[0].id;
-    if (tabId == null) {
-        try {
-            const tabs = await chrome.tabs.query({ windowId: windowId });
-            if (tabs && tabs.length > 0) tabId = tabs[0].id;
-        } catch (e) { /* 忽略 */ }
+    if (!injected) {
+        if (failed) return failBeforeNavigation('Cookie 写入失败');
+        return failBeforeNavigation('该账号的 Cookie 已过期，请通过插件重新扫码采集', true);
     }
-    if (tabId != null) {
+
+    // 6. 写入成功不代表已登录。等首页脚本就绪，避免把加载时短暂出现的登录按钮当成终态。
+    try {
+        await chrome.tabs.update(tabId, { url: 'https://www.xiaohongshu.com' });
+    } catch (e) {
+        return failBeforeNavigation(`打开小红书失败：${e.message}`);
+    }
+    let loginButton = false;
+    for (let i = 0; i < 8; i++) {
+        await new Promise(resolve => setTimeout(resolve, 750));
+        loginButton = false;
         try {
-            await chrome.tabs.update(tabId, { url: 'https://www.xiaohongshu.com' });
+            const result = await chrome.tabs.sendMessage(tabId, { action: 'checkPageLogin' });
+            const status = result?.success && result.loginStatus;
+            loginButton = status?.hasLoginButton;
+            if (loginButton || !status?.isLoggedIn || !status.hasMyProfileLink || !status.userId) continue;
+            if (userId && status.userId !== userId) {
+                return { success: false, accountId, error: '当前窗口登录的账号与所选账号不一致，请关闭其他小红书无痕窗口后重试' };
+            }
+            return { success: true, injected, failed, windowId, accountId };
         } catch (e) {
-            console.warn('[NBDpsy] 导航到小红书失败:', e.message);
+            // 页面可能仍在加载或跳转。
         }
     }
-
-    return { success: true, injected, failed, windowId, accountId };
+    if (loginButton) {
+        return { success: false, accountId, loginRequired: true, error: '该窗口需要重新登录，请通过插件重新扫码采集' };
+    }
+    return { success: false, accountId, error: '无法确认该窗口的登录状态，请查看页面后重试' };
 }
 
 // 远程采集是最长 5 分钟的流程，而点击后 popup 会因新窗口聚焦立即销毁、消息回调随之断裂。
@@ -679,9 +730,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         case 'openAccountSession':
             // 立即 ack（聚焦新无痕窗会销毁 popup）；注入结果经 finishAccountSession 写 storage
             sendResponse({ success: true, started: true });
-            openAccountSession(request.accountId)
+            openAccountSession(request.accountId, request.userId)
                 .then(r => finishAccountSession(r))
-                .catch(e => finishAccountSession({ success: false, error: e.message }));
+                .catch(e => finishAccountSession({ success: false, accountId: request.accountId, error: e.message }));
             return false;
 
         default:

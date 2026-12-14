@@ -7,7 +7,7 @@
 - ``apply_components``:在**已经打开的编辑器页**上设置三组件(发布新笔记与编辑已发布
   笔记共用这一段);
 - ``set_note_components``:编辑已发布笔记的完整流程 —— 深链进更新页 → 权限只读留底 →
-  **破坏性编辑步(图片增删 / 标题 / 正文,任一失败即弃提交)** → 设置组件 → 点发布 →
+  **破坏性编辑步(图片增删 / 标题 / 正文 / 保留话题重挂,任一失败即弃提交)** → 设置组件 → 点发布 →
   **重进更新页逐项回读**。文本与图片的实现在 ``note_editing*.py``,本文件只做编排:
   一次请求**只有一次提交**,提交次数就是风险次数(编辑设计
   ``docs/design/2026-08-03-note-editing-design.md`` 第二节裁决)。
@@ -64,11 +64,14 @@ from app.browser.note_editing import (
     append_topics,
     apply_content_edit,
     apply_title_edit,
+    apply_topic_preserve,
     content_prefix_ok,
     image_count_equation,
+    normalize_topic_names,
     plan_topic_appends,
     read_body_value,
     read_title_value,
+    split_tail_topics,
 )
 from app.browser.note_editing_images import (
     add_images as add_images_step,
@@ -76,7 +79,7 @@ from app.browser.note_editing_images import (
     image_gate,
     remove_images as remove_images_step,
 )
-from app.browser.sync_human_actions import SyncHumanActions
+from app.browser.sync_human_actions import SyncHumanActions, sanitize_typing_text
 
 # 更新页深链(设计 2.1,三次独立验证成功)。**优先用它定位**,不走"笔记管理页悬停点第 3
 # 个图标"那条路 —— 那条路上①权限设置与③编辑的 class 完全相同、④是删除,调研期间已真的
@@ -115,9 +118,14 @@ _QUOTE_LIST_WRAP = ".d-modal.select-note-modal .select-note-modal__list-wrap"
 # 干净的单条文案在 ``_QUOTE_TOAST_TEXT`` 那个叶子上,故优先读叶子。
 _QUOTE_TOAST = ".d-new-toast"
 _QUOTE_TOAST_TEXT = ".d-new-toast .d-toast-description"
-# 拒绝语义的判据只认这四个字。夹具实测原文是「非公开可见笔记,无法引用」,但把整句写死
-# 会被平台换一个字就绕过;而「无法引用」四个字就是这条 toast 的语义本身。
-_QUOTE_TOAST_REJECT_MARK = "无法引用"
+# 拒绝语义的判据只认短语义子串,不写整句 —— 整句写死会被平台换一个字就绕过。
+# 平台拒绝引用的 toast 话术**至少有两套**(2026-08-16 号7 探针实锤):
+#   「非公开可见笔记，无法引用」   —— 含「无法引用」
+#   「商业笔记不可被引用」         —— 含「不可被引用」,老话术子串匹配不上!
+# 只匹配一套的后果已付过学费:号7 在商业笔记上失败 8 次全被错报成
+# quote_card_select_not_applied(toast 读取落空掉进 not_applied 分支),
+# 0.24.5 整个修复方向被这条错误码带偏。新增话术时**加进元组**,别改成单串。
+_QUOTE_TOAST_REJECT_MARKS = ("无法引用", "不可被引用")
 _QUOTE_CONFIRM_TEXT = "确认引用"
 # 「确认引用」的**禁用态判据**(quote_modal 夹具实测:未选中任何卡时按钮就是禁用的)。
 # 夹具里那颗按钮的属性原文::
@@ -498,7 +506,9 @@ def open_update_page(page, account_id: int, note_id: str) -> None:
             return
     raise NoteComponentsError(
         f"editor_not_ready: 更新页始终没渲染出「{_EDITOR_READY_TEXT}」"
-        f"(note_id={note_id};creator 域可能需重新扫码登录,或该 note_id 不属于本号)"
+        f"(note_id={note_id})。三种成因并列,按频次排序(DEBT #26,不许只写一种):"
+        f"①**这篇已在平台被删**(2026-08-19 两起实锤;台账 deleted_at 为空不保证活着,"
+        f"先核台账再带 token 现读);②creator 域需重新扫码登录;③note_id 不属于本号"
     )
 
 
@@ -1935,7 +1945,7 @@ def _read_quote_reject_toast(page) -> str:
             continue
         for node in nodes:
             text = _norm_safe_text(node)
-            if _QUOTE_TOAST_REJECT_MARK in text:
+            if any(mark in text for mark in _QUOTE_TOAST_REJECT_MARKS):
                 return text
     return ""
 
@@ -1956,11 +1966,11 @@ def _select_quote_card(page, human: SyncHumanActions, card, label: str) -> Dict[
 
     - ``quote_card_offscreen`` —— 目标卡滚不进候选列表可视区,**一次都没点**
       (点区外坐标只会命中别的元素)。detail 带卡片矩形与可视区矩形两组数。
-    - ``quote_target_not_quotable`` —— 点卡之后页面上出现了含「无法引用」的平台提示。
-      **只是"点完出现了这条提示"这个事实**,不是"这篇不可引用"的结论:2026-08-14
-      人工在同一目标(002c0c)上手动引用成功,可见平台并未禁止;而 toast 根容器会把历史
-      通知累加进同一个节点,提示本身也可能是**上一次**操作留下的。detail 照抄原文,
-      归因交给看日志的人。
+    - ``quote_target_not_quotable`` —— 点卡之后页面上出现了拒绝引用的平台提示
+      (话术至少两套,见 ``_QUOTE_TOAST_REJECT_MARKS``)。detail 照抄原文,归因指引
+      按话术分支:「无法引用」有 2026-08-14 人工引用成功的误报先例,先重试;
+      「不可被引用」是 2026-08-16 号7 双探针实锤的按篇硬禁,换目标。详见
+      ``_not_quotable`` docstring。
     - ``quote_card_select_not_applied`` —— 点了、没提示、确认钮也没解禁,属于点击没生效。
       这一种才重试:按本仓堆叠浮层纪律**小目标关随机偏移**(卡片中心是选中命中率最稳的
       落点,0.3~0.7 的随机偏移可能落在封面角标/遮罩这类吃掉事件的子元素上)。
@@ -2038,20 +2048,31 @@ def _card_offscreen(label: str, state: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _not_quotable(label: str, toast: str) -> Dict[str, Any]:
-    """点完卡出现了含「无法引用」的平台提示:**原文照抄**,不做任何转译、也不下结论。
+    """点完卡出现了平台拒绝提示:**原文照抄**,不做转译;归因指引按话术分支。
 
-    转译等于把平台的原话换成我们的猜测,而这条提示的**归因并不确定**:
-    2026-08-14 人工在同一目标上手动引用成功,证明平台并未禁止引用它;提示既可能来自
-    点击落在候选卡之外命中的其它元素,也可能是 toast 根容器累加下来的历史通知。
-    所以这里只报"出现了这条提示"这个事实,由看日志的人结合矩形数据判因。
+    两套话术的既有证据方向**相反**,不能共用一句归因指引(共用过一次,0.24.5 的学费):
+
+    - 「无法引用」(如「非公开可见笔记，无法引用」):2026-08-14 人工在同一目标(002c0c)
+      手动引用**成功**,存在误报先例 —— 提示可能来自点击落在候选卡之外命中的其它元素,
+      或 toast 根容器累加的历史通知,先重试别急着换目标。
+    - 「不可被引用」(「商业笔记不可被引用」):2026-08-16 号7 两次独立探针、同一目标
+      (01b9e9)同一 toast,平台按篇硬禁实锤 —— 重试无用,应换引用目标。
+
+    两支都只报事实+证据方向,不下"必然"结论:toast 累加的机械不确定性对两套话术
+    同样存在,最终归因交给看日志的人结合矩形数据判。
     """
     logger.warning(f"[note_components] 点候选卡「{label}」后出现平台提示: {toast}")
+    if "不可被引用" in toast:
+        guidance = ("既有证据指向平台按篇硬禁(2026-08-16 号7 两次独立探针同一目标同 toast),"
+                    "重试无用,应换引用目标")
+    else:
+        guidance = ("**注意**:该提示可能来自点击落在候选卡之外命中的其它元素,"
+                    "且 toast 容器会累加历史通知 —— 不能据此断定该笔记不可被引用"
+                    "(2026-08-14 实测同一目标人工可成功引用)")
     return {
         "status": "error",
         "reason": f"quote_target_not_quotable: 点了候选卡「{label}」,页面出现平台提示"
-                  f"「{toast}」。**注意**:该提示可能来自点击落在候选卡之外命中的其它元素,"
-                  f"且 toast 容器会累加历史通知 —— 不能据此断定该笔记不可被引用"
-                  f"(2026-08-14 实测同一目标人工可成功引用)",
+                  f"「{toast}」。{guidance}",
         "platform_toast": toast,
     }
 
@@ -2799,12 +2820,17 @@ def _run_edit_steps(
     remove_image_indexes: Optional[List[int]],
     expected_image_count: Optional[int],
     images_before: Optional[int],
+    tail_topics: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """按 ``_EDIT_STEP_KEYS`` 顺序跑破坏性编辑步;**任一失败立刻停手**(编辑设计 4.4)。
 
     Returns:
         ``{"outcomes": {键: 步骤结果}, "aborted": bool, "abort_reason": str|None,
-        "removed": 实删数, "added": 实增数, "topics_dropped": list|None}``。
+        "removed": 实删数, "added": 实增数, "topics_dropped": list|None,
+        "topic_preserve": 保留话题重挂步的结果|None, "topics_preserve_requested": list}``。
+
+    ``tail_topics`` 是编排层从请求 ``content`` **尾部**剥下来的话题标记名单
+    (``split_tail_topics``),与替换前的既有实体并集之后就是"要保留的话题"。
 
     与组件步的失败语义**故意不同**:组件失败只是"没设上",原内容无损,所以部分成也提交;
     而这里失败意味着编辑器里躺着**残缺态**(标题清了一半、图删了一张卡住),提交出去就是
@@ -2872,6 +2898,41 @@ def _run_edit_steps(
             aborted = True
             abort_reason = outcome.get("reason")
 
+    # ── 保留话题重挂(0.24.14 / DEBT #52):正文步之后、**任何提交动作之前** ──
+    #
+    # 为什么挂在这里而不是编排层后面那个补话题步(⑤quater):保留**是编辑动作本身的一部分**,
+    # 不是事后补偿。放在这里,它天然共用破坏性编辑步的弃提交路径 —— 挂不回去就一次发布都不点、
+    # 笔记原样未动;放到组件步之后再判,弃提交要跨过已经设好的组件,语义就浑了。
+    # 与补话题步的失败语义**故意不同**:那边是"追加没成功,原内容无损"故不连坐;这边是
+    # "这次编辑会让笔记真丢话题",与删错图同族,必须整单弃提交。
+    preserve: List[str] = []
+    preserve_outcome: Optional[Dict[str, Any]] = None
+    # 「不变长」上限直接取正文步算好的那个值,**编排层绝不重算** —— 重算一遍就是两把尺子
+    preserve_limit: Optional[int] = None
+    if outcomes.get("content", {}).get("status") == "done":
+        # 旧实体在前、尾部剥下来的在后,``normalize_topic_names`` 去重保序
+        preserve = normalize_topic_names(list(topics_dropped or []) + list(tail_topics or []))
+        preserve_limit = outcomes["content"].get("length_limit")
+    if preserve:
+        try:
+            preserve_outcome = apply_topic_preserve(
+                page, human, preserve, effective_limit=preserve_limit,
+            )
+        except Exception as exc:  # noqa: BLE001 — 异常同样收敛成"这步失败 → 弃提交"
+            logger.exception("[note_components] 保留话题重挂异常")
+            preserve_outcome = {
+                "status": "error", "reason": f"topic_preserve_exception: {exc}",
+                "requested": preserve, "in_editor_added": [], "missing": None, "failed": [],
+            }
+        logger.info(
+            f"[note_components] 保留话题重挂: {preserve_outcome.get('status')} "
+            f"要保留={preserve} 点选上={preserve_outcome.get('in_editor_added')} "
+            f"{preserve_outcome.get('reason', '')}"
+        )
+        if preserve_outcome.get("status") == "error":
+            aborted = True
+            abort_reason = abort_reason or preserve_outcome.get("reason")
+
     return {
         "outcomes": outcomes,
         "aborted": aborted,
@@ -2879,6 +2940,8 @@ def _run_edit_steps(
         "removed": removed,
         "added": added,
         "topics_dropped": topics_dropped,
+        "topic_preserve": preserve_outcome,
+        "topics_preserve_requested": preserve,
     }
 
 
@@ -2887,10 +2950,15 @@ def _skipped_components(
     remove_collection_id: Optional[str] = None,
     set_original_declaration: bool = False,
     cover_path: Optional[str] = None,
+    topics: Optional[List[str]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """弃提交时组件步一步都没走:请求过的组件如实记「因前序失败未执行」。
 
     不记的话,``failed`` 里就只剩编辑步,调用方会以为组件已经设上了(其实连弹层都没开)。
+
+    ``topics``(显式请求的补挂话题)同理(0.24.14 审查 P2):弃提交时补话题步排在组件步
+    之后、更加没跑过,而 ``_finalize_topics`` 这条路径下压根不会被调用 —— 不记这一笔,
+    请求里给了 topics 的调用方在回执里**一个字都看不到它们的下落**。
     """
     return {
         key: {"status": "error", "reason": _SKIPPED_REASON}
@@ -2901,6 +2969,7 @@ def _skipped_components(
             ("activity", activity_id),
             ("original_declaration", set_original_declaration),
             ("cover", cover_path),
+            ("topics", topics),
         ) if value
     }
 
@@ -2923,18 +2992,25 @@ def _finalize_topics(
 
     - ``applied.topics`` = 回读到的平台实况**全量**话题列表(``None``=没能回读)——验收
       「补 4 个后结果 5 个、原 1 个保留」看的就是它;
-    - ``topics_added`` = ``to_add`` 里回读确认真挂上的;``topics_truncated`` = 因超 10 上限
-      没补的;``topics_failed`` = 逐个失败原因(下拉没中 / 回读没确认 / 超上限截断),
-      **不连坐**其余话题也不连坐其余组件;
-    - status 折算:每个 ``to_add`` 是一个单元(回读确认才 True),``truncated`` 各算一个
-      失败单元;``to_add`` 与 ``truncated`` 都空(请求的全已挂)算一个成功单元(幂等成功)。
+    - ``topics_added`` = ``to_add`` 里回读确认真挂上的;**平台实况读不出时同样是 ``None``**
+      (不知道),不拿空列表冒充"确认 0 个";``topics_truncated`` = 因超 10 上限
+      没补的;``topics_failed`` = 逐个失败原因(下拉没中 / 回读没确认 / 超话题数上限截断 /
+      超正文字数天花板),**不连坐**其余话题也不连坐其余组件;
+    - status 折算:每个 ``to_add`` 是一个单元(回读确认才 True),``truncated`` 与
+      ``over_limit`` 各算一个失败单元(它们是"没补上",不能算幂等成功——那会把字数超限
+      谎报成 done);三者都空(请求的全已挂)才算一个成功单元(幂等成功)。
     """
     to_add = plan["to_add"]
     truncated = plan["truncated"]
+    over_limit = plan.get("over_limit") or []
     step_failed = {f["tag"]: f for f in (step or {}).get("failed", [])}
     if topics_after is None:
+        # 平台实况读不出:``confirmed`` / ``added`` 都是**不知道**,不用空列表冒充"确认 0 个"
+        # (审查终裁)。``missing`` 仍列全 ``to_add`` —— 它喂的是 failed 明细,语义是"这几个
+        # 没拿到确认",与"确认没挂上"由 reason 文案区分(topic_not_confirmed_on_readback)。
+        # 下面 status 折算读的是 ``confirmed_set`` 不是 ``added``,故折算口径不受影响。
         confirmed: Optional[List[str]] = None
-        added: List[str] = []
+        added: Optional[List[str]] = None
         missing = list(to_add)
     else:
         confirmed = list(topics_after)
@@ -2968,16 +3044,25 @@ def _finalize_topics(
             "reason": f"topic_truncated_over_cap: 现有话题够多,补上会超过 {XHS_MAX_TOPICS} "
                       f"个上限,本个未补(追加语义:先来的先补)",
         })
+    for item in over_limit:
+        failed.append({
+            "component": f"topic:{item['tag']}",
+            "reason": f"topic_body_limit_exceeded: 正文加上这个话题共 "
+                      f"{item['projected_length']} 字,超过平台硬天花板 {item['limit']} 字,"
+                      f"本个未补(超长平台会静默剪尾巴,宁可当场报也不交给它剪)",
+            "projected_length": item["projected_length"],
+            "limit": item["limit"],
+        })
     result["topics_failed"] = failed
     result["failed"].extend(failed)
 
     # 折算整体 status:非话题单元(applied 里除 topics 外的三态 bool)+ 话题单元
     non_topic = [v for k, v in result["applied"].items() if k != "topics"]
     topic_units: List[bool] = []
-    if to_add or truncated:
+    if to_add or truncated or over_limit:
         confirmed_set = set(confirmed or [])
         topic_units.extend(tag in confirmed_set for tag in to_add)
-        topic_units.extend([False] * len(truncated))
+        topic_units.extend([False] * (len(truncated) + len(over_limit)))
     else:
         topic_units.append(True)  # 请求的全已挂 = 一个成功单元(幂等成功,零点击)
     units = non_topic + topic_units
@@ -2994,6 +3079,70 @@ def _finalize_topics(
             "note_components_all_failed: 请求的组件/话题一项都没确认生效;"
             f"逐项原因见 failed({[f['component'] for f in result['failed']]})"
         )
+    return result
+
+
+def _attach_preserve_fields(
+    result: Dict[str, Any],
+    edits: Dict[str, Any],
+    tail_topics: Optional[List[str]],
+    platform_topics: Optional[List[str]],
+    *,
+    publish_clicked: bool,
+) -> Dict[str, Any]:
+    """挂上「编辑内保留」的回执字段;保留话题没落到平台上时把整体 status 降级(0.24.14)。
+
+    三个字段各答一个问题(DEBT #52 要的就是"看得见发生了什么"):
+
+    - ``topics_tail_stripped``:从请求 ``content`` **尾部**剥掉的话题标记(剥了才谈得上重挂);
+    - ``topics_preserved``:**提交后回读平台实况**确认真挂回去的保留话题。``None`` = 平台正文
+      没能回读、**不知道**(不是"一个都没保住");``[]`` **只留给真弃提交**(一次发布都没点,
+      笔记连同它原来的话题原样未动,谈不上"保住了几个");
+
+      判"点没点发布"用 ``publish_clicked``,**不是**"有没有收到提交响应"(0.24.14 审查 P1)。
+      提交响应 25s 超时(``submitted is None``)时旧写法把 ``topics_preserved`` 置 ``[]``,
+      而 ``[]`` 的契约是「弃提交没发生」—— 于是一次"点了发布、改没改成未知"的编辑被谎报成
+      "一次都没提交",连带平台实况比对整个不跑。超时**永不当终态**(DEBT #50 族):
+      ``_verify_after_submit`` 反正刚重进过页面,照常读平台实况按真相判,平台也读不出才给
+      ``None``;
+    - ``topics_dropped``(既有键,语义不变):替换前正文里的既有实体名单。
+
+    降级规则:保留话题在平台实况里少了任何一个,就往 ``failed`` 记一笔并把 ``done`` 降成
+    ``partially_applied`` —— 提交已经发生、收不回来,但绝不能让一次真丢话题的编辑报 done。
+    """
+    result["topics_tail_stripped"] = list(tail_topics or [])
+    preserve = list(edits.get("topics_preserve_requested") or [])
+    step = edits.get("topic_preserve") or {}
+    if not preserve:
+        result["topics_preserved"] = []
+        return result
+    if not publish_clicked:
+        result["topics_preserved"] = []
+        if step.get("status") == "error":
+            result["failed"].append({
+                "component": "topic_preserve",
+                "reason": step.get("reason", "topic_preserve_failed"),
+                **{k: v for k, v in step.items() if k not in ("status", "reason")},
+            })
+        return result
+    if platform_topics is None:
+        # 读不出 ≠ 观测到没有:这里只说"不知道",让调用方去核对,不谎报也不吓唬
+        result["topics_preserved"] = None
+        return result
+    present = set(platform_topics)
+    result["topics_preserved"] = [t for t in preserve if t in present]
+    lost = [t for t in preserve if t not in present]
+    if lost:
+        result["failed"].append({
+            "component": "topic_preserve",
+            "reason": f"topic_preserve_lost_on_platform: 保留话题 {lost} 在编辑器里挂回去了,"
+                      f"提交后回读平台实况却没有 —— 这次编辑让笔记真丢了这几个话题;"
+                      f"**先核对笔记当前状态再决定**,别盲目重跑(重跑是又一次全量覆盖提交)",
+            "lost_topics": lost,
+        })
+        if result.get("status") == "done":
+            result["status"] = "partially_applied"
+            result.pop("error", None)
     return result
 
 
@@ -3074,6 +3223,14 @@ def set_note_components(
             浏览器层靠名字确认"当前所在合集就是目标",比对不上绝不动手。
         title: 整体替换标题;``None``=不改,``""``=清空(两者语义不同,编辑设计 3.1)。
         content: 整体替换正文;``None``=不改(不支持清空,编辑设计 1.2)。
+            **话题实体在编辑内保留**(0.24.14 / DEBT #52):请求 content **尾部连排**的
+            ``#xx[话题]#`` 标记先被剥下来(``split_tail_topics``,只剥尾部、中段不动),与
+            **替换前**正文里的既有实体并集(旧实体在前、去重保序),在正文打完、**发布还没点**
+            的时候用同一套话题步机制重新挂成真实体;挂不回去(话题数/正文字数装不下、下拉没
+            命中、回读确认不了)→ **整单弃提交**,笔记原样未动。回执 ``topics_tail_stripped``
+            / ``topics_preserved`` / ``topics_dropped`` 三个字段分别答"剥了谁 / 保住了谁 /
+            替换前有谁"。与 ``topics`` 参数的失败语义**分两档**:保留失败弃提交,
+            ``topics`` 显式新增的失败只记账不连坐。
         add_images: 追加到图序末尾的**本地路径**列表(REST 层已落好盘)。
         remove_image_indexes: 按发布态图序删除的 1-based 下标。
         expected_image_count: 调用方声明的现有图数;有图片操作时必给,与页面实数不符
@@ -3084,9 +3241,10 @@ def set_note_components(
             **内部**,所以编辑链共用它就自动覆盖了同一个修复,不会重蹈 08-05~08-07 的覆辙。
             幂等:进页面先读当前态,已是开态 → ``skipped`` 且**零点击**。
         cover_path: 给这篇换**自定义封面**的本地图片路径(只对视频笔记有效 —— 图文笔记的
-            封面就是第一张图,更新页上根本没有封面区)。走更新页「设置封面」弹窗
-            (``apply_cover_change``),与发布页那条内联链是两个操作面。幂等:已经是
-            自定义封面 → ``skipped`` 且**零点击**;失败**不阻断**其余组件。
+            封面就是第一张图,更新页上根本没有封面区)。走「设置封面」弹窗
+            (``apply_cover_change(context="update")``,发布路径 0.24.16 起共用同一条链)。
+            幂等:已经是自定义封面 → ``skipped`` 且**零点击**;失败**不阻断**其余组件
+            (原封面无损)—— 与发布路径"设不上就整单弃发"的处置相反,别照抄。
         topics: 给这篇**补挂话题**(2026-08-08,存量视频笔记话题空置的补救)。语义是
             **追加**不是替换 —— 先读现有话题算差集(``plan_topic_appends``),只补差集、
             去重、总数 >10 截断(全量替换在已有话题的笔记上太危险)。话题输入走发布链同一套
@@ -3094,13 +3252,20 @@ def set_note_components(
             成败、失败回删不留残缺、**不连坐**其余话题也不弃提交。回读判据是**平台实况**:
             提交后重进页面读正文里的话题实体,``applied.topics`` 反映真挂上的全量话题
             (不是"点了就算")。请求的全已挂 → 零点击零提交(幂等)。
+            与 ``content`` 同传时,**话题在正文替换之后重挂**:差集按替换后的正文算(替换会把
+            正文内的话题实体一并冲掉,``topics_dropped`` 如实上报),故那个场景下"追加"即
+            达成"设置"。话题实体的字数计入正文长度,正文+话题超 ``XHS_ABS_BODY_LIMIT``
+            的那几个**不打字、当场报 ``topic_body_limit_exceeded``** —— 平台对超长是静默
+            剪尾巴,挂上去再被剪 = 我们报成功而笔记缺尾巴。
 
     Returns:
         ``{"status": "done"|"partially_applied"|"failed", "applied": {...}, "failed": [...],
         "permission_before"/"permission_after"/"permission_preserved", "body_appended",
         "topics_injected", "submitted", "aborted_before_submit", "components": {逐项明细}}``;
         请求了编辑字段时按需带 ``topics_dropped`` / ``images_before`` / ``images_after`` /
-        ``read_back``(标题正文的回读真值,服务层台账回写要用)。
+        ``read_back``(标题正文的回读真值,服务层台账回写要用);请求了 ``content`` 时另带
+        ``topics_tail_stripped`` / ``topics_preserved``(后者 ``None``=平台正文没能回读、
+        不知道;弃提交时恒为 ``[]``)。
         一项都没生效时额外带 ``"error"`` 键(调用方据此把台账落 error,而不是假 done)。
 
         ``aborted_before_submit=True`` 是**独立于"提交了但没全成"的终态**:破坏性编辑步
@@ -3136,12 +3301,22 @@ def set_note_components(
             f"权限={permission_before!r} 标题={title_on_page[:20]!r} 图数={images_before}"
         )
 
-        # ②③④ 破坏性编辑步(图片闸 → 删图 → 加图 → 标题 → 正文),任一失败即停手
+        # ②bis 请求 content 的**尾部连排话题标记**先剥下来(0.24.14 / DEBT #52):它们逐字
+        # 打进编辑器只是字面文本、不是能参与分发的实体。剥出来的名单与替换前的既有实体并集,
+        # 由正文步之后的保留步重挂成真实体。``content_typed`` 才是真正打进编辑器的那份文本,
+        # 后面的回读判据(content_prefix_ok)必须拿它比,拿原始 content 比会把"末尾话题变成了
+        # 实体"误判成正文没生效。
+        content_typed, tail_topics = (
+            split_tail_topics(content) if content is not None else (None, [])
+        )
+
+        # ②③④ 破坏性编辑步(图片闸 → 删图 → 加图 → 标题 → 正文 → 保留话题重挂),任一失败即停手
         edits = _run_edit_steps(
             page, human,
-            title=title, content=content, add_images=add_images,
+            title=title, content=content_typed, add_images=add_images,
             remove_image_indexes=remove_image_indexes,
             expected_image_count=expected_image_count, images_before=images_before,
+            tail_topics=tail_topics,
         )
         if edits["aborted"]:
             # 弃提交(编辑设计 4.4):**不走组件步、不点发布**,直接返回。此刻编辑器里可能
@@ -3150,11 +3325,11 @@ def set_note_components(
                 f"[note_components] 账号{account_id} note_id={note_id}: 破坏性编辑步失败,"
                 f"放弃提交(一次发布都没点,笔记原样未动):{edits['abort_reason']}"
             )
-            return _compose(
+            result = _compose(
                 note_id,
                 _skipped_components(collection_id, quoted_note_id, activity_id,
                                     remove_collection_id, set_original_declaration,
-                                    cover_path),
+                                    cover_path, topics),
                 {}, submitted=False,
                 permission_before=permission_before, permission_after=permission_before,
                 body_before=body_before, body_after=body_before,
@@ -3162,6 +3337,11 @@ def set_note_components(
                 images_after=None, topics_dropped=edits["topics_dropped"],
                 aborted_before_submit=True, abort_reason=edits["abort_reason"],
             )
+            if content is not None:
+                _attach_preserve_fields(
+                    result, edits, tail_topics, None, publish_clicked=False,
+                )
+            return result
 
         # ⑤ 三组件逐项设置(单项失败不阻断其余项 —— 与破坏性编辑步的语义差异见 4.4)
         outcomes = apply_components(
@@ -3218,7 +3398,11 @@ def set_note_components(
         topic_plan: Optional[Dict[str, Any]] = None
         topic_step: Optional[Dict[str, Any]] = None
         if topics:
-            topic_plan = plan_topic_appends(extract_topics(body_after), topics)
+            # ``body_len`` 传**编辑之后**的正文长度:整体替换正文的请求(运营批量修热线号码)
+            # 会把正文顶到接近天花板,话题实体的字数计入正文,超 1000 平台静默剪尾巴。
+            topic_plan = plan_topic_appends(
+                extract_topics(body_after), topics, body_len=len(body_after or ""),
+            )
             if topic_plan["to_add"]:
                 try:
                     topic_step = append_topics(page, human, topic_plan["to_add"])
@@ -3231,10 +3415,11 @@ def set_note_components(
                 logger.info(
                     f"[note_components] 补话题: {topic_step.get('status')} "
                     f"added={topic_step.get('in_editor_added')} "
-                    f"truncated={topic_plan['truncated']}"
+                    f"truncated={topic_plan['truncated']} "
+                    f"over_limit={[d['tag'] for d in topic_plan['over_limit']]}"
                 )
             else:
-                # 请求的全已挂 / 全被上限截掉:一个都不打字(零点击)
+                # 请求的全已挂 / 全被话题数上限截掉 / 全被正文字数闸拦下:一个都不打字(零点击)
                 topic_step = {"status": "skipped", "in_editor_added": [], "failed": []}
         topics_added_in_editor = bool(topic_step and topic_step.get("in_editor_added"))
 
@@ -3317,7 +3502,7 @@ def set_note_components(
             activity_id=activity_id, outcomes=outcomes, responses=responses,
             set_original_declaration=set_original_declaration,
             cover_path=cover_path,
-            title=title, content=content,
+            title=title, content=content_typed,
             wants_add=bool(add_images), wants_remove=bool(remove_image_indexes),
             images_before=images_before, removed=edits["removed"], added=edits["added"],
         )
@@ -3329,9 +3514,16 @@ def set_note_components(
         diff_baseline = body_before
         if content_step.get("status") == "done" and content_step.get("body_read_back") is not None:
             diff_baseline = _norm(content_step["body_read_back"])
+        # 保留话题重挂排在正文步之后、组件步之前(0.24.14):基线要用**重挂之后**的正文,
+        # 否则刚挂回去的旧实体会被差值算成"活动注入的",topics_injected 当场假报。
+        preserve_step = edits.get("topic_preserve") or {}
+        if (preserve_step.get("status") == "done"
+                and preserve_step.get("body_read_back") is not None):
+            diff_baseline = _norm(preserve_step["body_read_back"])
 
         result = _compose(
             note_id, outcomes, verified, submitted=submitted is not None,
+            publish_clicked=True,
             permission_before=permission_before, permission_after=permission_after,
             body_before=diff_baseline, body_after=body_after,
             edit_outcomes=edits["outcomes"], images_before=images_before,
@@ -3350,10 +3542,40 @@ def set_note_components(
             )
         # ⑨bis 补话题回读:_verify_after_submit 已重进更新页,此刻读正文里的话题实体就是
         # **平台实况**(不是"点了就算")。读不出正文 → None(applied.topics=None,未确认)。
+        # 平台实况正文**只读一次**,补话题步与保留话题共用(两边各读一次会给出两个真值);
+        # 两者都没请求就压根不读 —— 纯组件/纯图片请求的页面动作数不因本特性变化。
+        # **不再拿 submitted 当读不读的门**(0.24.14 审查 P1):走到这里发布已经点过、
+        # _verify_after_submit 也刚重进过页面,提交响应超时只说明"没等到确认",不说明
+        # "页面上没有真相可读"——超时恰恰最需要读一眼实况,而不是拿一个猜的状态回填。
+        needs_platform_topics = topic_plan is not None or bool(
+            edits.get("topics_preserve_requested"))
+        platform_body = read_body_text(page) if needs_platform_topics else None
         if topic_plan is not None:
-            topics_after = extract_topics(read_body_text(page)) if submitted is not None \
-                else topic_plan["existing"]
+            # **点过发布的两条路(submit_confirmed=true / null)统一判据**:平台正文非空就按
+            # 实况判,空或读不出一律 None(不知道)——与 preserve 同一把尺子(审查终裁)。
+            #
+            # 空串为什么只可能是"读失败"而不是"平台确认正文为空":正文被编辑过的请求有
+            # ``content_sanitized_to_empty`` 守卫兜着(清空整篇不是本端点支持的意图),提交出去
+            # 的正文一定非空;此时把 "" 读成"平台上一个话题都没有"就是把**不知道**写成
+            # **确认没有**。纯 topics 请求打在真空正文的笔记上确实可能读到空,那时报"不知道"
+            # 也只是让调用方去核对一眼,方向是安全的。
+            #
+            # 两条路曾各判各的:true 用 ``extract_topics(platform_body)``(空→[]),null 更早
+            # 还回填 ``topic_plan["existing"]``(**编辑器提交前**状态)。于是同一份回执里
+            # topics_preserved 报"不知道"、topics_added 报"确认没有"——同一份回执两把尺子。
+            # 没提交过的那条路(submit_confirmed=false)不走这里,它在上面两处早返回里用
+            # ``plan["existing"]``,那是对的:一次都没点,编辑器现状就是平台现状。
+            topics_after = extract_topics(platform_body) if platform_body else None
             _finalize_topics(result, topic_plan, topic_step, topics_after)
+        if content is not None:
+            # ``read_body_text`` 读不出时回的是**空串**,与"正文真的空"不可分 —— 而我们刚刚
+            # 打进去一整篇正文,回读空只可能是没读到。空 = **不知道**,不当"平台上一个话题
+            # 都没有"(那会把 topics_preserved 谎报成全丢)。
+            _attach_preserve_fields(
+                result, edits, tail_topics,
+                extract_topics(platform_body) if platform_body else None,
+                publish_clicked=True,
+            )
         # ⑩ 权限被改动:大声告警 + 尝试改回(只有实测支持的两档能改回)
         if permission_after is not None and permission_after != permission_before:
             result["permission_restored"] = _restore_permission(
@@ -3520,7 +3742,10 @@ def _verify_after_submit(
         read_back["title"] = got
         # 标题用**全等**(归一后):没有"末尾会被追加东西"的情形。读不出 → None(未确认),
         # 绝不当成"清空成功"——`title=""` 时 _norm(None) == _norm("") 会把定位失败谎报成生效。
-        verified["title"] = None if got is None else (_norm(got) == _norm(title))
+        # 目标侧先过打字层同一把清洗(0.24.12 审查):实际敲进编辑器的是清洗后的文本,
+        # 拿未清洗目标比,含 C0/DEL 的标题会永远报未生效 → 调用方按回执重跑破坏性重编辑
+        verified["title"] = None if got is None else (
+            _norm(got) == _norm(sanitize_typing_text(title)))
         if verified["title"] is not True:
             logger.error(
                 f"[note_components] 标题回读未生效:期望 {title[:40]!r},实读 {got!r}"
@@ -3530,7 +3755,9 @@ def _verify_after_submit(
         read_back["content"] = got
         # **这里才用前缀判据**:活动步已经把话题追加到正文末尾了,全等必然假阴性。
         # 编辑器内那一步用的是全等(note_editing.apply_content_edit),两条判据别混用。
-        verified["content"] = None if got is None else content_prefix_ok(got, content)
+        # 同上:前缀判据的目标侧也过同一把清洗,两侧才在同一尺度上
+        verified["content"] = None if got is None else content_prefix_ok(
+            got, sanitize_typing_text(content))
         if verified["content"] is not True:
             logger.error(
                 f"[note_components] 正文回读未生效:实读 {(got or '')[:60]!r} "
@@ -3568,6 +3795,7 @@ def _compose(
     permission_after: Optional[str],
     body_before: str,
     body_after: str,
+    publish_clicked: bool = False,
     edit_outcomes: Optional[Dict[str, Dict[str, Any]]] = None,
     images_before: Optional[int] = None,
     images_after: Optional[int] = None,
@@ -3579,6 +3807,10 @@ def _compose(
 
     ``applied[k]`` 三态:``True``=回读确认生效;``False``=回读确认没生效;``None``=没能
     回读(未确认)。**只有 True 才算数** —— 这条产品线的失败是静默的,"没报错"不是凭据。
+
+    ``submit_confirmed`` 是提交的三态(0.24.14):老键 ``submitted`` 把"没点"与"点了没等到
+    响应"压成同一个 ``False``,而这两种处境的处置相反。新键在**所有**结果里都给值,老键原样
+    保留、语义与类型不变。
 
     编辑相关的键**按请求出现**(``topics_dropped`` / ``images_before`` / ``images_after``):
     纯组件请求的结果与接线之前逐字节一致,老调用方不会凭空多出看不懂的键。唯一的例外是
@@ -3616,6 +3848,15 @@ def _compose(
         "body_appended": appended,
         "topics_injected": extract_topics(appended),
         "aborted_before_submit": aborted_before_submit,
+        # 提交的**三态**(0.24.14 审查 P1)。``submitted``(bool)是老契约,语义与类型一字不改
+        # ——"有没有观察到那次提交请求的响应";它把两种处境压成了同一个 False:
+        # 「压根没点发布」和「点了但 25s 内没等到响应」。前者笔记原样未动可安全重试,后者
+        # **改没改成完全未知**(超时永不当终态,DEBT #50 族),两者处置相反。
+        # 新键按本仓既有三态口径(true=确认是 / false=确认否 / null=不知道)分开它们:
+        #   true  = 点了发布且收到了 note/update 响应
+        #   false = **一次发布都没点**(弃提交 / 幂等零点击)
+        #   null  = 点了发布但没等到响应 —— 不知道提交发生没有,**别当成没提交**
+        "submit_confirmed": (True if submitted else (None if publish_clicked else False)),
     }
     if topics_dropped is not None:
         result["topics_dropped"] = topics_dropped
@@ -3630,8 +3871,9 @@ def _compose(
     else:
         result["status"] = "failed"
         result["error"] = (
-            f"note_edit_aborted_before_submit: 破坏性编辑步失败,已放弃提交 —— "
-            f"一次发布都没点,笔记原样未动,可安全重试;首个失败原因:{abort_reason}"
+            f"note_edit_aborted_before_submit: 编辑步失败(破坏性编辑 / 保留话题重挂),"
+            f"已放弃提交 —— 一次发布都没点,笔记原样未动,可安全重试;"
+            f"首个失败原因:{abort_reason}"
             if aborted_before_submit else
             "note_components_all_failed: 请求的组件一项都没确认生效;"
             f"逐项原因见 failed({[f['component'] for f in failed]})"
@@ -3731,68 +3973,50 @@ def read_catalog(page, account_id: int, note_id: str) -> Dict[str, Any]:
         responses.detach()
 
 
-# ---------------- 视频笔记封面(结构已由真号探针证实为**内联**,非弹窗) ----------------
+# ---------------- 视频笔记封面:发布页与更新页共用「设置封面」弹窗链 ----------------
 #
-# 真号探针 + 截图实证(account9,2026-08-07,data/scene_captures/video_cover/):
-# 封面区是**内联**的,点「设置封面」**不弹任何弹窗** —— 探针报 warning_no_modal 的原因是
-# 它点的是**区标题**「设置封面」(那是文案不是按钮)。截图里的真实结构是:
-#   .publish-page-content-cover
-#     ├─ 「设置封面」标题 + 「默认截取第一帧作为封面…」说明 + 「优质封面示例」链接
-#     ├─ 右上「PK封面」开关(**绝不碰**)
-#     ├─ 左侧一块灰色方块(≈112×150)  ← 本地上传入口
-#     └─ 「智能推荐封面」+ 3 张平台推荐图(**绝不碰**,点了就是选平台的图不是你的)
+# **一条链两个语境**(0.24.16):发布页与更新页是同一个 SPA、同一个封面组件(两边的区
+# 选择器都是 ``.publish-page-content-cover``),故 ``apply_cover_change`` 用 ``context``
+# 参数同时服务两处,**绝不再养第二份实现** —— 两份迟早漂移,而漂移的那份恰恰是没人盯着的
+# 发布路径。
 #
-# 因此正确形状是「往封面区里的隐藏 file input 直接 set_input_files」,与视频/图片上传同源
-# (绝不点上传按钮 —— 真桌面上会弹原生 GTK 文件框卡死整条流程)。
+# **为什么废掉发布页原来那条内联链**(``apply_video_cover``,已删):它的交互模型是「往
+# 封面区里的隐藏 file input 直接 set_input_files」,依据是 2026-08-07 那三轮探针 —— 探针
+# 点「设置封面」没弹出任何弹窗,于是判定发布页封面区是内联的。**生产数据把这个判定推翻了**:
+# 上线 30 天 43 次调用 43 次 error,成功率 0%,而失败被设计成不阻断发布,于是白封面笔记
+# 照常上线。探针那个"没有弹窗"的结论**不成立的方式已经清楚**:它点的是**区标题**
+# 「设置封面」(那是文案不是按钮),而真正的入口**悬停缩略图才渲染出来**(``.operator``
+# 浮层里的「修改封面」)—— 没悬停过缩略图,浮层压根不存在,自然点不出弹窗。
 #
-# ⚠️ 三轮探针共 4 种策略都**没能触发出任何弹窗**,这个"没有弹窗"的结论别再花成本重验。
-# 后续接手的人请先读完这段:
-#   - 触发点疑似 `.publish-page-content-cover .cover .upload-cover` 那个 tile
-#     (文案「设置封面 遇到问题?」),但它是**瞬时态**:平台自动生成 3 张候选帧之后
-#     它疑似被替换/改名,存在**竞态窗口** —— 也就是说"进编辑器就去点"和"等候选帧出来再点"
-#     看到的 DOM 可能不是一个东西;
-#   - 第一轮的启发式定位还误点过页面**底部无关的 activity-cover 横幅**(同名 cover 咬人,
-#     与活动区/话题区那个「更多」同型),所以任何封面定位都必须收口在
-#     `.publish-page-content-cover` 容器内,绝不全页找 `[class*='cover']`。
+# ⚠️ **发布页这一侧仍未取证**:上面那段是对旧证据的重新解释,不是新观测。发布页的封面区
+# 究竟长什么样(有没有 ``.cover .default.column`` 缩略图、``.operator`` 带不带 noCover)
+# 在停发窗口里无法取证,首验留给恢复发布后的第一天。发布语境因此**全程 fail-loud**:
+# 读不出现状、现状与"新笔记必是平台首帧"矛盾、链路任何一步失败 —— 一律带当场取证报错,
+# 由调用方**整单弃发**(老板 08-21 裁定:宁可不发,不发素脸)。
 #
-# 2026-08-07 真号 e2e(账号11)实测把上面的"疑似"钉成了事实:
-#   observed = {cover_section_present: true, imgs_in_cover: 3, file_inputs_in_cover: 0}
-# 即**候选帧已生成**的那个时刻,封面区里既没有 file input,`.cover-upload` /
-# `[class*='upload']` 也都不在了 → 上传位确实改了名或换了形。据此这一轮做三件事:
-#   1. 上传位候选扩成三层:class → 文案(「本地上传」「上传封面」「遇到问题」)→
-#      尺寸 tile 启发式(区内、≈112×150、不含推荐图),每一层都过红线过滤;
-#   2. **悬停优先于点击**:懒挂载常挂在 hover 上,而点上传位有弹**原生 GTK 文件框**
-#      卡死整条流程的历史前科(Playwright 拦不住,见 atomic_tasks §2.4),所以顺序是
-#      悬停 → 页面级唯一图片 input → 最后才点(且**只点一次**);
-#   3. 失败时把封面区 **outerHTML** 一起交出去 —— 只报"选择器全未命中"等于什么都没说,
-#      上一轮就卡在这里,拿不到真实 class 名。
+# 两条从旧链继承下来、与实现无关的红线(踩出来的,别丢):
+#   - 任何封面定位都必须收口在 ``.publish-page-content-cover`` 容器内,**绝不全页找**
+#     ``[class*='cover']`` —— 第一轮探针就误点过页面底部无关的 activity-cover 横幅
+#     (同名 cover 咬人,与活动区/话题区那个「更多」同型);
+#   - **绝不点**任何"上传图片"按钮,灌文件一律走 ``set_input_files`` —— 真桌面上原生 GTK
+#     文件框会卡死整条流程(Playwright 拦不住,见 atomic_tasks §2.4)。
 _COVER_SECTION = ".publish-page-content-cover"
-# 封面区内的隐藏 file input(候选;首选按 accept 收口避开视频那个)
-_COVER_INPUT_CANDIDATES = (
-    ".publish-page-content-cover input[type='file'][accept*='image']",
-    ".publish-page-content-cover input[type='file']",
-)
-# 灰色上传位(候选;截图确认它在推荐图**左侧**、是封面区里第一个方块)
-_COVER_ENTRY_CANDIDATES = (
-    ".publish-page-content-cover .upload-cover",
-    ".publish-page-content-cover .cover-upload",
-    ".publish-page-content-cover [class*='upload']",
-)
-# 上传位的文案特征(截图实拍 tile 文案是「设置封面 遇到问题?」;「设置封面」单独出现是
-# **区标题**不是按钮,所以只认「遇到问题」这类区分度够的词)
-_COVER_ENTRY_TEXTS = ("本地上传", "上传封面", "遇到问题")
-# 尺寸 tile 启发式的边界(截图实测灰色方块 ≈112×150)
-_COVER_TILE_W = (60.0, 240.0)
-_COVER_TILE_H = (80.0, 300.0)
+# 封面区内的 file input:**只给取证用**(灌文件走的是弹窗里那个 ``input.upload-input``,
+# 不从区里找)。区内 0 而页面级 >0 = 控件挂在 body 级 portal 里,是排查平台改版的关键一格。
+_COVER_FILE_INPUT_IN_SECTION = f"{_COVER_SECTION} input[type='file']"
 # 平台推荐封面/PK 封面:**绝不碰**。点推荐图 = 选了平台的图而不是运营给的封面,
 # 是"看起来成功了其实换错图"的静默错误,比失败更难发现。
 _COVER_FORBIDDEN = ("智能推荐封面", "PK封面", "优质封面示例")
-# 灌图后等封面预览渲染的窗口(秒)
-_COVER_APPLY_TIMEOUT_S = 30.0
-# 悬停后等 input 挂载的窗口(秒);悬停零风险但也别干等太久
-_COVER_HOVER_TIMEOUT_S = 4.0
 # 失败取证里封面区 outerHTML 的截断长度
 _COVER_HTML_DUMP_CHARS = 2000
+# 两个语境的页面名与"封面区不在"时的语境提示。键就是 ``apply_cover_change(context=...)``
+# 的合法取值,拼错即 KeyError —— **不设默认回落**:悄悄退回"更新页"的文案会把发布路径的
+# 失败伪装成编辑路径的失败,而这两条路径的处置完全不同。
+_COVER_CONTEXTS = {
+    "update": ("更新页", "这篇多半不是视频笔记,或平台改版了"),
+    "publish": ("发布页", "本步只在视频任务上跑,「不是视频笔记」这条解释不适用;"
+                          "剩下的可能是平台改版,也可能是这一刻封面区还没渲染出来"),
+}
 
 
 def _cover_probe(page, *, with_html: bool = False) -> Dict[str, Any]:
@@ -3817,7 +4041,7 @@ def _cover_probe(page, *, with_html: bool = False) -> Dict[str, Any]:
         except Exception:  # noqa: BLE001
             html = ""
         evidence["cover_section_html"] = (html or "")[:_COVER_HTML_DUMP_CHARS]
-    for key, selector in (("file_inputs_in_cover", _COVER_INPUT_CANDIDATES[1]),
+    for key, selector in (("file_inputs_in_cover", _COVER_FILE_INPUT_IN_SECTION),
                           ("imgs_in_cover", ".publish-page-content-cover img"),
                           # 区内 0 而页面级 >0 = 上传控件挂在 body 级 portal 里
                           ("file_inputs_in_page", "input[type='file']"),
@@ -3827,91 +4051,6 @@ def _cover_probe(page, *, with_html: bool = False) -> Dict[str, Any]:
         except Exception:  # noqa: BLE001
             evidence[key] = 0
     return evidence
-
-
-def _cover_entry_is_safe(element) -> bool:
-    """上传位候选的红线过滤:文案沾到推荐封面/PK封面/区标题的一律否掉。
-
-    这条同时兼作**范围闸** —— 命中整个封面区的宽泛选择器(拿到的元素文案会把红线词
-    一起带上)会在这里被否掉,不至于点到区标题上。
-    """
-    try:
-        text = _norm(element.inner_text())
-    except Exception:  # noqa: BLE001 — 读不到文案就不敢用
-        return False
-    return all(kw not in text for kw in _COVER_FORBIDDEN)
-
-
-def _find_cover_entry(page):
-    """在封面区**内**找本地上传位 → ``(element, 说明)``;找不到返回 ``(None, "")``。
-
-    三层递进,每层都过 :func:`_cover_entry_is_safe`:class 选择器 → 文案 → 尺寸 tile。
-    绝不全页找 ``[class*='cover']``(会咬到页面底部的 activity-cover 横幅)。
-    """
-    element, selector = _first_match(page, _COVER_ENTRY_CANDIDATES)
-    if element is not None and _cover_entry_is_safe(element):
-        return element, f"class 候选 {selector}"
-
-    try:
-        section = page.query_selector(_COVER_SECTION)
-        tiles = section.query_selector_all("div, button, a, label") if section else []
-    except Exception:  # noqa: BLE001
-        tiles = []
-
-    for tile in tiles:
-        try:
-            text = _norm(tile.inner_text())
-        except Exception:  # noqa: BLE001
-            continue
-        # 红线过滤在这里同时兼作范围闸:包住整个封面区的外层容器会把红线词一起带上,
-        # 于是自动出局,不至于把上传位定位到区标题/推荐图的公共祖先上。
-        if (any(kw in text for kw in _COVER_ENTRY_TEXTS)
-                and all(kw not in text for kw in _COVER_FORBIDDEN)):
-            return tile, f"文案候选「{text[:20]}」"
-
-    # 最后一层:区内尺寸对得上的方块,且**不含 img**(含 img 的是那 3 张推荐帧)
-    for tile in tiles:
-        if not _cover_entry_is_safe(tile):
-            continue
-        try:
-            if tile.query_selector("img") is not None:
-                continue
-            box = tile.bounding_box() or {}
-        except Exception:  # noqa: BLE001
-            continue
-        w, h = box.get("width", 0), box.get("height", 0)
-        if _COVER_TILE_W[0] <= w <= _COVER_TILE_W[1] and _COVER_TILE_H[0] <= h <= _COVER_TILE_H[1]:
-            return tile, f"尺寸 tile 候选({w:.0f}×{h:.0f})"
-    return None, ""
-
-
-def _poll_cover_input(page, timeout_s: float):
-    """在窗口内轮询封面区的 file input(懒挂载:触发之后才出现)。"""
-    deadline = time.monotonic() + timeout_s
-    while True:
-        upload, used = _first_match(page, _COVER_INPUT_CANDIDATES)
-        if upload is not None:
-            return upload, used
-        if time.monotonic() >= deadline:
-            return None, None
-        page.wait_for_timeout(400)
-
-
-def _lone_page_image_input(page):
-    """页面级**唯一**一个图片 file input → 拿它;不唯一就宁可不猜。
-
-    上传控件挂 body 级 portal(不在封面区 DOM 里)是常见形状,能这样拿到就不用点 ——
-    点上传位有原生文件框卡死的风险。"唯一"是安全边界;即便拿错了,后面"封面区图片数
-    必须变多"的回读闸也会把它判成 error,不会静默换错图。
-    """
-    selector = "input[type='file'][accept*='image']"
-    try:
-        found = page.query_selector_all(selector)
-    except Exception:  # noqa: BLE001
-        return None, None
-    if len(found) != 1:
-        return None, None
-    return found[0], f"页面级唯一 {selector}"
 
 
 def _first_match(page, selectors):
@@ -3926,88 +4065,12 @@ def _first_match(page, selectors):
     return None, None
 
 
-def apply_video_cover(page, human: SyncHumanActions, cover_path: str) -> Dict[str, Any]:
-    """给视频笔记设自定义封面 → ``{"status": "done"|"error", ...}``。
-
-    形状已由真号截图证实是**内联**(不是弹窗,见本段顶部)。做法与视频/图片上传同源:
-    找封面区里的隐藏 ``input[type=file]`` 直接 ``set_input_files``,**绝不点上传按钮**
-    (真桌面上会弹原生 GTK 文件框卡死流程)。input 懒挂载时按"悬停 → 页面级唯一图片
-    input → 最后才点一次上传位"的顺序把它逼出来,能不点就不点。
-
-    **绝不碰**「智能推荐封面」的 3 张图与「PK封面」开关:点推荐图 = 换成平台的图而不是
-    运营给的封面,那是"看着成功其实换错图"的静默错误,比失败更难发现。
-
-    调用方(sync_client)对 error 的处理是**告警不阻断**:笔记照发,退回平台自动首帧。
-    """
-    if page.query_selector(_COVER_SECTION) is None:
-        return {"status": "error",
-                "reason": f"cover_section_not_found: 页面上没有封面区 {_COVER_SECTION}",
-                "observed": _cover_probe(page, with_html=True)}
-
-    upload, used = _first_match(page, _COVER_INPUT_CANDIDATES)
-    entry, entry_desc = (None, "")
-    if upload is None:
-        entry, entry_desc = _find_cover_entry(page)
-        if entry is not None:
-            # 先悬停:懒挂载常挂在 hover 上,而悬停不会触发任何文件框
-            try:
-                human.hover(entry, reason=f"悬停封面区的本地上传位({entry_desc})")
-            except Exception as exc:  # noqa: BLE001 — 悬停失败不致命,继续往下试
-                logger.info(f"[note_components] 悬停封面上传位失败({exc}),继续")
-            upload, used = _poll_cover_input(page, _COVER_HOVER_TIMEOUT_S)
-    if upload is None:
-        # 上传控件可能挂在 body 级 portal 里(不在封面区 DOM 内);拿得到就不用点
-        upload, used = _lone_page_image_input(page)
-    if upload is None:
-        if entry is None:
-            return {"status": "error",
-                    "reason": "cover_upload_entry_not_found: 封面区里既没有 file input,"
-                              "也没找到本地上传位(class/文案/尺寸三层候选全未命中,"
-                              "真实结构见 observed.cover_section_html)",
-                    "observed": _cover_probe(page, with_html=True)}
-        # 走到这里才点,且**只点一次**:点上传位有弹原生 GTK 文件框卡死整条流程的前科
-        # (Playwright 拦不住,见 atomic_tasks §2.4)。日志停在这句 = 就是那个卡死。
-        logger.warning(
-            f"[note_components] 悬停没挂出 input,即将点击封面上传位({entry_desc});"
-            "若日志到此为止,即原生文件框卡死"
-        )
-        human.click(entry, reason=f"点封面区的本地上传位({entry_desc})")
-        human.wait(0.6, 1.2, context="等封面上传入口挂载")
-        upload, used = _poll_cover_input(page, _COVER_APPLY_TIMEOUT_S)
-    if upload is None:
-        return {"status": "error",
-                "reason": f"cover_file_input_not_found: 点了上传位({entry_desc})仍没等到 file input",
-                "observed": _cover_probe(page, with_html=True)}
-
-    before = _cover_probe(page)
-    try:
-        upload.set_input_files([cover_path])
-    except Exception as exc:  # noqa: BLE001 — 灌文件失败如实报,不静默
-        return {"status": "error",
-                "reason": f"cover_set_input_failed: {exc}",
-                "observed": _cover_probe(page, with_html=True)}
-    human.wait(1.0, 2.0, context="等封面预览渲染")
-
-    # 回读:封面区里的图片数变多了才算真换上(与"点了就当成功"划清界限)。
-    deadline = time.monotonic() + _COVER_APPLY_TIMEOUT_S
-    after = before
-    while time.monotonic() < deadline:
-        after = _cover_probe(page)
-        if after.get("imgs_in_cover", 0) > before.get("imgs_in_cover", 0):
-            return {"status": "done", "cover_path": cover_path,
-                    "observed": {"input_selector": used, **after}}
-        page.wait_for_timeout(500)
-    return {"status": "error",
-            "reason": "cover_preview_unchanged: 灌了封面图但封面区预览没变化"
-                      f"(图片数 {before.get('imgs_in_cover')} → {after.get('imgs_in_cover')})",
-            "observed": {"input_selector": used, **_cover_probe(page, with_html=True)}}
-
-
-# ---------------- 已发布笔记改封面(更新页「设置封面」**弹窗**链) ----------------
+# ---------------- 「设置封面」**弹窗**链(发布页 / 更新页共用) ----------------
 #
-# ⚠️ 与上面那段**发布页**的内联封面链(``apply_video_cover``)是两条不同的操作面,别合并:
-# 发布页封面区是内联的(点不出弹窗,已三轮探针钉死),而**更新页**点「修改封面」会弹出
-# 一个 ``.d-modal`` —— 下面这条链走的是更新页那个弹窗。
+# 下面这一整条链(悬停缩略图 → 点「修改封面」→ 弹窗 → 切「上传封面」tab → 灌图 → 确定 →
+# 回读)由**更新页**的真号取证钉出来,0.24.16 起**发布页也走它**(见上一段:发布页原来
+# 那条内联链 43/43 全败已删)。取证等级两边不同,别混为一谈:更新页的每一条判据都有真号
+# 实证 + 连续生产绿单;**发布页只有"同一个 SPA 同一个组件"这一条推断**,首验未做。
 #
 # 真号取证(账号2 视频笔记 6a1e76f9…,2026-08-08,data/scene_captures/edit_cover/):
 #   .publish-page-content-cover
@@ -4050,12 +4113,28 @@ _COVER_MODAL_FILE_INPUT = "input.upload-input[type='file']"
 _COVER_MODAL_CONFIRM = ".btn-confirm"
 _COVER_MODAL_CANCEL = ".cancelBtn"
 # 各段窗口(秒):都按"真页面最慢那一次"给,失败路径靠它们收敛而不是干等
-_COVER_OPERATOR_TIMEOUT_S = 4.0    # 悬停后等浮层渲染
+_COVER_OPERATOR_TIMEOUT_S = 4.0    # 悬停后等浮层渲染(单拍)
+# 「修改封面」入口从出现到矩形可量的就位窗口(0.24.12,job f3caddce):发布后紧跟补救,
+# 「智能推荐封面生成中」期间入口在、矩形量出 {};窗口内带重悬停轮询,量到即走
+_COVER_ENTRY_SETTLE_TIMEOUT_S = 30.0
 _COVER_MODAL_OPEN_TIMEOUT_S = 10.0  # 点入口后等弹窗
 _COVER_INPUT_TIMEOUT_S = 8.0       # 切 tab 后等 file input 懒挂载
 _COVER_CONFIRM_TIMEOUT_S = 30.0    # 等平台收下这张图、「确定」解禁(上传要时间)
 _COVER_MODAL_CLOSE_TIMEOUT_S = 10.0  # 点确定后等弹窗自己走
-_COVER_PREVIEW_TIMEOUT_S = 10.0    # 弹窗关掉后等封面区刷新
+# 过渡态文案:点完确定,封面区可能停在「封面上传中」(这张自定义图在传)与「智能推荐封面
+# 生成中」(平台那 3 张推荐图在生成)。**它们只参与失败归因,不当等待前置**:
+# - 「封面上传中」是我们这张图的进度:传完指纹自然变,等待的对象是指纹,不是这句文案;
+# - 「智能推荐封面生成中」是平台自家组件的进度,与我们的上传互不相干。job eb2602e7
+#   (2026-08-19,咪问首发)它空转超过整个 90s 窗口,而我们的图早已被「确定」收下 ——
+#   旧写法把它当必须收敛的前置,整单误判 cover_still_uploading 且**未提交**,编辑器里
+#   换好的封面随页面关闭丢弃。拿别人的进度条当自己的完成态,两把尺子的老病。
+# 判据用整句「智能推荐封面生成中」而不是区标题「智能推荐封面」:后者一直在,拿它参与
+# 归因会把每一单都带进歧途。
+_COVER_TRANSIENT_TEXTS = ("封面上传中", "智能推荐封面生成中")
+# 等「封面区真变了」的总窗口(含平台收图/转码这张图的时间)。比其余各段窗口大一个量级
+# 是有意的:job e21f68e3(2026-08-14)实测过渡 25s+ 才收敛;真实上界没取证到,按"最慢
+# 那一次"给足余量。指纹一变立即返回,这个上限只有失败单才会用满。
+_COVER_SETTLE_TIMEOUT_S = 90.0
 # 封面区当前态:``no_cover``(还是平台首帧吗)+ ``fingerprint``(缩略图背景图 URL)。
 # 判"换成了没有"用这两条的**任一变化**:noCover 只反映服务端态,提交前平台会不会当场
 # 摘掉它没取证过,所以再加一条纯前端就能看见的背景图指纹兜底。
@@ -4095,13 +4174,54 @@ def _read_cover_state(page) -> Optional[Dict[str, Any]]:
     return state if isinstance(state, dict) else None
 
 
-def _cover_changed(before: Dict[str, Any], after: Optional[Dict[str, Any]]) -> bool:
+def _cover_fingerprint_changed(before: Dict[str, Any], after: Dict[str, Any], *,
+                               require_baseline: bool = False) -> bool:
+    """缩略图指纹变了吗。
+
+    ``require_baseline=True``(发布语境):**空串基线一律不算变化**。空串不是"一张已知的
+    旧图",是"这一刻还没有图" —— 而发布页上给它填上第一张图的是**平台自己的首帧/推荐封面
+    生成器**,一个在我们编辑期间仍在跑的第三方异步写手。把 `'' → 平台首帧URL` 读成"我们的
+    封面换上了",产出的正是这次整改要消灭的东西:白封面 + 全绿回执。有基线才比得了,
+    没基线就交给 noCover 那一轴,两轴都给不出结论时由调用方按 fail-safe 弃发。
+    """
+    fp_before = before.get("fingerprint")
+    fp_after = after.get("fingerprint")
+    if require_baseline and not fp_before:
+        return False
+    return bool(fp_after) and fp_after != fp_before
+
+
+def _await_publish_cover_baseline(page):
+    """发布语境:窗口内轮询封面区现状,等到「平台首帧态」(``no_cover=True``)即返回。
+
+    **为什么不能一枪定生死**(0.24.12 入口就位轮询的同一条原则,这次覆盖到现状读):
+    step6.4 跑在视频刚转码完的那一刻,封面区、``.operator`` 浮层、noCover class 三样都可能
+    还没挂上。一次读不到就判"结构不对"弃发,而三次退避重试**每次都撞同一个确定性时点**
+    —— 那不是概率事件,是系统性 100% 全败,还要每篇烧 4 轮真号会话。时序问题必须先当
+    时序问题处置。
+
+    窗口用满仍不是首帧态就返回**最后一次观测**(可能是 ``None``),由调用方按原来那套分类
+    报错 —— 那时"读不出/判据矛盾"才真的是结构结论,而不是没等够。
+    """
+    deadline = time.monotonic() + _COVER_ENTRY_SETTLE_TIMEOUT_S
+    state = _read_cover_state(page)
+    while not (isinstance(state, dict) and state.get("no_cover")):
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(1000)
+        state = _read_cover_state(page)
+    return state
+
+
+def _cover_changed(before: Dict[str, Any], after: Optional[Dict[str, Any]], *,
+                   require_baseline_fingerprint: bool = False) -> bool:
     """封面区真变了吗:``noCover`` 消失 或 缩略图指纹变了(任一即算)。"""
     if not isinstance(after, dict):
         return False
     if before.get("no_cover") and not after.get("no_cover"):
         return True
-    return bool(after.get("fingerprint")) and after.get("fingerprint") != before.get("fingerprint")
+    return _cover_fingerprint_changed(
+        before, after, require_baseline=require_baseline_fingerprint)
 
 
 # 提交后回读专用:与 ``_COVER_STATE_JS`` 的关键差别是 **.operator 缺失也照读指纹**。
@@ -4162,6 +4282,20 @@ def _cover_verified(
     if nc_before is True and nc_after is False:
         return True
     return False
+
+
+def _cover_transient_marks(page) -> List[str]:
+    """封面区里当前还在的过渡态文案(见 ``_COVER_TRANSIENT_TEXTS``);收敛了返回 ``[]``。
+
+    读不到封面区文案时同样返回 ``[]`` —— 这一步只在**正面看见**过渡文案时才拦人,读不到
+    就交回原来的回读判据处置,不额外制造一条卡死路径。
+    """
+    try:
+        section = page.query_selector(_COVER_SECTION)
+        text = _norm(section.inner_text()) if section is not None else ""
+    except Exception:  # noqa: BLE001 — 读不到就是没看见过渡态
+        return []
+    return [mark for mark in _COVER_TRANSIENT_TEXTS if mark in text]
 
 
 def _find_cover_modal(page):
@@ -4234,23 +4368,47 @@ def _cover_error(page, human, reason: str, *, close_modal: bool = True,
     return {"status": "error", "reason": reason, "observed": observed}
 
 
-def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[str, Any]:
-    """在**更新页**给一篇已发布笔记换自定义封面 → ``{"status": "done"|"skipped"|"error"}``。
+def apply_cover_change(page, human: SyncHumanActions, cover_path: str,
+                       *, context: str = "update") -> Dict[str, Any]:
+    """走「设置封面」弹窗链给这条笔记换自定义封面 → ``{"status": "done"|"skipped"|"error"}``。
 
-    链路(每一步都由真号取证钉过,见本段顶部):悬停缩略图唤出浮层 → 按矩形中心点
+    链路(每一步都由更新页真号取证钉过,见本段顶部):悬停缩略图唤出浮层 → 按矩形中心点
     「修改封面」→ 弹窗里**先切「上传封面」tab** → 往 ``input.upload-input`` 灌文件 →
     等「确定」解禁 → 点确定 → 等弹窗关 → **回读封面区真变了才算成功**。
 
-    三条红线:
-    - **幂等**:``.operator`` 没有 ``noCover`` = 已经是自定义封面 → ``skipped`` 且**零点击**;
+    Args:
+        context: ``"update"``(默认,已发布笔记的更新页)或 ``"publish"``(发布页,笔记
+            还没发出去)。**链路一字不差**,只有开头那道现状判据的语义按语境分叉,以及
+            错误文案里点名的页面。取值见 ``_COVER_CONTEXTS``,写错即 KeyError。
+
+    两个语境的现状判据(``.operator`` 的 ``noCover`` = 当前用的还是平台自动首帧):
+
+    - ``update``:没有 ``noCover`` = 已经是自定义封面 → ``skipped`` 且**零点击**(幂等,
+      再换一次等于白覆盖);
+    - ``publish``:笔记还没发出去,**不可能**已有自定义封面。所以这里读出"已是自定义"
+      不是幂等命中,而是**判据在这个页面上不可信** → ``error`` 弃发。把它当 ``skipped``
+      放过去,调用方会以为封面已就位而照常发布 —— 那正是这次整改要消灭的白封面。
+
+    另两条红线(两个语境都一样):
+
     - **绝不碰**「智能推荐封面」「PK封面」「优质封面示例」「遇到问题?」,也**绝不点**
       「上传图片」按钮(原生文件框会卡死整条流程);
     - 判据是**封面区变了**,不是"点了就成功";任何一步失败都先把弹窗关掉再报。
 
-    与破坏性编辑步(标题/正文/图片)的语义不同:本步失败**不阻断**其余组件,由调用方
-    按组件语义汇总(见 ``set_note_components`` ⑤ter)。
+    调用方对失败的处置**按语境完全相反**,别照抄:更新页失败**不阻断**其余组件(原封面
+    无损,见 ``set_note_components`` ⑤ter);发布页失败**整单弃发不点发布**(见
+    ``sync_client.publish_note`` step6.4)。
     """
-    before = _read_cover_state(page)
+    page_label, section_absent_hint = _COVER_CONTEXTS[context]
+    # 发布语境的现状读带就位轮询(见 _await_publish_cover_baseline):这一步跑在视频刚转码完
+    # 的那一刻,晚挂载是**时序**问题,一枪定生死会把它判成结构问题并系统性全败。
+    if context == "publish":
+        before = _await_publish_cover_baseline(page)
+        settle_hint = (f";已在 {_COVER_ENTRY_SETTLE_TIMEOUT_S:.0f}s 窗口内反复重读,"
+                       "不是一次没读到就下的结论")
+    else:
+        before = _read_cover_state(page)
+        settle_hint = ""
     if before is None:
         try:
             section_present = page.query_selector(_COVER_SECTION) is not None
@@ -4259,18 +4417,34 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[s
         if not section_present:
             return _cover_error(
                 page, human,
-                f"cover_section_not_found: 更新页上没有封面区 {_COVER_SECTION}"
-                "(这篇多半不是视频笔记,或平台改版了),一次点击都没发",
+                f"cover_section_not_found: {page_label}上没有封面区 {_COVER_SECTION}"
+                f"({section_absent_hint}){settle_hint},一次点击都没发",
                 close_modal=False,
             )
         return _cover_error(
             page, human,
-            "cover_state_unreadable: 封面区在,但读不出当前是不是平台首帧"
-            "(.operator 的 noCover 判据取不到);改封面是覆盖性动作,判不出现状就不动手,"
-            "一次点击都没发",
+            f"cover_state_unreadable: {page_label}的封面区在,但读不出当前是不是平台首帧"
+            f"(.operator 的 noCover 判据取不到){settle_hint};设封面是覆盖性动作,"
+            "判不出现状就不动手,一次点击都没发",
             close_modal=False,
         )
     if not before.get("no_cover"):
+        if context == "publish":
+            # 发布语境:这是一篇**还没发出去**的新笔记,不可能已经有自定义封面。读出
+            # "已是自定义"只说明这条判据在这个页面上讲的不是我们以为的事 —— 已知有三种
+            # 解释与取证相容(见 reason 原文),而且**这个名单不封口**,判不出就不许乐观放行。
+            return _cover_error(
+                page, human,
+                "cover_state_unexpected_custom: 发布页读出「已是自定义封面」"
+                "(.operator 无 noCover),但这是一篇还没发出去的新笔记,不可能已有自定义封面"
+                "——已知至少三种解释与取证相容:①noCover 在发布页不是这个含义;②读到的不是"
+                "封面区那个 .operator;③平台正在生成推荐封面,这是那期间的**瞬时读数**"
+                f"(此路重试可自愈;本次已在 {_COVER_ENTRY_SETTLE_TIMEOUT_S:.0f}s 窗口内"
+                "反复重读仍是这个读数)。**名单不封口**,别拿它当穷举。判据在此语境下不可信,"
+                "不敢把「跳过」当「已设好」,一次点击都没发",
+                close_modal=False,
+                fingerprint_before=before.get("fingerprint"),
+            )
         logger.info("[note_components] 这篇已经是自定义封面(.operator 无 noCover),跳过改封面")
         return {"status": "skipped",
                 "reason": "cover_already_custom: 已经是自定义封面(不是平台自动首帧),"
@@ -4287,35 +4461,57 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[s
 
     # ② 入口按**实测矩形中心**点:它与「遇到问题?」贴得极近且有 tooltip 覆盖区,
     #    element.click() 的可点性判定会撞上去(真号两轮取证都靠坐标点才命中)
-    entry = _poll_cover(
-        page, lambda: page.query_selector(_COVER_OPERATOR_TEXT), _COVER_OPERATOR_TIMEOUT_S
-    )
-    if entry is None:
-        return _cover_error(
-            page, human,
-            f"cover_entry_not_found: 悬停缩略图后仍没找到「{_COVER_ENTRY_TEXT}」"
-            f"({_COVER_OPERATOR_TEXT});真实结构见 observed.cover_section_html",
-            close_modal=False,
+    # 入口就位有窗口期(0.24.12,job f3caddce 生产实锤):发布后紧跟补救时,「智能推荐
+    # 封面生成中」期间入口元素在、矩形却量出 {}(浮层没渲染完),一枪定生死会把时序问题
+    # 判成结构问题。窗口内带重悬停轮询:每一拍重新悬停缩略图唤浮层再找再量,量到即走;
+    # 窗口用满仍量不到才报错。文案不符/命中红线词仍**立即中止不重试**——那不是时序问题。
+    entry = None
+    box: Dict[str, Any] = {}
+    entry_deadline = time.monotonic() + _COVER_ENTRY_SETTLE_TIMEOUT_S
+    while True:
+        entry = _poll_cover(
+            page, lambda: page.query_selector(_COVER_OPERATOR_TEXT), _COVER_OPERATOR_TIMEOUT_S
         )
-    try:
-        entry_text = _norm(entry.inner_text())
-        box = entry.bounding_box() or {}
-    except Exception as exc:  # noqa: BLE001
-        return _cover_error(page, human, f"cover_entry_unreadable: {exc}", close_modal=False)
-    if _COVER_ENTRY_TEXT not in entry_text or any(k in entry_text for k in _COVER_FORBIDDEN):
-        return _cover_error(
-            page, human,
-            f"cover_entry_text_mismatch: {_COVER_OPERATOR_TEXT} 的文案是 {entry_text[:30]!r},"
-            f"不是「{_COVER_ENTRY_TEXT}」——不敢点(旁边就是「遇到问题?」与推荐封面)",
-            close_modal=False,
-        )
-    if not (box.get("width") and box.get("height")):
-        return _cover_error(
-            page, human,
-            f"cover_entry_rect_unmeasurable: 「{_COVER_ENTRY_TEXT}」量不到矩形({box}),"
-            "按坐标点是躲开 tooltip 覆盖区的唯一办法,量不到就不点",
-            close_modal=False,
-        )
+        if entry is not None:
+            try:
+                entry_text = _norm(entry.inner_text())
+                box = entry.bounding_box() or {}
+            except Exception as exc:  # noqa: BLE001
+                return _cover_error(page, human, f"cover_entry_unreadable: {exc}",
+                                    close_modal=False)
+            if _COVER_ENTRY_TEXT not in entry_text or any(
+                    k in entry_text for k in _COVER_FORBIDDEN):
+                return _cover_error(
+                    page, human,
+                    f"cover_entry_text_mismatch: {_COVER_OPERATOR_TEXT} 的文案是 "
+                    f"{entry_text[:30]!r},不是「{_COVER_ENTRY_TEXT}」——不敢点"
+                    "(旁边就是「遇到问题?」与推荐封面)",
+                    close_modal=False,
+                )
+            if box.get("width") and box.get("height"):
+                break
+        if time.monotonic() >= entry_deadline:
+            if entry is None:
+                return _cover_error(
+                    page, human,
+                    f"cover_entry_not_found: 悬停缩略图后仍没找到「{_COVER_ENTRY_TEXT}」"
+                    f"({_COVER_OPERATOR_TEXT});真实结构见 observed.cover_section_html",
+                    close_modal=False,
+                )
+            return _cover_error(
+                page, human,
+                f"cover_entry_rect_unmeasurable: 「{_COVER_ENTRY_TEXT}」在 "
+                f"{_COVER_ENTRY_SETTLE_TIMEOUT_S:.0f}s 内始终量不到矩形({box}),"
+                "按坐标点是躲开 tooltip 覆盖区的唯一办法,量不到就不点;"
+                "多与「智能推荐封面生成中」的就位窗口相关,稍后原样重试一次,仍此码再排查",
+                close_modal=False,
+            )
+        if thumb is not None:
+            try:
+                human.hover(thumb, reason="重悬停封面缩略图(等「修改封面」矩形就位)")
+            except Exception:  # noqa: BLE001 — 悬停失败不致命,下一拍再试
+                pass
+        page.wait_for_timeout(1200)
     center = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
     human.click(
         entry, random_offset=False,
@@ -4368,6 +4564,41 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[s
             f"{_COVER_CONFIRM_TIMEOUT_S}s 内一直是禁用态(平台没接受这张图);"
             "**绝不硬点禁用按钮**",
         )
+    # ⑥bis 发布语境:点确定**之前**把比对基线重读一次 —— P0 假 done 的修法。
+    # 函数开头那次读发生在悬停/点入口/开弹窗/切 tab/灌图**之前**,离这一刻隔着分钟级的
+    # 时间;而发布页上填第一张封面图的是**平台自己的首帧/推荐封面生成器**,它在我们编辑
+    # 期间一直在跑。拿分钟前的基线去比,平台自己写进去的首帧会被读成"我们的封面换上了"。
+    # 压到秒级不能消灭这个窗口(平台的写手不受我们控制),但把它压到"点确定到收敛"这一段
+    # ——那正是我们自己那张图落地的区间。
+    # 用 _read_cover_verify_state 而不是 _read_cover_state:此刻弹窗刚要关、鼠标在弹窗上,
+    # 悬停浮层 .operator 可能不在,而那条判据会因此整条返回 None。这里要的是**指纹基线**,
+    # verify 版正是为"浮层不在也照读指纹"写的;noCover 读不到时它给 None,于是 noCover
+    # 那一轴自动失效(绝不拿函数开头那个分钟前的旧值顶上——那是同一个坑换一根轴)。
+    settle_before = before
+    strict_baseline = False
+    if context == "publish":
+        fresh = _read_cover_verify_state(page)
+        if fresh is None:
+            return _cover_error(
+                page, human,
+                "cover_state_unreadable: 点「确定」前重读比对基线时整个封面区读不到"
+                f"({_COVER_SECTION} 不在);此刻没有可信基线,点下去也判不出封面到底换没换,"
+                "所以**不点确定**(图已灌进弹窗但没提交,弹窗已关掉)",
+                fingerprint_before=before.get("fingerprint"),
+            )
+        settle_before = fresh
+        strict_baseline = True
+        logger.info(
+            f"[note_components] 发布语境重读比对基线:指纹 "
+            f"{str(before.get('fingerprint'))[:40]!r} → {str(fresh.get('fingerprint'))[:40]!r}"
+            f",noCover {before.get('no_cover')} → {fresh.get('no_cover')}"
+        )
+    # 发布语境把两个基线都交出去:分钟前那个(函数开头读的)与秒前那个(判据真用的)。
+    # 只报一个的话,首验时分不清"平台在我们编辑期间写了首帧"还是"我们的图没上去"。
+    settle_extra = ({"fingerprint_settle_baseline": settle_before.get("fingerprint"),
+                     "no_cover_settle_baseline": settle_before.get("no_cover")}
+                    if context == "publish" else {})
+
     human.click(confirm, reason="点「设置封面」弹窗的确定")
     human.wait(0.8, 1.5, context="等弹窗关闭")
 
@@ -4383,26 +4614,76 @@ def apply_cover_change(page, human: SyncHumanActions, cover_path: str) -> Dict[s
             "已强行点取消关掉(留着它会盖住发布按钮)",
         )
 
-    # ⑧ 回读:封面区真变了才算成功(与"点了就当成功"划清界限)
+    # ⑦bis+⑧ 合并回读:等的是**结果**(封面区指纹变 / noCover 消失),不是过渡文案消失。
+    # 见 _COVER_TRANSIENT_TEXTS 上方的取证:「智能推荐封面生成中」是平台自家组件的进度条,
+    # 可以比整个窗口活得都久;拿它当前置,成功单会被误判 cover_still_uploading 且不提交
+    # (job eb2602e7)。过渡文案只在窗口用满仍没变时参与**归因**,不参与成败。
+    marks = _cover_transient_marks(page)
+    if marks:
+        logger.info(f"[note_components] 封面区还有过渡文案 {marks},在收敛窗口内等指纹变化")
+
     def _changed_state():
         state = _read_cover_state(page)
-        return state if _cover_changed(before, state) else None
+        if state is None or not _cover_changed(
+                settle_before, state, require_baseline_fingerprint=strict_baseline):
+            return None
+        # 与 _cover_changed 走**同一个**指纹判据函数:两处各写一遍迟早漂,而漂了之后
+        # 「封面上传中」那道闸会挂在一个与成败判据不一致的信号上。
+        fp_changed = _cover_fingerprint_changed(
+            settle_before, state, require_baseline=strict_baseline)
+        # 「封面上传中」在场时只认指纹变化。noCover 是**服务端态辅助信号**,平台会不会在
+        # 收图瞬间就先摘掉它没取证过(见 _COVER_STATE_JS 上方注释);旧两段式先等过渡收敛
+        # 再评估,这个信号从未在上传途中被当过完成态 —— 合并轮询不能让它变成上传途中最快
+        # 触发的成功路径,否则上传在服务端失败的单会被静默判成 done(比假阴性更贵:
+        # 成功单永远不会被重试)。
+        if not fp_changed and "封面上传中" in _cover_transient_marks(page):
+            return None
+        return state
 
-    after = _poll_cover(page, _changed_state, _COVER_PREVIEW_TIMEOUT_S)
+    after = _poll_cover(page, _changed_state, _COVER_SETTLE_TIMEOUT_S)
     if after is None:
+        marks = _cover_transient_marks(page)
+        final = _read_cover_state(page)
+        if "封面上传中" in marks:
+            return _cover_error(
+                page, human,
+                f"cover_still_uploading: 「封面上传中」{_COVER_SETTLE_TIMEOUT_S:.0f}s 后仍在、"
+                "封面区指纹也没变。图可能已被平台收下、也可能这次上传已卡死 —— 两种都与"
+                "取证相容;可原样重试**一次**,重试后仍此态就停手排查,别无界重跑"
+                "(每次重跑都是一次真号会话)",
+                close_modal=False,
+                fingerprint_before=before.get("fingerprint"),
+                **settle_extra,
+            )
+        if final is None:
+            # 「读不出」不写成「没变」:整窗判不出现状时,正面承认不知道 ——
+            # 把缺席当证据,回执就会指挥调用方按一个从未观测到的事实做决策
+            return _cover_error(
+                page, human,
+                "cover_state_unreadable_after_confirm: 点了确定、弹窗已关,但收敛窗口内"
+                "封面区现状一直读不出(.operator 判据取不到);换没换成**不知道**,"
+                "不是「没变」—— 按不可确认处置,不要按失败话术去无脑重试",
+                close_modal=False,
+                fingerprint_before=before.get("fingerprint"),
+                **settle_extra,
+            )
         return _cover_error(
             page, human,
             "cover_preview_unchanged: 弹窗关了但封面区没变"
-            f"(noCover 还在且缩略图指纹没动,原值 {before.get('fingerprint', '')[:60]!r});"
-            "**不当成功**",
+            f"(noCover 还在且缩略图指纹没动,比对基线 "
+            f"{str(settle_before.get('fingerprint') or '')[:60]!r}"
+            + (f";当场过渡文案 {marks}" if marks else "")
+            + ");**不当成功**",
             close_modal=False,
             fingerprint_before=before.get("fingerprint"),
+            **settle_extra,
         )
     logger.info("[note_components] 封面已在编辑器内换上(待提交生效)")
     return {"status": "done", "cover_path": cover_path,
             "no_cover_before": before.get("no_cover"),
             "fingerprint_before": before.get("fingerprint"),
-            "fingerprint_after": after.get("fingerprint")}
+            "fingerprint_after": after.get("fingerprint"),
+            **settle_extra}
 
 
 def _find_upload_tab(modal):

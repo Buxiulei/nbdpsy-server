@@ -4,6 +4,7 @@
 以及 Alembic autogenerate(env.py 导入本包)据此感知全部表结构。
 """
 
+from app.models.ai_usage_log import AiUsageLog
 from app.models.audience_event import AudienceEvent
 from app.models.audience_self_userid import AudienceSelfUserid
 from app.models.audience_sync_state import AudienceSyncState
@@ -46,6 +47,7 @@ __all__ = [
     "PsychGlossary",
     "StyleProfile",
     "StyleProfileVersion",
+    "AiUsageLog",
     "AudienceEvent",
     "AudienceSelfUserid",
     "AudienceSyncState",

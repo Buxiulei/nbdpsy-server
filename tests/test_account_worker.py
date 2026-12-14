@@ -120,12 +120,18 @@ def _get_job(engine, job_id: int) -> PublishJob:
         return session.get(PublishJob, job_id)
 
 
-def _patch_publish_once(monkeypatch, result_or_exc, calls=None):
-    """monkeypatch 拟人层入口:记录调用并返回固定结果 / 抛异常。"""
+def _patch_publish_once(monkeypatch, result_or_exc, calls=None, kwargs_sink=None):
+    """monkeypatch 拟人层入口:记录调用并返回固定结果 / 抛异常。
+
+    形参**逐个显式列出**(不用 \\*\\*kwargs):worker 少传一个参数时这里当场 TypeError,
+    而 \\*\\*kwargs 会把"参数悄悄没传过去"吞掉 —— 那正是这层桩要守的东西。
+    ``kwargs_sink`` 收关键字实参原文,给"这个字段到底有没有传下去"类断言用。
+    """
 
     def fake_publish_once(
         account_id, cookies, title, content, image_paths, topics, components=None,
         job_tag=None, video_path=None, cover_path=None, audio_path=None, podcast_collection=None,
+        mentions=None,
     ):
         # job_tag 是发布任务 id,只用于给失败现场截图打标(见 publish_artifacts_rest);
         # 记进 calls 让"确实按 job 打了标"这条能被断言,而不是悄悄没传。
@@ -133,6 +139,8 @@ def _patch_publish_once(monkeypatch, result_or_exc, calls=None):
             calls.append(
                 (account_id, cookies, title, content, image_paths, topics, job_tag)
             )
+        if kwargs_sink is not None:
+            kwargs_sink.append({"mentions": mentions})
         if isinstance(result_or_exc, Exception):
             raise result_or_exc
         return result_or_exc
@@ -188,6 +196,31 @@ def test_publish_success_terminal(wdb, monkeypatch):
     # job_tag 必须是这条任务的 id:截图靠它打前缀,不传就等于失败现场又取不回来了
     # (GET /api/publish-jobs/{id}/artifacts 会永远返回空,而且是**静默**的)
     assert job_tag == str(job_id)
+
+
+def test_publish_passes_mentions_from_job_and_null_means_no_mention(wdb, monkeypatch):
+    """``mentions_json`` 照原样传给拟人层;NULL(本功能上线前建的老任务)= 不 @。
+
+    NULL 不能被兜底成默认三薯:那些任务建的时候调用方压根没有这个选项,替它们补上等于
+    偷改已排队任务的内容。默认值只在 REST 建 job 那一刻注入一次,worker 这层不兜第二次。
+    """
+    db_path, engine = wdb
+    # 两条任务分属两个账号:同号连发会被冷却闸顺延,第二条根本跑不到拟人层
+    acc_a = _make_account(engine, "acc-a")
+    acc_b = _make_account(engine, "acc-b")
+    with_mentions = _make_job(engine, acc_a, mentions_json='["人文薯", "心理薯"]')
+    legacy = _make_job(engine, acc_b)  # mentions_json 留 NULL
+    sink = []
+    _patch_publish_once(
+        monkeypatch, PublishResult(success=True, note_id="n", note_url="u"),
+        kwargs_sink=sink,
+    )
+
+    aw.run_publish_job(db_path, acc_a, with_mentions)
+    aw.run_publish_job(db_path, acc_b, legacy)
+
+    assert sink[0]["mentions"] == ["人文薯", "心理薯"]
+    assert sink[1]["mentions"] == []
 
 
 def test_publish_failure_schedules_retry(wdb, monkeypatch):
@@ -247,6 +280,25 @@ def test_publish_account_restricted_fails_immediately(wdb, monkeypatch):
     assert job.retries == 0
     assert job.next_retry_at is None
     assert "账号禁发" in job.error
+
+
+def test_publish_uncertain_submission_stops_worker_retry(wdb, monkeypatch):
+    """平台可能已收稿，下一次派发也不能再次提交。"""
+    db_path, engine = wdb
+    account_id = _make_account(engine)
+    job_id = _make_job(engine, account_id, retries=1)
+    result = PublishResult(success=False, error="提交后超时，请人工核对")
+    result.submission_uncertain = True
+    calls = []
+    _patch_publish_once(monkeypatch, result, calls)
+
+    aw.run_publish_job(db_path, account_id, job_id)
+    aw.run_publish_job(db_path, account_id, job_id)
+
+    job = _get_job(engine, job_id)
+    assert len(calls) == 1
+    assert job.status == "failed" and job.error == result.error
+    assert job.retries == 1 and job.next_retry_at is None and job.started_at is None
 
 
 def test_publish_retry_exhausted_to_failed(wdb, monkeypatch):

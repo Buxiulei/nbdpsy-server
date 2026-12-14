@@ -533,12 +533,101 @@ def _scroll_until_found(
     return None
 
 
+_NOTE_URL = (
+    "https://www.xiaohongshu.com/explore/{note_id}"
+    "?xsec_token={token}&xsec_source=pc_user"
+)
+
+# 平台说「这篇不存在」的两种错误码(2026-09-08 直开取证实测,13 篇里两种都出现过)
+_GONE_CODES = ("errorcode=-510000", "errorcode=-510001")
+
+# ⚠️ 与上面**语义完全不同**:这是安全验证拦截,笔记大概率好好的。
+# 2026-09-08 实据:同一篇笔记 9 分钟前直开还是正常页面(1705 字、无重定向),
+# 再开就落到这个 URL —— 变的是**我们的会话**,不是笔记。
+# 现有 login_detector.WALL_URL_MARKERS 只认 captcha/website-login,认不出它(DEBT #62)。
+_RISK_MARKS = ("error_code=300031", "/404/sec_", "verifymsg=")
+
+# 直开**网络层**失败的标记。写进 note_not_found 的 reason 里,让台账侧能把它摘出来 ——
+# ⛔ 让它计入笔记熔断票:网络抖动是我们这边的事,拿它当"这篇笔记有问题"的证据,
+# 会把无辜的篇投进熔断名单(判据见 interaction_backfill._NAV_ERROR_MARK)。
+_NAV_ERROR_KIND = "nav_error"
+
+
+def _direct_open_verdict(url: Optional[str]) -> str:
+    """直开落地 URL → ``ok`` / ``gone`` / ``risk``。
+
+    ⚠️ **risk 必须先判**:风控页的 URL 里**也带** ``/404?``,先看 404 就会把
+    「我们被拦下了」读成「笔记没了」—— 那会让一篇活笔记被误判,方向正好是最坏的那种。
+    """
+    u = (url or "").lower()
+    if any(m in u for m in _RISK_MARKS):
+        return "risk"
+    if any(c in u for c in _GONE_CODES) or "source=404" in u or "/404?" in u:
+        return "gone"
+    return "ok"
+
+
+def _try_direct_open(
+    page, human: SyncHumanActions, note_id: str, xsec_token: str
+) -> tuple[Optional[str], str]:
+    """按 note_id 直开笔记页(T312/DEBT #58)。返回 ``(命中URL或None, verdict)``。
+
+    **直开只做加速,不做判决**:除风控外的任何失败都返回 None 让调用方回落主页翻页。
+    理由:预存的 ``xsec_token`` 会过期(实测约 18 天),token 老了平台一样把你送到 404 页,
+    此时若据此判「笔记没了」,就会把一篇活得好好的笔记误杀 —— 判生死的权力留给主页翻页
+    (翻到了就证明直开的 404 是假的)。
+
+    唯一例外是 ``risk``:撞上安全验证必须**当场抛**、不许回落。回落等于换条路再撞一次墙。
+    """
+    url = _NOTE_URL.format(note_id=note_id, token=xsec_token)
+    # 导航层错误重试一次再放弃:实测 NS_ERROR_NET_HTTP3_PROTOCOL_ERROR 是**偶发**的
+    # (2026-09-08 一天撞三次,重试后都成了),而放弃的代价是回落去翻主页 ——
+    # 对位次深的老笔记那一翻本来就够不着,等于白烧一次会话。
+    # ⚠️ 只重试**导航异常**这一种:gone / risk / 互动栏没出来都不重试
+    #    (前两者重试也不会变,risk 更是多撞一次墙)。
+    for attempt in (1, 2):
+        try:
+            human.navigate(url)
+            break
+        except Exception as exc:  # noqa: BLE001 — 导航失败不是笔记的错
+            if attempt == 1:
+                logger.info(
+                    f"[matrix_interact] 直开导航失败({exc!r:.70}),重试一次"
+                )
+                continue
+            logger.info(f"[matrix_interact] 直开导航两次都失败({exc!r:.70}),回落主页翻页")
+            # 带上重试次数:台账里要能一眼看出"我们已经试过了",而不是只试了一下就放弃。
+            return None, f"{_NAV_ERROR_KIND}(重试1次)"
+
+    verdict = _direct_open_verdict(page.url)
+    if verdict == "risk":
+        raise MatrixInteractError(
+            f"risk_wall_direct: 直开撞安全验证,已停手({(page.url or '')[:160]})"
+        )
+    if verdict == "gone":
+        logger.info(
+            f"[matrix_interact] 直开落地 404(note_id={note_id});"
+            f"⚠️ 可能是 token 过期而非笔记没了,回落主页翻页复核"
+        )
+        return None, "gone"
+
+    try:
+        page.locator(_ENGAGE_READY).first.wait_for(state="visible", timeout=20000)
+    except Exception:
+        logger.info("[matrix_interact] 直开后互动栏未出现,回落主页翻页")
+        return None, "no_engage_bar"
+
+    logger.info(f"[matrix_interact] 直开命中笔记详情(免翻页): {page.url[:120]}")
+    return page.url, "ok"
+
+
 def _open_note_by_title(
     page,
     human: SyncHumanActions,
     publisher_user_id: str,
     title: str,
     note_id: Optional[str] = None,
+    xsec_token: str = "",
 ) -> str:
     """拟人导航发布者主页 → **优先按 note_id**、否则按标题匹配笔记卡 → 点进详情;返回 URL。
 
@@ -549,6 +638,18 @@ def _open_note_by_title(
 
     滚到底仍匹配不到即抛 ``MatrixInteractError``(绝不退而求其次点第一篇)。
     """
+    # ── fast-path:按 note_id 直开(T312/DEBT #58)──────────────────────────
+    # 主页翻页有能力上限:2026-09-08 实测,主页位次 ≤16 的都翻得到,≥44 的一篇都翻不到,
+    # 于是 6 篇活得好好的笔记(浏览 1602/912/552/377/304/222)被永久挡在覆盖率外。
+    # 直开不受位次影响 —— 取证时 13 篇逐篇直开全部拿到了确定结果。
+    # ⛔ 这里只换「怎么打开这篇笔记」,打开之后的浏览/点赞/收藏一步没动;
+    #    日限、单轮上限、篇间 jitter、会话闸、撞墙即停全部不碰。
+    direct_verdict = ""
+    if note_id and xsec_token:
+        hit_url, direct_verdict = _try_direct_open(page, human, note_id, xsec_token)
+        if hit_url:
+            return hit_url
+
     url = _PROFILE_URL.format(user_id=publisher_user_id)
     human.navigate(url)
     try:
@@ -568,9 +669,12 @@ def _open_note_by_title(
         )
         hit = _scroll_until_found(page, human, cards, note_id, title)
     if hit is None:
+        # 直开的判定一并带进 reason:两条路**各自独立**说找不到,才是「这篇真没了」的强证据;
+        # 只有翻页说找不到,那可能只是位次太深(这正是 T312 要治的病)。
+        via = f",直开判定={direct_verdict}" if direct_verdict else ""
         raise MatrixInteractError(
             f"note_not_found: 发布者主页未找到 note_id={note_id!r} / 标题「{title}」的笔记卡"
-            f"(已滚动加载 {len(page.query_selector_all(_NOTE_CARD))} 张卡)"
+            f"(已滚动加载 {len(page.query_selector_all(_NOTE_CARD))} 张卡{via})"
         )
 
     human.scroll_to_element(hit)
@@ -816,6 +920,7 @@ def interact_with_note(
     publisher_user_id: str,
     title: str,
     note_id: Optional[str] = None,
+    xsec_token: str = "",
 ) -> Dict[str, Any]:
     """对发布者某篇笔记执行点赞 + 收藏(动作粒度汇总,互不阻断)。
 
@@ -828,6 +933,9 @@ def interact_with_note(
         title: 目标笔记标题(``note_id`` 给不出时的兜底匹配依据,匹配不到即放弃)。
         note_id: 目标笔记的平台 id,**定位优先用它**(与 ``comment_on_note`` 同款:
             主页卡片链接里带 id,比标题稳 —— 台账 title 会过期)。
+        xsec_token: 台账预存的签名 token。与 ``note_id`` 齐全时先走**直开** fast-path
+            (免受主页翻页深度限制,见 ``_try_direct_open``);给不出或直开没成就照旧翻主页,
+            行为与改造前逐字一致。
 
     Returns:
         ``{"note_url": str, "actions": {"like"/"collect": {...}}}``;两个动作**全部**
@@ -837,7 +945,9 @@ def interact_with_note(
         MatrixInteractError: 笔记定位/打开失败(此时一个动作都没做)。
     """
     human = SyncHumanActions(page)
-    note_url = _open_note_by_title(page, human, publisher_user_id, title, note_id)
+    note_url = _open_note_by_title(
+        page, human, publisher_user_id, title, note_id, xsec_token
+    )
     _browse_note(human)
 
     # 挂接口监听:只在失败时把它收到的东西写进取证,成功路径不看它一眼。

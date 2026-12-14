@@ -83,6 +83,15 @@ _UPLOAD_RENDER_TIMEOUT_S = 90.0
 _POLL_MS = 500
 # 滚进视口的拟人滚动轮次上限(同 click_publish 与 note_editing._SCROLL_TRIES,三处同为 3)
 _SCROLL_ATTEMPTS = 3
+# "按钮 ∩ 卡片"交集的边长下限(px)。实拍交集是 11x11,低于 4 说明按钮几乎没压在卡片上,
+# 此时中心点落在谁身上是掷骰子——宁可不点(见 _intersection_anchor)。
+_MIN_ANCHOR_SIDE = 4.0
+# 落点在交集矩形里的相对位置 (x, y),0=左/上 1=右/下,默认正中。
+# **留成可调是有具体待办的**:第二行删除按钮被「展开所有图片」折叠条压着,真号探针正在量
+# 那条 footer 的下边缘。若实测 bottom 落在交集内部,把 y 往下压(如 0.9)就能让落点从
+# 折叠条底下探出来,改这一个常量即可;若 bottom 盖过整个交集,那就不是落点问题,得先展开
+# 图片区——两条路都别在这里猜,等实测。
+_ANCHOR_RATIO = (0.5, 0.5)
 
 
 # ---------------- 图数清点与校验闸 ----------------
@@ -172,8 +181,10 @@ def _ordinal_sequence_total(page) -> Optional[int]:
     """判据 B:**逐容器**序号文案(各取首 token)拼成 1..N 的连续序列;是则取 N,否则 None。
 
     **2026-08-05 根因修正**(夹具 ``update_editor_images_12.json``):原实现读
-    ``.img-upload-area`` 父节点 innerText 再 split——图 >10 时平台在图片区里加
-    「展开所有图片」折叠控件,其文字混进 token 使判据 B 恒 None,酿成 remove 4 连
+    ``.img-upload-area`` 父节点 innerText 再 split——图**一换行**平台就在图片区里加
+    「展开所有图片」折叠控件(旧注释写的"图 >10"是 2560 宽下换行的表现,不是触发条件:
+    12 图在 2560 宽一行排 8 张才换行,号 7 的 1440 宽 7 张就换了),其文字混进 token
+    使判据 B 恒 None,酿成 remove 4 连
     ``image_count_unconfirmable``(job e26bfd9f/2a72adfb/8a6bcbeb)与 add 提交后回读
     误报 ``image_add_not_verified``(job 8070b471 等 3 例)两族生产故障,同一根因。
     改为逐容器读文案取首 token:控件文字不在容器里,天然免疫;首 token 同时免疫
@@ -202,8 +213,7 @@ def _ordinals(page) -> List[str]:
             text = (card.inner_text() or "").strip()
         except Exception:  # noqa: BLE001 — 单张读失败按空串计,下面的重排校验自然会红
             text = ""
-        # 取首 token:hover 显形会把卡文案变「2\n编辑」(平台事实),全文比对会误拒
-        out.append((text.split() or [""])[0])
+        out.append(_first_token(text))
     return out
 
 
@@ -356,8 +366,23 @@ def _locate_close_button(
         return {"status": "error",
                 "reason": f"close_btn_rect_unreadable: 第 {ordinal} 张图的删除按钮矩形"
                           f"为 {box!r}(未显形/尺寸 0),拒绝点击"}
-    x = box["x"] + box["width"] / 2
-    y = box["y"] + box["height"] / 2
+    # 落点取"按钮 ∩ 卡片"的交集中心,**不是按钮自己的几何中心**(理由见 _intersection_anchor)。
+    # 卡片矩形在 hover 之后重新读一遍:hover 会让容器多出「编辑」按钮,布局可能微动,
+    # 拿 _scroll_card_into_view 那一步的旧矩形算等于用过期几何(同"不持旧句柄"一个理由)。
+    try:
+        card_box = card.bounding_box()
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error",
+                "reason": f"image_card_rect_unreadable: 第 {ordinal} 张图的容器矩形在 hover "
+                          f"后读不出({exc}),算不出落点,拒绝点击"}
+    if not card_box or card_box.get("width", 0) <= 0 or card_box.get("height", 0) <= 0:
+        return {"status": "error",
+                "reason": f"image_card_rect_unreadable: 第 {ordinal} 张图的容器矩形为 "
+                          f"{card_box!r},算不出落点,拒绝点击"}
+    anchored = _intersection_anchor(box, card_box)
+    if anchored["status"] != "ok":
+        return anchored
+    x, y = anchored["point"]
 
     # ④ 落点复核:只读 JS 确认这个坐标上最上层的元素**确实是目标那张图容器内的删除控件**。
     # 同款纪律出处 note_components.click_publish(质心复核不过一律不点)。这一带周围就是
@@ -374,6 +399,51 @@ def _locate_close_button(
                           f"所属图容器文案={hit.get('card_text')!r},"
                           f"不是第 {ordinal} 张图的删除按钮,拒绝点击"}
     return {"status": "ok", "point": (x, y)}
+
+
+def _intersection_anchor(
+    inner_rect: Dict[str, Any],
+    container_rect: Dict[str, Any],
+    *,
+    min_side: float = _MIN_ANCHOR_SIDE,
+    ratio: tuple = _ANCHOR_RATIO,
+) -> Dict[str, Any]:
+    """落点 = 内元素矩形 **∩** 容器矩形 里 ``ratio`` 处的点,而不是内元素自己的几何中心。
+
+    返回 ``{"status": "ok", "point": (x, y), "rect": {...}}``,或交集空/过薄时
+    ``{"status": "error", "reason": "close_point_mismatch: ..."}``(两个矩形都进 reason,
+    不然拿到报错也没法判是谁的几何变了)。
+
+    **为什么不用几何中心**:更新页的 `.close-btn` 压在图卡**右上角**上,不是在卡内。夹具
+    ``update_editor_images_12.json`` 实测卡片 82x82、按钮 20x20 且 ``btn.x = card.x + 71``
+    / ``btn.y = card.y - 9`` —— 按钮几何中心 (card.x+81, card.y+1) 横竖**各只进卡片 1px**。
+    这 1px 余量意味着任何贴着卡片外沿的兄弟元素都能把 ``elementFromPoint`` 抢走,落点复核
+    随之拒点;交集中心则稳稳落在卡内 5.5px 处(横竖**都**内缩 4.5px,不只是纵向)。
+
+    ``ratio`` 是落点在交集里的相对位置,默认正中;它留成参数是给「第二行被折叠条压住」
+    那件事备的一手,取值与待办见 ``_ANCHOR_RATIO``。
+
+    **交集退化时绝不回落到几何中心**:交集空/过薄说明"这个按钮属于这张卡"这件事本身已经
+    不可靠(错位、半渲染、读到了别人的矩形),回落等于把奇点又请回来,而删图不可逆。
+
+    这是"A1 几何统一层"的首例落地。同族的落点计算(``note_components.click_publish`` 的
+    质心、``note_editing`` 的可见区带)将来一并收编到这一支,现在只服务删除按钮,不动它们。
+    """
+    left = max(inner_rect["x"], container_rect["x"])
+    top = max(inner_rect["y"], container_rect["y"])
+    right = min(inner_rect["x"] + inner_rect["width"],
+                container_rect["x"] + container_rect["width"])
+    bottom = min(inner_rect["y"] + inner_rect["height"],
+                 container_rect["y"] + container_rect["height"])
+    width, height = right - left, bottom - top
+    if width < min_side or height < min_side:
+        return {"status": "error",
+                "reason": f"close_point_mismatch: 内元素矩形 {inner_rect!r} 与容器矩形 "
+                          f"{container_rect!r} 的交集只有 {width:.1f}x{height:.1f}"
+                          f"(下限 {min_side}),算不出可信落点,拒绝点击"}
+    return {"status": "ok",
+            "point": (left + width * ratio[0], top + height * ratio[1]),
+            "rect": {"x": left, "y": top, "width": width, "height": height}}
 
 
 def _scroll_card_into_view(
@@ -425,7 +495,7 @@ def _scroll_card_into_view(
 def _pick_card(page, ordinal: int) -> Dict[str, Any]:
     """按序号文案唯一命中一张 ``.img-container``;零命中/多命中都 error。"""
     hits = [c for c in page.query_selector_all(_IMG_CONTAINER)
-            if _safe_text(c) == str(ordinal)]
+            if _first_token(_safe_text(c)) == str(ordinal)]
     if not hits:
         return {"status": "error",
                 "reason": f"image_ordinal_not_found: 页面上没有文案为 {ordinal!r} 的图容器"
@@ -602,8 +672,7 @@ def _verify_close_hit(hit: Dict[str, Any], ordinal: int) -> bool:
     """
     if not hit.get("on_close_btn"):
         return False
-    first_token = ((hit.get("card_text") or "").split() or [""])[0]
-    return first_token == str(ordinal)
+    return _first_token(hit.get("card_text") or "") == str(ordinal)
 
 
 def _hit_test(page, x: float, y: float) -> Optional[Dict[str, Any]]:
@@ -657,6 +726,26 @@ def _new_dialogs(before: List[str], after: List[str]) -> List[str]:
         else:
             fresh.append(text)
     return fresh
+
+
+def _first_token(text: str) -> str:
+    """卡文案的**序号 token**。三处按序号认卡(``_pick_card`` / ``_ordinals`` /
+    ``_verify_close_hit``)一律走这里,不各写各的。
+
+    hover 显形会把容器 innerText 从 '2' 变成 '2\n编辑'。**这条有生产实证**:号 1 的
+    job e93160ed(2026-08-03)删第 2 张图,reason 原文
+    ``close_point_mismatch: 落点 (1002,139) 上是 tag='path' class='' 所属图容器文案='2\n编辑'``
+    —— 落点复核走到了最后一关,``on_close_btn`` 过了、卡片也 closest 到了,挂在当时还是
+    全等的文案比对上('2\n编辑' != '2')。ea4d12d 之后这一支已免疫。
+
+    ea4d12d 只把首 token 口径补给了后两处,``_pick_card`` 漏网 —— 它的发作条件是
+    "带着上一次 hover 态再认一次卡",而定位类失败从不重试,这条路生产上一次都没走到过;
+    删除按钮落点一改准(交集锚点),点击真打出去,``_REMOVE_ATTEMPTS`` 的重试才第一次
+    走得到,漏网当场变成误报 image_ordinal_not_found。收口成一个函数,口径不可能再分叉。
+
+    首 token 仍然只认序号本身:'12 编辑' 的首 token 是 '12',不会误配 '1'。
+    """
+    return (text.split() or [""])[0]
 
 
 def _safe_text(el) -> str:

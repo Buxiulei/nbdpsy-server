@@ -36,6 +36,7 @@ from app.browser.note_components import (
 )
 from app.browser.sync_client import SyncClient
 from app.core.db import get_session
+from app.models.note_interaction import NoteInteraction
 from app.models.published_note import PublishedNote
 from app.services import browser_jobs_repo
 from app.services.cookie_check import load_account_cookies
@@ -405,14 +406,62 @@ async def default_catalog_note_id(account_id: int) -> str | None:
     调用方没指定 note_id 时用它兜底:目录查询本身与具体哪篇笔记无关(打开谁的编辑器,
     合集与活动列表都一样),但总得打开一篇。台账里 ``sync_status=pending_id`` 的行还没
     补到 note_id,天然被 ``is_not(None)`` 排除。
+
+    **必须滤掉 ``deleted_at`` 非空的行**(0.24.12,DEBT #39 预言的现行实例):号8 的
+    collections 连挂 6 次(ReadTimeout×4 + 502×2),就是选锚选中了平台侧已删的
+    「测试｜勿发」——死笔记的更新页永远 editor_not_ready,每次调用白烧一个 70-90s 的
+    浏览器会话。⚠️ 台账同步只补 id 不对账"平台上消失的行",平台侧删除可能根本没被记上
+    (那次就是),这道滤网只挡记上了的;记不上的那半修在台账侧,别指望这里。
+
+    **上面那句"记不上的那半"在 2026-09-08 应验了**:号1 / 号11 的 activities 连挂两天,
+    锚点分别选中 ``6a4ce6a9``(空标题私密篇)与 ``6a8165c0``(「测试｜今天的云」,views=0),
+    两篇 ``deleted_at`` 都是空、上面那道滤网挡不住,但平台上都打不开 ⇒ 永远 editor_not_ready。
+    ⇒ 再加三条**不依赖台账对账**的判据,优先挑"最可能真的打得开"的篇:
+      ① ``permission_code == 0`` —— 私密篇的更新页行为未验证,别拿它当落脚点;
+      ② ``views > 0`` —— 有真人到达过 = 平台上真的可见(与笔记熔断第二判据同源:
+         views 是**直接观测**,不需要估算);
+      ③ 排除**当前处于 error 态**的篇 —— 有号在它身上失败过就别再拿它开页。
+    三条都是**排序偏好不是硬过滤**:全都不满足时仍回退到原判据(有 note_id + 未删),
+    否则新号/测试号会因为"一篇合格的都没有"而彻底用不了这两个端点 —— **宁可开一次
+    可能失败的页,也不能让端点凭空少一个能力**。
     """
     async with get_session() as session:
-        return await session.scalar(
-            select(PublishedNote.note_id)
+        rows = (await session.execute(
+            select(PublishedNote.note_id, PublishedNote.permission_code,
+                   PublishedNote.views, PublishedNote.platform_published_at)
             .where(
                 PublishedNote.account_id == account_id,
                 PublishedNote.note_id.is_not(None),
+                PublishedNote.deleted_at.is_(None),
+                # 平台侧已不存在的绝不当锚点:它的更新页永远 editor_not_ready ——
+                # 2026-09-08 号1/号11 的 activities 连挂两天就是这么来的
+                # (锚点分别是 6a4ce6a9 与 6a8165c0,两篇直开 URL 都被重定向到 404)。
+                PublishedNote.platform_missing_at.is_(None),
             )
             .order_by(PublishedNote.published_at.desc(), PublishedNote.id.desc())
-            .limit(1)
-        )
+        )).all()
+        if not rows:
+            return None
+        failed = set((await session.execute(
+            select(NoteInteraction.note_id).where(NoteInteraction.status == "error")
+        )).scalars().all())
+
+    def _rank(row) -> tuple:
+        note_id, perm, views, pub_at = row
+        # False 排前面。**权重顺序按证据强度排,不按直觉**(2026-09-08 实测校正):
+        #   ① 非 error 态最重要 —— 有号在它身上失败过,就是"打不开"最直接的证据;
+        #   ② views>0 次之 —— 有真人到达过 = 平台上真的存在(直接观测,不需估算);
+        #   ③ 公开与否最轻 —— 实测私密篇 `66e0fe16`(views 549)更新页照样打得开,
+        #      而公开的 `6a8165c0`(views 0)反而 editor_not_ready ⇒ **可见性不是能否
+        #      打开编辑器的判据,曝光才是**。号1 被 T210 删光公开篇后只剩 28 篇私密,
+        #      若把"私密"当硬负分,它就永远选不出一个能用的锚点。
+        # ⚠️ **`note_id in failed` 是「缺席」不是「成功」**:从没有号试过的篇恒为 False
+        #    (实测两篇互动台账都是 0 行),拿它当"能打开"的证据就是把缺席当证据。
+        #    所以它只能排在**有正向观测的判据之后**当兜底。
+        # ④ `platform_published_at` 非空 = 台账同步真的在平台列表里见过这篇并抄到了
+        #    发布时间 —— 这是"平台上确实有它"的**正向观测**,比任何缺席类判据都硬。
+        #    实测:打不开的 `6a4ce6a9` 该列为 None、views=7;打得开的 `66e0fe16`
+        #    有真实发布时间、views=549。
+        return (pub_at is None, (views or 0) <= 0, note_id in failed, perm != 0)
+
+    return sorted(rows, key=_rank)[0][0]

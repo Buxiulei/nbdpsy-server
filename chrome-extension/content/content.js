@@ -204,7 +204,7 @@
                 isLoggedIn: false,
                 hasUserAvatar: false,
                 hasMyProfileLink: false,
-                hasLoginButton: true,
+                hasLoginButton: false, // 读取失败，未确认页面上有登录按钮。
                 userId: null,
                 profileUrl: null
             };

@@ -326,3 +326,82 @@ def test_title_length_ok_never_truncates():
     long_title = "一" * 30
     assert ne.title_length_ok(long_title) is False
     assert len(long_title) == 30   # 入参没被动过
+
+
+# ---------------- split_tail_topics(尾部话题标记剥离,0.24.14 编辑内保留) ----------------
+#
+# DEBT #52:调用方拿平台现读正文当基底回写,末尾那串 ``#x[话题]#`` 逐字打进编辑器只是
+# **字面文本**不是实体。剥出来交给话题步重挂才有实体。锁三条:尾部连排的全剥、中段的
+# 一个不动、没标记时恒等。
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "body, head, names",
+    [
+        # 连写(编辑器注入形态)
+        ("今天聊聊焦虑。#心理科普[话题]##焦虑[话题]#", "今天聊聊焦虑。", ["心理科普", "焦虑"]),
+        # 半角空格分隔(台账 content_text 形态)
+        ("今天聊聊焦虑。 #心理科普[话题]# #焦虑[话题]#", "今天聊聊焦虑。", ["心理科普", "焦虑"]),
+        # 全角空格分隔
+        ("今天聊聊焦虑。　#心理科普[话题]#　#焦虑[话题]#", "今天聊聊焦虑。", ["心理科普", "焦虑"]),
+        # 换行分隔 + 尾随空白
+        ("正文\n\n#A[话题]#\n#B[话题]#  \n", "正文", ["A", "B"]),
+        # 只有一个
+        ("正文#A[话题]#", "正文", ["A"]),
+        # 没有标记 → 恒等
+        ("就是一篇普通正文,没有任何话题", "就是一篇普通正文,没有任何话题", []),
+        # 正文里有孤立 # 但不是 chip → 恒等
+        ("聊聊 #hashtag 这种写法", "聊聊 #hashtag 这种写法", []),
+        # 空串 / None
+        ("", "", []),
+        (None, "", []),
+    ],
+)
+def test_split_tail_topics(body, head, names):
+    assert ne.split_tail_topics(body) == (head, names)
+
+
+@pytest.mark.unit
+def test_split_tail_topics_leaves_mid_body_markers_alone():
+    """中段标记一个都不剥:那是作者行文里真写的,挪走就是替调用方改内容。"""
+    body = "开头 #中段A[话题]# 后面还有正文,结尾没有标记"
+    assert ne.split_tail_topics(body) == (body, [])
+
+
+@pytest.mark.unit
+def test_split_tail_topics_strips_only_the_trailing_run_not_the_mid_one():
+    """中段与尾部同时有标记 → **只剥尾部那一串**,中段原样留在正文里。"""
+    head, names = ne.split_tail_topics(
+        "前面提到 #中段[话题]# 然后继续写。#尾A[话题]##尾B[话题]#"
+    )
+    assert names == ["尾A", "尾B"]
+    assert head == "前面提到 #中段[话题]# 然后继续写。"
+    # 中段那个仍在剥完的正文里(没被顺手带走)
+    assert ne.extract_topics(head) == ["中段"]
+
+
+@pytest.mark.unit
+def test_split_tail_topics_keeps_left_to_right_order_and_duplicates():
+    """名单按原始从左到右给,重复不去重(去重保序是 normalize_topic_names 的活)。"""
+    _head, names = ne.split_tail_topics("正文 #A[话题]# #B[话题]# #A[话题]#")
+    assert names == ["A", "B", "A"]
+
+
+@pytest.mark.unit
+def test_split_tail_topics_refuses_to_empty_the_body():
+    """整篇只有话题标记 → **不剥**(剥完正文为空,而清空整篇不是本端点的意图)。
+
+    保持接线之前的行为逐字节不变:这类退化输入照旧走 ``apply_content_edit`` 那条老路。
+    """
+    body = "#A[话题]##B[话题]#"
+    assert ne.split_tail_topics(body) == (body, [])
+    assert ne.split_tail_topics("   #A[话题]#  ") == ("   #A[话题]#  ", [])
+
+
+@pytest.mark.unit
+def test_split_tail_topics_head_plus_names_never_grows_the_body():
+    """剥离只减不增:剥完的正文一定不比原文长(「编辑不许变长」这条闸不受影响)。"""
+    for body in ("正文 #A[话题]#", "正文", "正文\n#A[话题]# #B[话题]#  "):
+        head, _names = ne.split_tail_topics(body)
+        assert len(head) <= len(body)
