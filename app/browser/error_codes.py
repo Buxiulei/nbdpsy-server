@@ -362,6 +362,14 @@ ERROR_CODES: dict[str, dict[str, str]] = {
 
     # --- 话题(topics) -----------------------------------------------------------
     "topic_not_confirmed_on_readback": _e("编辑器内点选了话题,但回读平台实况没有确认生效"),
+    "topic_option_obscured": _e(
+        "找到同名话题,但点击前候选已变化或中心被遮挡,未点击",
+        note="保留候选和遮挡现场,核对原任务结果。不要据此换词或重发笔记。",
+    ),
+    "topic_link_not_created": _e(
+        "已点击话题候选,但等待后未确认编辑器新增对应的话题链接",
+        note="先核对原任务结果和笔记中的话题链接,不要重发笔记。",
+    ),
     "topic_dropdown_not_shown": _e(
         "输入 #话题 后联想浮层压根没弹,或弹了个 0 选项的空壳(外壳先挂、内容异步填)",
         "retry", "provisional",
@@ -637,6 +645,11 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     # 发射形态是 ``f"wall_{kind}: ..."``(``note_extract_comments`` / ``audience_collect``)
     # 与裸 ``error="wall"``(``note_comments_read``),两种都拼不出静态字面量,
     # 守卫的 ``_UNSCANNABLE`` 里为此族记了一笔。
+    "risk_wall_direct": _e(
+        "互动时直开笔记遇到账号安全验证,已停手",
+        "manual", "high",
+        note="先由人工处理账号验证,禁止自动重试或回落到主页翻找笔记。",
+    ),
     "wall": _e(
         "只读评论抓取途中撞上风控验证墙,已停手(已抓到的评论仍原样交出,未分型)",
         "manual", "high",
