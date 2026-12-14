@@ -254,10 +254,6 @@ class _El:
             return self._page._close_btn_el(self.position)
         return None
 
-    def set_input_files(self, paths):
-        self._page.uploaded.append((self._attrs.get("accept"), list(paths)))
-        self._page.on_upload(list(paths))
-
 
 class _Editor:
     """假更新页:图序 + 点击副作用 + 只读取证。每个"坏行为"都对应一条实测/未闭环风险。
@@ -933,7 +929,18 @@ def test_half_rendered_renumber_stops_immediately(fast_waits):
 # ---------------- 追加 ----------------
 
 
-def test_add_images_appends_to_the_tail():
+@pytest.fixture
+def image_chooser(monkeypatch):
+    def choose_files(page, human, file_input, paths):
+        assert human.page is page
+        assert file_input.get_attribute("multiple") is not None
+        page.uploaded.append((file_input.get_attribute("accept"), list(paths)))
+        page.on_upload(list(paths))
+
+    monkeypatch.setattr(nei, "choose_files", choose_files)
+
+
+def test_add_images_appends_to_the_tail(image_chooser):
     page = _Editor(count=6)
     human = _Human(page)
 
@@ -944,7 +951,56 @@ def test_add_images_appends_to_the_tail():
     assert page.uploaded == [(".jpg,.jpeg,.png,.webp", ["/tmp/a.jpg", "/tmp/b.jpg"])]
 
 
-def test_add_images_errors_when_upload_does_not_render(fast_waits):
+@pytest.mark.parametrize("picker, doc_multiple", [("batch", False), ("doc", False), ("batch", True)])
+def test_add_images_uses_only_the_visible_batch_picker(tmp_path, picker, doc_multiple):
+    from playwright.sync_api import sync_playwright
+
+    paths = [tmp_path / "a.jpg", tmp_path / "b.jpg"]
+    for path in paths:
+        path.write_bytes(b"test image")
+    with sync_playwright() as playwright, playwright.chromium.launch(headless=True) as browser:
+        page = browser.new_page(offline=True)
+        page.set_content("""
+          <div class="img-upload-area">
+            <div class="img-container">1</div>
+            <input hidden type="file" accept=".jpg,.png" id="replace">
+            <input hidden type="file" accept=".pdf,.doc" id="doc" DOC_MODE>
+            <input hidden type="file" accept=".jpg,.png" multiple id="batch">
+            <button class="add-img-icon">追加图片</button>
+          </div>
+          <script>
+            const batch = document.querySelector('#batch');
+            const area = document.querySelector('.img-upload-area');
+            window.actions = [];
+            document.querySelector('.add-img-icon').onclick = event => {
+              actions.push(event.isTrusted ? 'add' : 'wrong');
+              document.querySelector('#PICKER').showPicker();
+            };
+            batch.onchange = () => {
+              for (const file of batch.files) {
+                actions.push(file.name);
+                const card = document.createElement('div');
+                card.className = 'img-container';
+                card.textContent = area.querySelectorAll('.img-container').length + 1;
+                area.appendChild(card);
+              }
+            };
+          </script>
+        """.replace("PICKER", picker).replace("DOC_MODE", "multiple" if doc_multiple else ""))
+        human = nei.SyncHumanActions(page)
+        human.wait = lambda *args, **kwargs: None
+        result = nei.add_images(page, human, [str(path) for path in paths])
+        if picker == "batch" and not doc_multiple:
+            assert result == {"status": "done", "added": 2, "count_before": 1, "count_after": 3}
+            assert page.evaluate("window.actions") == ["add", "a.jpg", "b.jpg"]
+        else:
+            assert result["status"] == "error" and result["added"] == 0
+            assert page.evaluate("window.actions") == ([] if doc_multiple else ["add"])
+            assert page.locator("#batch").evaluate("el => el.files.length") == 0
+        assert page.locator('#doc, #replace').evaluate_all("els => els.map(el => el.files.length)") == [0, 0]
+
+
+def test_add_images_errors_when_upload_does_not_render(fast_waits, image_chooser):
     """灌进去了但没渲染 → error,不做"大概成了"。
 
     E3(灌入行为)从未在真号验证过,第一次真验证在 T7 —— 未实证的路径必须 fail-safe。
@@ -1015,7 +1071,7 @@ def test_add_images_rejects_empty_list():
 # ---------------- 返回形状(T6 按这个接线)----------------
 
 
-def test_return_shapes_match_the_contract(fast_waits):
+def test_return_shapes_match_the_contract(fast_waits, image_chooser):
     """四个入口的返回 dict 形状固定 —— T6 编排按这个读,少一个键就是接线断。"""
     assert set(nei.image_gate(_Editor(count=6), 6)) == {"status", "count"}
     assert set(nei.image_gate(_Editor(count=6), 5)) == {"status", "count", "reason"}

@@ -55,6 +55,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 
 from app.browser.sync_human_actions import SyncHumanActions
+from app.browser.visible_upload import choose_files
 
 # ── 已取证:tab ──
 PODCAST_TAB_TEXT = "发播客"
@@ -591,13 +592,9 @@ def create_collection(
 ) -> Dict[str, Any]:
     """在「发播客」tab 里新建一个播客合集 → ``{"status": "done"|"error", ...}``。
 
-    流程(全部已真号取证,除结果回读那一步):切 tab → 关引导浮层(尽力)→ 点
-    「新建播客合集」(**整页替换,不是弹窗**)→ 填名称/简介 → 封面 ``set_input_files``
+    切 tab → 关引导浮层(尽力)→ 点「新建播客合集」→ 填名称/简介 → 点击封面入口并选择文件
     → **点「封面裁剪」弹窗的「确定」**(不点这一步封面不算提交,「创建」按钮永远禁用)
     → 等「创建」按钮翻转 → 点创建 → 回读。
-
-    封面同样**绝不点上传按钮**:真桌面上会弹原生 GTK 文件框,Playwright 拦不住、
-    模态卡死整条流程(与图片/视频上传同源纪律)。
 
     每一步失败都立刻返回 ``error`` 并附 ``observed`` 当场取证 —— 这条产品线的失败
     普遍是静默的,"没报错"从来不算数。``collection_id`` 抓得到就带,抓不到给 None
@@ -647,8 +644,8 @@ def create_collection(
                 "reason": "collection_cover_input_not_found: 合集创建页没有封面 file input",
                 "observed": collection_probe(page)}
     try:
-        cover_input.set_input_files([cover_path])
-    except Exception as exc:  # noqa: BLE001 — 灌文件失败如实报,不静默
+        choose_files(page, human, cover_input, [cover_path])
+    except Exception as exc:  # noqa: BLE001 — 选择文件失败时不继续裁剪
         return {"status": "error", "reason": f"collection_cover_set_input_failed: {exc}",
                 "observed": collection_probe(page)}
 

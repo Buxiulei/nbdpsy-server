@@ -1,20 +1,4 @@
-"""同步版拟人化操作层 — 给 sync Playwright 使用。
-
-移植自旧仓 ``smart_browser/sync_human_actions.py``,核心算法原样保留:
-- 贝塞尔曲线鼠标轨迹
-- 逐字打字 + 偶尔退格修正
-- 分段变速滚动 + 偶尔回看
-- 行为档案参数
-- 犹豫/疲劳模拟
-
-唯一改动:logger 从旧仓 ``app.core.logger`` 换成本仓统一的 ``loguru``。
-
-用法:
-    from app.browser.sync_human_actions import SyncHumanActions
-    human = SyncHumanActions(page, profile="casual")
-    human.click(element, reason="点击发布按钮")
-    human.type_text(element, "标题文字")
-"""
+"""同步页面交互。点击、滚动和输入只使用鼠标、键盘并校验目标。"""
 import random
 import math
 import time
@@ -23,6 +7,8 @@ from typing import Tuple, Optional, List, Union
 from playwright.sync_api import Page, ElementHandle
 
 from loguru import logger
+
+from . import keyboard_paste
 
 
 # 行为档案参数（与 async 版一致）
@@ -85,6 +71,93 @@ def sanitize_typing_text(text: str) -> str:
     return "".join(out)
 
 
+# 只读取布局和命中状态。鼠标滚轮的作用域取决于指针所在位置。
+_HIT = """(el, [x, y]) => {
+    if (!el.isConnected || window !== window.top || !Number.isFinite(x) || !Number.isFinite(y))
+        return false;
+    for (let node = el; node; node = node.parentElement || node.getRootNode().host) {
+        const style = getComputedStyle(node);
+        if (style.visibility !== 'visible' || style.opacity === '0' || node.inert) return false;
+    }
+    // 逐级验证 shadow host，避免命中的是遮在宿主上方的其他控件。
+    for (let node = el; node; node = node.getRootNode().host) {
+        const hit = node.getRootNode().elementFromPoint(x, y);
+        if (!node.contains(hit)) return false;
+    }
+    return true;
+}"""
+
+_TARGET = """el => {
+    const hit = """ + _HIT + """;
+    const root = document.scrollingElement;
+    if (!el.isConnected || !root || window !== window.top) return {error: '目标已脱离当前页面'};
+    const panes = [];
+    for (let p = el.parentElement || el.getRootNode().host; p && p !== root;
+         p = p.parentElement || p.getRootNode().host) {
+        if (/(auto|scroll|overlay)/.test(getComputedStyle(p).overflowY) && p.scrollHeight > p.clientHeight)
+            panes.unshift(p);
+    }
+    panes.unshift(root);
+    // 依次露出外层滚动区、内层滚动区和目标。使用真实可见的交集定位指针。
+    let top = 0, bottom = innerHeight, left = 0, right = innerWidth;
+    for (const [index, pane] of panes.entries()) {
+        if (pane !== root) {
+            const r = pane.getBoundingClientRect();
+            top = Math.max(top, r.top + pane.clientTop);
+            bottom = Math.min(bottom, r.top + pane.clientTop + pane.clientHeight);
+            left = Math.max(left, r.left + pane.clientLeft);
+            right = Math.min(right, r.left + pane.clientLeft + pane.clientWidth);
+        }
+        if (top >= bottom || left >= right) return {error: '滚动区不可见'};
+        const next = panes[index + 1] || el;
+        const r = next.getBoundingClientRect();
+        const center = r.top + r.height / 2;
+        if ((center >= top && center < bottom) || (r.top <= top && r.bottom >= bottom)) continue;
+        const delta = center - (top + bottom) / 2;
+        const available = delta > 0 ? pane.scrollHeight - pane.clientHeight - pane.scrollTop : pane.scrollTop;
+        if (available < 1) continue;
+        for (const fx of [0.5, 0.2, 0.8]) {
+            for (const fy of [0.5, 0.25, 0.75]) {
+                const point = [left + (right - left) * fx, top + (bottom - top) * fy];
+                if (pane !== root && !hit(pane, point)) continue;
+                let under = pane.getRootNode().elementFromPoint(...point);
+                while (under && under !== pane && under !== root) {
+                    if (/(auto|scroll|overlay)/.test(getComputedStyle(under).overflowY)
+                        && under.scrollHeight > under.clientHeight) break;
+                    under = under.parentElement || under.getRootNode().host;
+                }
+                if (under !== pane) continue;
+                return {wheel: point, dy: Math.sign(delta) * Math.min(400, Math.abs(delta), available),
+                        position: [index, pane.scrollTop]};
+            }
+        }
+        return {error: '无法将指针定位到目标滚动区'};
+    }
+    // 文字按钮取可见中心。图标按钮有时外框无尺寸，改测可见图标本身。
+    for (const item of [el, ...el.querySelectorAll('svg, img, i, [role=img]')]) {
+        const r = item.getBoundingClientRect();
+        const l = Math.max(r.left, left), t = Math.max(r.top, top);
+        const w = Math.min(r.right, right) - l, h = Math.min(r.bottom, bottom) - t;
+        if (w <= 0 || h <= 0) continue;
+        const point = [l + w / 2, t + h / 2];
+        if (hit(el, point) && (item === el || hit(item, point))) return {point};
+    }
+    return {error: '元素不可见或被遮挡'};
+}"""
+
+_CLICK_STATE = """(el, point) => {
+    const hit = """ + _HIT + """;
+    if (!hit(el, point)) return 'blocked';
+    const disabled = ':disabled,[disabled],[aria-disabled=true i],[submit-disabled=true i],'
+        + '[submit-loading=true i],[is-publish=false i],.disabled,.is-disabled,.btn-disabled';
+    for (let node = el; node; node = node.getRootNode().host) {
+        const actual = node.getRootNode().elementFromPoint(...point);
+        if (actual?.closest(disabled)) return 'disabled';
+    }
+    return 'ready';
+}"""
+
+
 class SyncHumanActions:
     """同步版拟人化操作层
 
@@ -109,89 +182,39 @@ class SyncHumanActions:
         random_offset: bool = True,
         reason: str = "",
     ):
-        """拟人化点击（贝塞尔移动 → 悬停 → mouse.down/up）
-
-        完全模拟真人：鼠标移动 → 悬停确认 → 按下 → 释放。
-        不使用任何 element.click() / evaluate("click") 等非人类 API。
-        """
+        """在实际命中的坐标点击一次。random_offset 只为兼容现有调用保留。"""
         self._action_count += 1
-
-        if isinstance(target, tuple):
-            click_x, click_y = target
-            element = None
-        else:
-            element = target
-            # 先确保元素在视口内
-            try:
-                element.scroll_into_view_if_needed(timeout=2000)
-                time.sleep(random.uniform(0.12, 0.28))
-            except Exception:
-                pass
-
-            box = element.bounding_box()
-            if not box or box['x'] < 0 or box['y'] < 0:
-                logger.warning(f"[SyncHuman] 元素不在视口内 (box={box})，降级 scrollIntoView+click | {reason}")
-                try:
-                    self.page.evaluate("(el) => el.scrollIntoView({block: 'center'})", element)
-                    time.sleep(0.5)
-                    box = element.bounding_box()
-                except Exception:
-                    pass
-                if not box or box['x'] < 0 or box['y'] < 0:
-                    # H6 别让兜底悄悄打穿拟人承诺：先用 getBoundingClientRect 取坐标，
-                    # 走下方常规坐标点击（mouse.down/up）；仅当坐标彻底拿不到时 fail-loud
-                    # 抛异常，绝不降级合成点击（详见下方 else 分支）。
-                    rect = None
-                    try:
-                        rect = self.page.evaluate(
-                            "(el) => { const r = el.getBoundingClientRect();"
-                            " return {x: r.x, y: r.y, width: r.width, height: r.height}; }",
-                            element,
-                        )
-                    except Exception:
-                        rect = None
-                    if (
-                        rect and rect['width'] > 0 and rect['height'] > 0
-                        and rect['x'] >= 0 and rect['y'] >= 0
-                    ):
-                        box = rect  # 交回常规拟人点击路径
-                    else:
-                        # 【绝不降级合成点击】坐标彻底拿不到(detached/尺寸0/闭合shadow)时,
-                        # 过去这里静默走 element.click()(无贝塞尔/无时序的合成点击)——正是
-                        # AI托管检测盯的信号,且是全部 ElementHandle 调用点(含 self_heal 发布按钮)
-                        # 的唯一残留非拟人路径。改为 fail-loud 抛异常:交由调用方 try/except 重试
-                        # 或判失败,宁可失败也绝不发合成点击。
-                        raise RuntimeError(
-                            f"[SyncHuman] 元素坐标彻底不可得(detached/尺寸0/闭合shadow),"
-                            f"拒绝降级合成点击 | {reason}"
-                        )
-
-            if random_offset:
-                click_x = box['x'] + box['width'] * random.uniform(0.3, 0.7)
-                click_y = box['y'] + box['height'] * random.uniform(0.3, 0.7)
-            else:
-                click_x = box['x'] + box['width'] / 2
-                click_y = box['y'] + box['height'] / 2
-
-        # 概率犹豫
-        if random.random() < self.params["mistake_prob"]:
-            self._hesitate(click_x, click_y)
-
-        # 贝塞尔移动到目标位置
-        self._move_to(click_x, click_y)
-
-        # 悬停
-        time.sleep(random.uniform(*self.params["hover_delay"]))
-
-        # 点击前停顿
-        time.sleep(random.uniform(*self.params["click_pre_delay"]))
-
-        # 执行点击：mouse.down + 短延迟 + mouse.up（完全模拟真人按压释放）
-        self.page.mouse.down()
-        time.sleep(random.uniform(0.05, 0.15))  # 真人按下到释放有 50-150ms
-        self.page.mouse.up()
-
-        logger.info(f"[SyncHuman] 点击 ({click_x:.0f}, {click_y:.0f}) | {reason}")
+        fixed = isinstance(target, tuple)
+        # 坐标调用也要锁定移动前的节点，防止悬停弹出的浮层接走点击。
+        anchor = self.page.evaluate_handle(
+            "([x, y]) => Number.isFinite(x) && Number.isFinite(y) ? document.elementFromPoint(x, y) : null",
+            list(target),
+        ) if fixed else None
+        try:
+            element = anchor.as_element() if fixed else target
+            if element is None:
+                raise RuntimeError(f"点击坐标不在页面内 | {reason}")
+            for _ in range(3):
+                point = target if fixed else self.scroll_to_element(element)
+                self.page.mouse.move(*point)
+                self.last_mouse_pos = tuple(point)
+                self.page.wait_for_timeout(32)
+                state = element.evaluate(_CLICK_STATE, list(point))
+                if state == "ready":
+                    self.page.mouse.down()
+                    self.page.mouse.up()
+                    logger.info(f"点击 ({point[0]:.0f}, {point[1]:.0f}) | {reason}")
+                    return
+                if state == "disabled":
+                    self.page.wait_for_timeout(100)
+                elif fixed:
+                    break
+            if state == "disabled":
+                raise RuntimeError(f"目标处于禁用状态 | {reason}")
+            raise RuntimeError(f"点击前目标移动或被遮挡 | {reason}")
+        finally:
+            if anchor is not None:
+                anchor.dispose()
 
     def hover(
         self,
@@ -224,63 +247,30 @@ class SyncHumanActions:
         clear_first: bool = False,
         click_first: bool = True,
     ):
-        """拟人化文本输入（逐字 + 随机暂停 + 偶尔打错退格）
-
-        入口先过 ``sanitize_typing_text`` 兜底:``\\t`` 敲下去 = Tab = 焦点跳出正文框,
-        后面的字全落在别处(RCA 2026-08-17,见该函数)。上游该清的仍要清,这里只保证
-        "漏了也不会把焦点敲飞"。
-        """
+        """锁定当前编辑器，清空及整段粘贴前均核对焦点。"""
         self._action_count += 1
-
-        clean = sanitize_typing_text(text)
-        if clean != text:
-            logger.warning(
-                f"[SyncHuman] 待输入文本含控制字符,已清洗 "
-                f"({len(text)} → {len(clean)} 字符):制表符会被当 Tab 键把焦点敲出输入框"
-            )
-            text = clean
-
-        if target and click_first:
+        text = sanitize_typing_text(text)
+        if target is not None and click_first:
             self.click(target, reason="聚焦输入框")
 
-        if clear_first:
-            self.page.keyboard.press("Control+a")
-            time.sleep(random.uniform(0.1, 0.2))
-            self.page.keyboard.press("Backspace")
-            time.sleep(random.uniform(0.1, 0.3))
+        active = self.page.evaluate_handle("document.activeElement") if target is None else None
+        editor = active if active is not None else target
+        try:
+            if clear_first:
+                for key in ("ControlOrMeta+a", "Backspace"):
+                    if not editor.evaluate(keyboard_paste.EDITOR_READY):
+                        raise RuntimeError("目标未获焦或不可编辑，停止清空")
+                    self.page.keyboard.press(key)
 
-        # 思考一下再开始打字
-        time.sleep(random.uniform(*self.params["think_delay"]))
-
-        char_min, char_max = self.params["type_char_delay"]
-
-        for char in text:
-            # 偶尔打错再退格
-            # H5 仅对 ASCII 字母模拟打错：中文字符 ord±1 会插入无关生僻字，比不打错更假，故跳过
-            if (
-                char.isascii() and char.isalpha()
-                and random.random() < self.params["typo_prob"]
-                and len(text) > 3
-            ):
-                wrong = chr(ord(char) + random.choice([-1, 1]))
-                if wrong.isprintable():
-                    self.page.keyboard.type(wrong, delay=random.randint(char_min, char_max))
-                    time.sleep(random.uniform(0.1, 0.3))
-                    self.page.keyboard.press("Backspace")
-                    time.sleep(random.uniform(0.05, 0.15))
-
-            # 正常输入
-            self.page.keyboard.type(char, delay=random.randint(char_min, char_max))
-
-            # 偶尔暂停
-            if random.random() < self.params["type_pause_prob"]:
-                time.sleep(random.uniform(*self.params["type_pause_range"]))
-
-            # 标点稍慢
-            if char in ",.!?;:：，。！？\n":
-                time.sleep(random.uniform(0.02, 0.08))
-
-        logger.info(f"[SyncHuman] 输入 {len(text)} 字符")
+            if not editor.evaluate(keyboard_paste.EDITOR_READY):
+                raise RuntimeError("目标未获焦或不可编辑，停止输入")
+            if clear_first and not editor.evaluate("el => !(el.value ?? el.textContent)"):
+                raise RuntimeError("输入框未清空，停止输入")
+            if text:
+                keyboard_paste.paste_text(self.page, text)
+        finally:
+            if active is not None:
+                active.dispose()
 
     def press_key(self, key: str, *, reason: str = ""):
         """拟人化按键"""
@@ -320,12 +310,27 @@ class SyncHumanActions:
         time.sleep(random.uniform(0.2, 0.5))
 
     def scroll_to_element(self, element: ElementHandle):
-        """滚动到元素可见"""
-        try:
-            element.scroll_into_view_if_needed()
-            time.sleep(random.uniform(0.3, 0.8))
-        except Exception:
-            pass
+        """用滚轮逐层露出目标，返回可点击的视口坐标。"""
+        previous = None
+        for _ in range(64):
+            step = element.evaluate(_TARGET)
+            if "point" in step:
+                return tuple(step["point"])
+            if "error" in step:
+                raise RuntimeError(step["error"])
+            if step["position"] == previous:
+                # wheel 异步生效，补一次回读，避免在滚动边界继续发滚轮事件。
+                self.page.wait_for_timeout(100)
+                current = element.evaluate(_TARGET)
+                if current.get("position") == previous:
+                    raise RuntimeError("滚动位置无进展")
+                continue
+            previous = step["position"]
+            self.page.mouse.move(*step["wheel"])
+            self.last_mouse_pos = tuple(step["wheel"])
+            self.page.mouse.wheel(0, step["dy"])
+            self.page.wait_for_timeout(60)
+        raise RuntimeError("超出滚动步数，目标仍不可见")
 
     def navigate(self, url: str, *, wait_until: str = "domcontentloaded", timeout: int = 60000):
         """拟人化导航"""

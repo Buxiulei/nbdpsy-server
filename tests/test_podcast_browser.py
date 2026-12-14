@@ -6,12 +6,26 @@
 - 「播客合集上线啦」引导浮层压在「上传音频」按钮上。
 """
 
+import pytest
+
 import app.browser.atomic_tasks as atomic_mod
 import app.browser.podcast as podcast_mod
 from app.browser.atomic_tasks import XHSPublishAtomicTasks, go_publish_enabled
 
 
 # ---------------- 假件 ----------------
+
+
+@pytest.fixture(autouse=True)
+def mock_chooser(monkeypatch):
+    def choose(page, human, file_input, paths):
+        assert file_input.tag == "input" and file_input.attrs["type"] == "file"
+        file_input.files = paths
+        if file_input.on_chosen:
+            file_input.on_chosen()
+
+    monkeypatch.setattr(atomic_mod, "choose_files", choose)
+    monkeypatch.setattr(podcast_mod, "choose_files", choose)
 
 
 class _El:
@@ -26,15 +40,10 @@ class _El:
         self.attrs = {"class": cls, **dict(attrs or {})}
         self.children = list(children or [])
         self.files = None
+        self.on_chosen = None
 
     def inner_text(self):
         return self.text
-
-    def set_input_files(self, paths):
-        self.files = paths
-
-    def scroll_into_view_if_needed(self, **k):
-        return None
 
     def query_selector(self, selector):
         return next(iter(self.query_selector_all(selector)), None)
@@ -43,6 +52,8 @@ class _El:
         return [c for c in self.children if _matches(c, selector)]
 
     def evaluate(self, script, other=None):
+        if "el.closest(modal)" in script:
+            return other == ".audio-upload-modal" and ".mp3" in self.attrs.get("accept", "")
         return self is other
 
 
@@ -130,6 +141,9 @@ class _Page:
         return next(iter(self.query_selector_all(selector)), None)
 
     def query_selector_all(self, selector):
+        if selector.startswith(".audio-upload-modal:visible "):
+            modal = self.query_selector(".audio-upload-modal")
+            return modal.query_selector_all(selector.split(" ", 1)[1]) if modal else []
         return [e for e in self.elements if _matches(e, selector)]
 
     def evaluate(self, script, *args):
@@ -368,12 +382,11 @@ def _collection_page(*, crop_needed=True):
         page.elements = [name, desc, cover, wrapper, button]
         page.body_text = "新建播客合集 合集名称 合集简介 合集封面 创建"
 
-    def _on_set_files(paths):
-        cover.files = paths
+    def _on_set_files():
         if crop_needed and confirm not in page.elements:
             page.elements = page.elements + [confirm]
 
-    cover.set_input_files = _on_set_files
+    cover.on_chosen = _on_set_files
 
     def _confirm_crop():
         state["cropped"] = True
@@ -598,10 +611,10 @@ def _tasks(page):
     return t
 
 
-def test_step2a_sets_input_files_and_never_opens_native_dialog(monkeypatch):
-    """step2a 只点「上传音频」开弹窗,音频本身走 set_input_files(绝不点 file input)。"""
+def test_step2a_opens_modal_and_uses_audio_chooser(monkeypatch):
+    """先点「上传音频」打开弹窗，实际选文件交给可见入口的选择框。"""
     button = _El("button", "上传音频", cls="d-button custom-button bg-red upload-button")
-    audio_input = _El("input", "", cls="upload-input", attrs={"type": "file"})
+    audio_input = _El("input", "", cls="upload-input", attrs={"type": "file", "accept": ".mp3"})
     page = _Page(elements=[button, audio_input], eval_fn=_tab_eval("发播客"))
     tasks = _tasks(page)
     monkeypatch.setattr(
@@ -612,7 +625,7 @@ def test_step2a_sets_input_files_and_never_opens_native_dialog(monkeypatch):
     assert r["success"] is True
     assert audio_input.files == ["/data/ep.mp3"]
     clicked = [t for t, _ in tasks.human.clicks]
-    assert clicked == [button], "只该点那颗红按钮,file input 一次都不许点"
+    assert clicked == [button], "选择框以外只需点击一次「上传音频」"
 
 
 def test_step2a_fails_loud_when_modal_has_no_audio_input(monkeypatch):
@@ -634,13 +647,14 @@ def test_step2a_refuses_to_reuse_audio_input_as_cover(monkeypatch):
     # 唯一的 file input 同时匹配音频与封面候选(accept 里既有 mp3 也有 jpg 的畸形页面)
     shared = _El("input", "", cls="upload-input",
                  attrs={"type": "file", "accept": ".mp3,.jpg"})
-    page = _Page(elements=[button, shared], eval_fn=_tab_eval("发播客"))
+    modal = _El(cls="audio-upload-modal", children=[shared])
+    page = _Page(elements=[button, modal, shared], eval_fn=_tab_eval("发播客"))
     tasks = _tasks(page)
     monkeypatch.setattr(
         XHSPublishAtomicTasks, "_find_element_with_retry", lambda self, *a, **k: shared
     )
     r = tasks.step2a_upload_audio("/data/ep.mp3", "/data/c.png")
-    assert r["success"] is True, "封面失败不阻断"
+    assert not r["success"] and "音频封面" in r["error"]
     assert shared.files == ["/data/ep.mp3"], "音频不许被封面顶掉"
     assert r["audio_cover"]["status"] == "error"
 
@@ -898,7 +912,8 @@ def _audio_modal_page():
     cover = _El("input", "", cls="upload-input",
                 attrs={"type": "file", "accept": ".jpg,.jpeg,.png,.webp"})
     modal = _El("div", "上传音频 音频封面 取消 去发布",
-                cls="d-modal d-modal-centered creator-modal-style audio-upload-modal")
+                cls="d-modal d-modal-centered creator-modal-style audio-upload-modal",
+                children=[audio, cover])
     page = _Page(elements=[button, modal, audio, cover])
 
     def _fn(script, *a):

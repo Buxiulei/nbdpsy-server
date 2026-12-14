@@ -15,6 +15,8 @@ RCA 2026-08-17(号6 三篇 + 号7 一篇编辑单全败,与制表符数 100% 分
 "以后也不出事" —— 将来任何新调用方漏清洗,也不该把焦点敲飞。
 """
 
+from unittest.mock import Mock
+
 import pytest
 
 from app.browser import sync_human_actions as sha
@@ -69,45 +71,23 @@ def test_clean_text_is_returned_unchanged():
 # ==================== 打字层:兜底不敲 Tab ====================
 
 
-class _Keyboard:
-    def __init__(self):
-        self.typed = []
-        self.pressed = []
-
-    def type(self, text, delay=None):
-        self.typed.append(text)
-
-    def press(self, key):
-        self.pressed.append(key)
-
-
-class _Page:
-    def __init__(self):
-        self.keyboard = _Keyboard()
-
-
 @pytest.fixture
-def instant(monkeypatch):
-    """把拟人节奏的 sleep 抽成 0:测的是敲了什么,不是敲多慢。"""
-    monkeypatch.setattr(sha.time, "sleep", lambda *_a, **_kw: None)
+def focused_page(monkeypatch):
+    page = Mock()
+    page.evaluate_handle.return_value.evaluate.return_value = True
+    monkeypatch.setattr(sha.keyboard_paste, "paste_text", Mock())
+    return page
 
 
-def test_type_text_never_sends_a_tab(instant):
-    """兜底闸:上游漏清洗时,打字层也绝不把 ``\\t`` 敲下去(敲下去就是把焦点敲飞)。"""
-    page = _Page()
-    human = sha.SyncHumanActions(page)
+def test_type_text_never_sends_a_tab(focused_page):
+    sha.SyncHumanActions(focused_page).type_text(None, "上段\n\n\t\n\n下段", click_first=False)
 
-    human.type_text(None, "上段\n\n\t\n\n下段", click_first=False)
-
-    assert "\t" not in "".join(page.keyboard.typed), "制表符被当普通字符敲了"
-    assert "Tab" not in page.keyboard.pressed, "更不许按 Tab 键"
-    # 内容仍完整送达(只有那个制表符变成了空格)
-    assert "".join(page.keyboard.typed).replace(" ", "") == "上段\n\n\n\n下段"
+    sha.keyboard_paste.paste_text.assert_called_once_with(focused_page, "上段\n\n \n\n下段")
+    focused_page.keyboard.press.assert_not_called()
+    focused_page.keyboard.type.assert_not_called()
 
 
-def test_type_text_keeps_newlines(instant):
-    """兜底不许误伤换行:段落结构是正文语义的一部分。"""
-    page = _Page()
-    sha.SyncHumanActions(page).type_text(None, "一\n二", click_first=False)
+def test_type_text_keeps_newlines(focused_page):
+    sha.SyncHumanActions(focused_page).type_text(None, "一\n二", click_first=False)
 
-    assert "".join(page.keyboard.typed) == "一\n二"
+    sha.keyboard_paste.paste_text.assert_called_once_with(focused_page, "一\n二")

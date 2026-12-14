@@ -41,6 +41,7 @@ from app.browser.mention_dropdown import (
     select_mention_option,
 )
 from app.browser.self_heal import SelfHealLocator
+from app.browser.visible_upload import choose_files
 
 # ── 小红书发布硬约束常量 ──
 XHS_MAX_TITLE_DISPLAY = 20   # 标题显示长度上限(get_display_length 度量)
@@ -856,6 +857,8 @@ class XHSPublishAtomicTasks:
 
     # ==================== 步骤2: 上传图片 ====================
 
+    _UPLOAD_ERROR = ':text("上传失败"):visible, :text("转码失败"):visible, .upload-error:visible'
+
     def step2_upload_images(self, image_paths: List[str]) -> Dict[str, Any]:
         """切换至图文上传区，确认本次所有图片都在编辑器中加载成功。"""
         self.current_step = 2
@@ -884,7 +887,7 @@ class XHSPublishAtomicTasks:
                     "screenshot": self._take_screenshot("03_02_not_image_mode"),
                 }
 
-            # 原生文件对话框会阻塞有界面浏览器。切换后重新确认目标，直接交给隐藏控件。
+            # 切换后重新确认目标，只接受该控件的可见入口打开的文件选择器。
             upload = self._image_upload_input()
             if not upload or (len(image_paths) > 1 and upload.get_attribute("multiple") is None):
                 return {
@@ -892,13 +895,13 @@ class XHSPublishAtomicTasks:
                     "error": "未找到可接收本次图片的上传控件",
                     "screenshot": self._take_screenshot("03_02_no_file_input"),
                 }
-            upload.set_input_files(image_paths)
+            choose_files(self.page, self.human, upload, image_paths)
 
             # 页面还有头像、推荐图等 CDN 图片。只计算图片编辑区已解码的预览。
             for _ in range(15):
                 if not self.page.url.startswith("https://creator.xiaohongshu.com/publish/"):
                     return {"success": False, "error": "上传图片后已离开创作中心发布页"}
-                if self.page.query_selector(':text("上传失败"):visible, .upload-error:visible'):
+                if self.page.query_selector(self._UPLOAD_ERROR):
                     return {"success": False, "error": "创作中心提示图片上传失败"}
                 ready = self.page.evaluate("""expected => {
                     const cards = [...document.querySelectorAll('.img-list .img-container')];
@@ -1071,19 +1074,43 @@ class XHSPublishAtomicTasks:
         return self._image_upload_input() is not None
 
     def _click_image_text_tab(self) -> bool:
-        """多个页签副本可能重叠或移出屏幕，只点击中心点能命中的那一个。"""
-        tab = self.page.evaluate("""() => {
-            for (const el of document.querySelectorAll('.creator-tab, [role=tab], span, button, a, li')) {
-                if (el.textContent.trim() !== '上传图文') continue;
-                const r = el.getBoundingClientRect();
-                const x = r.x + r.width / 2, y = r.y + r.height / 2;
-                if (r.width && r.height && el.contains(document.elementFromPoint(x, y))) return {x, y};
-            }
-        }""")
-        if not tab:
-            return False
-        self.human.click((tab["x"], tab["y"]), reason="上传图文")
-        return True
+        """只点唯一命中的页签。需要滚轮时，滚动后重新核实唯一性和原节点。"""
+        tabs = self.page.locator(':text-is("上传图文"):visible')
+        probe = """el => {
+            const tab = el.closest('.creator-tab, [role=tab], button, a, li') || el;
+            if ((tab === el && !el.matches('.creator-tab, [role=tab], button, a, li, span'))
+                || el.closest(':disabled,.disabled,[aria-hidden=true],[aria-disabled=true],[inert]')
+                || !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return null;
+            const r = el.getBoundingClientRect();
+            const x = r.x + r.width / 2, y = r.y + r.height / 2;
+            if (x < 0 || x >= innerWidth) return null;
+            if (y < 0 || y >= innerHeight) return 'scroll';
+            const hit = document.elementFromPoint(x, y);
+            return (hit === tab || el.contains(hit)) ? [x,y] : null;
+        }"""
+        scrolled = None
+        for _ in range(2):
+            hits, outside = [], []
+            for tab in tabs.element_handles():
+                point = tab.evaluate(probe)
+                if point == "scroll":
+                    outside.append(tab)
+                elif point:
+                    hits.append((tab, point))
+            if len(hits) == 1:
+                tab, point = hits[0]
+                if scrolled and not tab.evaluate("(el, old) => el === old", scrolled):
+                    return False
+                self.human.click(tuple(point), reason="上传图文")
+                return True
+            if hits or scrolled or len(outside) != 1:
+                return False
+            scrolled = outside[0]
+            try:
+                self.human.scroll_to_element(scrolled)
+            except RuntimeError:
+                return False
+        return False
 
     def _ensure_image_mode(self, tries: int = 4) -> bool:
         """等待异步切换完成，不通过重载 URL 离开正在编辑的笔记。"""
@@ -1137,25 +1164,14 @@ class XHSPublishAtomicTasks:
     # - 没有「继续编辑」那一步(视频传完直接就在编辑器里),故无 step4v。
     # 往后的 step5/6/组件/原创声明/step7 与图文共用同一套。
 
-    # 视频上传 input:平台 accept 给的是**扩展名列表**(.mp4,.mov,...),
-    # 所以 `input[type='file'][accept*='video']` 一个都匹配不到 —— 只能按 class 收口,
-    # 再退回裸 file input(默认落地页实测只有这一个)。
+    # 图文和视频上传控件可同时留在页面上，按视频扩展名或 MIME 识别。
     _VIDEO_FILE_INPUT_SELECTORS = [
-        "input[type='file'].upload-input",
         "input[type='file'][accept*='.mp4']",
-        "input[type='file']",
+        "input[type='file'][accept*='video/']",
     ]
 
     def step2v_upload_video(self, video_path: str) -> Dict[str, Any]:
-        """步骤2v: 上传视频文件(``set_input_files`` 直传,**不点上传按钮**)。
-
-        不点按钮与图文同源(见 step2_upload_images):真桌面上点「上传视频」会弹原生
-        GTK 文件框,Playwright 拦不住、模态卡死整条流程。这里也不切 tab —— 发布页默认
-        就是「上传视频」。
-
-        只负责把文件灌进去;传没传完、转码好没好一律交 step3v 判(这里立刻回读会永远
-        读到"上传中",判据放在一处才不会两处漂移)。
-        """
+        """从默认视频页点击上传，文件选择器确认后由 step3v 继续核对上传和转码。"""
         self.current_step = 2
         logger.info("=" * 60)
         logger.info(f"步骤2v: 上传视频 {video_path}")
@@ -1174,8 +1190,15 @@ class XHSPublishAtomicTasks:
                     "error": "未找到视频上传 input 元素",
                     "screenshot": self._take_screenshot("03_no_video_file_input"),
                 }
-            upload_input.set_input_files([video_path])
-            logger.info("✓ set_input_files 已灌入视频,交 step3v 等上传+转码")
+            accept = (upload_input.get_attribute("accept") or "").lower()
+            if ".mp4" not in accept and "video/" not in accept:
+                return {"success": False, "error": "无法确认视频上传 input，已停止上传"}
+            choose_files(self.page, self.human, upload_input, [video_path])
+            if self.page.query_selector(self._UPLOAD_ERROR):
+                return {"success": False, "error": "创作中心提示视频上传失败或转码失败",
+                        "observed": self._video_upload_probe(),
+                        "screenshot": self._take_screenshot("04_video_upload_failed")}
+            logger.info("✓ 已选择视频，交 step3v 等上传和转码")
             return {"success": True, "video_path": video_path}
         except Exception as e:
             logger.error(f"上传视频失败: {e}")
@@ -1256,6 +1279,9 @@ class XHSPublishAtomicTasks:
         started = time.monotonic()
         while time.monotonic() < deadline:
             probe = self._video_upload_probe()
+            if self.page.query_selector(self._UPLOAD_ERROR):
+                return {"success": False, "error": "创作中心提示视频上传失败或转码失败",
+                        "observed": probe, "screenshot": self._take_screenshot("05_video_failed")}
             state = classify_video_upload_state(
                 probe.get("cover_text", ""),
                 probe.get("page_text", ""),
@@ -1318,23 +1344,18 @@ class XHSPublishAtomicTasks:
     # 这两步仍写成 **fail-loud**:定位不到就带当场取证报错,**绝不静默假装做过**。
     # 媒体步失败 = 整条发布任务失败(与视频的 step2v/step3v 同级),交状态机排重试。
 
-    # 弹窗容器:只用于当场取证回答"弹窗到底开没开"(定位失败时第一个要看的字段)。
+    # 其他 tab 可能保留同类文件控件。只允许给当前打开的音频弹窗选文件。
     _AUDIO_MODAL = ".audio-upload-modal"
-    # 音频 file input:按 accept 里的音频扩展名认。不加 ``.audio-upload-modal`` 前缀
-    # 是因为首屏 file input 实测为 0、页面上没有第二个音频 accept 的 input,前缀只会
-    # 在平台改弹窗 class 时白白多一条失效路径。
     _AUDIO_FILE_INPUT_SELECTORS = [
-        "input.upload-input[type='file'][accept*='.mp3']",
-        "input[type='file'][accept*='.mp3']",
-        "input[type='file'][accept*='audio']",
+        f"{_AUDIO_MODAL}:visible input[type='file'][accept*='.mp3']",
+        f"{_AUDIO_MODAL}:visible input[type='file'][accept*='audio/']",
     ]
     # 音频封面 file input:同一个 class,靠图片 accept 与音频那个分开。
     # 万一区分不出来(候选就是刚才那个音频 input)就**不传封面**,
     # 绝不把封面灌进音频位——那会把已传好的音频顶掉。
     _AUDIO_COVER_INPUT_SELECTORS = [
-        "input.upload-input[type='file'][accept*='.jpg']",
-        "input[type='file'][accept*='.jpg']",
-        "input[type='file'][accept*='image']",
+        f"{_AUDIO_MODAL}:visible input[type='file'][accept*='.jpg']",
+        f"{_AUDIO_MODAL}:visible input[type='file'][accept*='image/']",
     ]
     # 「去发布」按钮:实拍确认未传音频时禁用、传完即翻转,故它是上传完成的主判据。
     # 精确文本匹配已取证够用(``_GO_PUBLISH_TEXTS``),按钮无稳定 class 可挂。
@@ -1343,19 +1364,14 @@ class XHSPublishAtomicTasks:
     def step2a_upload_audio(
         self, audio_path: str, cover_path: Optional[str] = None
     ) -> Dict[str, Any]:
-        """步骤2a: 打开「上传音频」弹窗并把音频(可选封面)灌进去。
-
-        与图文/视频同源的硬纪律:**只 set_input_files,绝不点 file input 或上传按钮**
-        去触发系统选择框 —— 真桌面上会弹原生 GTK 文件框,Playwright 拦不住、模态
-        卡死整条流程。这里点的只有「上传音频」那颗红按钮(它开的是网页弹窗)。
+        """步骤2a: 打开「上传音频」弹窗，分别从可见入口选择音频和指定封面。
 
         点按钮前先尽力关引导浮层:实测「播客合集上线啦」的 popover 正压在这颗按钮上。
         **关不掉是常态**(08-08 取证四招全无效),所以真正走通的不是关、是**绕** ——
         浮层没关掉时改点按钮右侧那条没被压住的暴露缝穿透它(``upload_audio_click_point``);
         缝算不出来(尺寸/形态变了)才退回直接点按钮元素。
 
-        封面是**可选辅助**:定位不到只告警不阻断(回退成不设封面),与视频封面同语义;
-        音频本身定位不到则整步失败。
+        未指定封面时沿用平台默认值，指定了却无法选择或上传时停止发布。
         """
         from app.browser import podcast as podcast_page
 
@@ -1404,7 +1420,9 @@ class XHSPublishAtomicTasks:
                 timeout=15, must_be_visible=False,
                 intent_key="upload_audio_input", intent_desc="上传音频弹窗内的音频 file input",
             )
-            if upload_input is None:
+            if upload_input is None or not upload_input.evaluate(
+                "(el, modal) => !!el.closest(modal) && /\\.mp3|audio\\//i.test(el.accept)", self._AUDIO_MODAL
+            ):
                 return {
                     "success": False,
                     "error": (
@@ -1414,10 +1432,19 @@ class XHSPublishAtomicTasks:
                     "observed": self._audio_probe(),
                     "screenshot": self._take_screenshot("03_no_audio_file_input"),
                 }
-            upload_input.set_input_files([audio_path])
-            logger.info("✓ set_input_files 已灌入音频,交 step3a 等上传完成")
+            choose_files(self.page, self.human, upload_input, [audio_path])
+            if self.page.query_selector(self._UPLOAD_ERROR):
+                return {"success": False, "error": "创作中心提示音频上传失败",
+                        "observed": self._audio_probe(),
+                        "screenshot": self._take_screenshot("04_audio_upload_failed")}
+            logger.info("✓ 已选择音频，交 step3a 等上传完成")
 
             cover_applied = self._set_audio_cover(cover_path, upload_input)
+            if cover_applied["status"] == "error":
+                return {"success": False, "error": f"音频封面上传失败：{cover_applied['reason']}",
+                        "audio_cover": cover_applied, "tooltip": tooltip,
+                        "observed": self._audio_probe(),
+                        "screenshot": self._take_screenshot("04_audio_cover_failed")}
             return {"success": True, "audio_path": audio_path,
                     "audio_cover": cover_applied, "tooltip": tooltip}
         except Exception as e:
@@ -1429,7 +1456,7 @@ class XHSPublishAtomicTasks:
             }
 
     def _set_audio_cover(self, cover_path: Optional[str], audio_input) -> Dict[str, Any]:
-        """给播客设音频封面(可选);**失败只告警不阻断**,回退成不设封面。
+        """给播客设置指定的音频封面，选错入口或上传失败时返回错误。
 
         ``audio_input`` 传进来只为一件事:**排除它** —— 弹窗里两个 file input 的 class
         完全一样(``input.upload-input``),全靠 accept 分辨;若按图片 accept 找到的恰好
@@ -1456,16 +1483,14 @@ class XHSPublishAtomicTasks:
             cover_input = candidate
             break
         if cover_input is None:
-            logger.warning(
-                "[step2a] 弹窗里认不出音频封面的 file input —— 两个 input 靠 accept 区分"
-                "(封面 accept 含图片扩展名,已取证),这一刻却没有一个合格候选,本次不设封面 "
-                "—— 笔记照发"
-            )
+            logger.warning("[step2a] 未找到独立于音频的封面上传入口，停止发布")
             return {"status": "error", "reason": "audio_cover_input_not_found"}
         try:
-            cover_input.set_input_files([cover_path])
-        except Exception as exc:  # noqa: BLE001 — 辅助步绝不阻断发布
-            logger.warning(f"[step2a] 音频封面灌入失败(不阻断): {exc}")
+            choose_files(self.page, self.human, cover_input, [cover_path])
+            if self.page.query_selector(self._UPLOAD_ERROR):
+                raise RuntimeError("创作中心提示音频封面上传失败")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[step2a] 音频封面上传失败: {exc}")
             return {"status": "error", "reason": f"audio_cover_set_input_failed: {exc}"}
         return {"status": "done", "cover_path": cover_path}
 
@@ -1533,6 +1558,9 @@ class XHSPublishAtomicTasks:
         observed: Dict[str, Any] = {}
         while time.monotonic() < deadline:
             observed = self._audio_probe()
+            if self.page.query_selector(self._UPLOAD_ERROR):
+                return {"success": False, "error": "创作中心提示音频或封面上传失败",
+                        "observed": observed, "screenshot": self._take_screenshot("05_audio_failed")}
             buttons = observed.get("go_publish") or []
             ready = next((b for b in buttons if _go_publish_enabled(b)), None)
             if ready is not None:
@@ -1579,38 +1607,20 @@ class XHSPublishAtomicTasks:
         打出去的字就进不了标题框,还不会报错。故这里用 ``elementFromPoint`` 反查中心点
         命中的到底是不是这个输入框 —— rect 本身在这个页面上不可信。
         """
-        js = r"""() => {
-            const el = document.querySelector("input[placeholder*='标题']")
-                || document.querySelector("textarea[placeholder*='标题']");
-            if (!el) return {found: false};
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) return {found: true, sized: false};
-            const inView = r.top >= 0 && r.bottom <= (window.innerHeight || 0);
-            const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
-            const hit = document.elementFromPoint(cx, cy);
-            const covered = !hit || !(hit === el || el.contains(hit) || hit.contains(el));
-            return {found: true, sized: true, inView, covered};
-        }"""
+        selector = ":is(input[placeholder*='标题'],textarea[placeholder*='标题'],input.title-input)"
         for attempt in range(1, tries + 1):
             try:
-                st = self.page.evaluate(js)
-            except Exception as exc:  # noqa: BLE001
-                logger.info(f"[编辑区可交互校验] 读取异常(重试): {exc}")
-                st = None
-            if isinstance(st, dict) and st.get("sized") and st.get("inView") \
-                    and not st.get("covered"):
-                if attempt > 1:
-                    logger.info(f"✓ 编辑区可交互(第 {attempt} 次校验)")
-                return True
-            logger.info(f"⚠ 编辑区尚不可交互(第 {attempt}/{tries} 次): {st}")
-            # 不可交互的两种成因都靠"把它滚到视口中段"解:在视口外,或被吸底发布栏压住。
-            try:
-                self.page.evaluate(
-                    "() => { const el = document.querySelector(\"input[placeholder*='标题']\");"
-                    " if (el) el.scrollIntoView({block: 'center'}); }"
-                )
-            except Exception:  # noqa: BLE001
-                pass
+                field = self.page.query_selector(selector + self._EDITABLE, strict=True)
+                if field:
+                    self.human.scroll_to_element(field)
+                    if field.evaluate("""el => {
+                        const r = el.getBoundingClientRect();
+                        const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+                        return r.top >= 0 && r.bottom <= innerHeight && el.contains(hit);
+                    }"""):
+                        return True
+            except Exception as exc:  # 重新定位重渲染或临时被浮层遮挡的输入框
+                logger.info(f"[编辑区可交互校验] 第 {attempt}/{tries} 次: {exc}")
             self.human.wait(0.8, 1.5, context="等编辑区稳定")
         return False
 
@@ -1766,18 +1776,8 @@ class XHSPublishAtomicTasks:
                     last_err = f"未找到唯一可用的{label}"
                     continue
 
-                # 设置可见性后编辑器可能已滚出屏幕。只点击视口内确实属于该框的点。
-                self.human.scroll_to_element(field.element_handle(timeout=1000))
-                point = field.evaluate("""el => {
-                    const r = el.getBoundingClientRect();
-                    const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
-                    const y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
-                    return el.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
-                }""", timeout=1000)
-                if not point:
-                    last_err = f"{label}不可见或被遮挡"
-                    continue
-                self.human.click(tuple(point), reason=f"聚焦{label}")
+                # 坐标点击前由动作层滚动到可见区域并复查落点，防止焦点落入遮挡物。
+                self.human.click(field.element_handle(timeout=1000), reason=f"聚焦{label}")
                 self.human.wait(0.2, 0.5, context="聚焦后停顿")
                 # 聚焦会触发重渲染。Locator 重新定位当前节点，禁止向别的框发送清空和输入键。
                 current = field.evaluate(
@@ -1897,13 +1897,11 @@ class XHSPublishAtomicTasks:
         """
         focused = False
         for focus_try in (1, 2):
-            self.human.scroll_to_element(content_el)
-            box = content_el.bounding_box() or {}
-            if not box:
-                break
-            cx = box["x"] + box["width"] * 0.5
-            cy = box["y"] + box["height"] * 0.5
-            self.human.click((cx, cy), reason=reason)
+            try:
+                self.human.click(content_el, reason=reason)
+            except RuntimeError as exc:
+                logger.warning(f"正文框不可点击(第 {focus_try} 次): {exc}")
+                continue
             focused = self.page.evaluate("el => el === document.activeElement", content_el)
             if focused:
                 break
@@ -2008,7 +2006,11 @@ class XHSPublishAtomicTasks:
                                         """, tag_text).as_element()
                                         if not target:
                                             continue
-                                        self.human.scroll_to_element(target)
+                                        try:
+                                            self.human.scroll_to_element(target)
+                                        except RuntimeError:
+                                            option_pos["reason"] = "topic_option_obscured"
+                                            continue
                                         point = target.evaluate("""(el, tag) => {
                                             const r = el.getBoundingClientRect();
                                             const x = r.left + r.width/2, y = r.top + r.height/2;
@@ -2035,9 +2037,12 @@ class XHSPublishAtomicTasks:
                                     break
 
                             if option_pos.get("success"):
-                                self.human.click((option_pos["x"], option_pos["y"]),
-                                                 reason=f"点击话题选项: {tag_text}")
-                                if tiptap:
+                                try:
+                                    self.human.click((option_pos["x"], option_pos["y"]),
+                                                     reason=f"点击话题选项: {tag_text}")
+                                except RuntimeError:
+                                    option_pos.update(success=False, reason="topic_option_obscured")
+                                if tiptap and option_pos["success"]:
                                     for _ in range(5):
                                         if content_el.evaluate(count_links, tag_name) > previous:
                                             break
@@ -2435,11 +2440,13 @@ class XHSPublishAtomicTasks:
         count = host.count()
         if count > 1:
             return None
-        if count and not host.evaluate("""el => (
-            !el.matches('[disabled],.disabled,[aria-disabled=true i],[submit-disabled=true i],'
+        enabled = """el => (
+            el.isConnected && !el.matches('[disabled],.disabled,[aria-disabled=true i],[submit-disabled=true i],'
                 + '[submit-loading=true i],[is-publish=false i]') &&
             (!el.hasAttribute('submit-text') || el.getAttribute('submit-text').trim() === '发布')
-        )"""):
+        )"""
+        component = host.element_handle(timeout=1000) if count else None
+        if component and not component.evaluate(enabled):
             return None
 
         buttons = (host if count else self.page).get_by_role("button", name="发布", exact=True)
@@ -2448,11 +2455,15 @@ class XHSPublishAtomicTasks:
                 "el => el.classList.contains('disabled')"
             ):
                 return None
-            # trial 只检查遮挡、稳定性和可见性，不触发鼠标事件。
-            buttons.hover(trial=True, timeout=3000)
-            return buttons.element_handle(timeout=1000)
+            button = buttons.element_handle(timeout=1000)
+            self.human.scroll_to_element(button)
+            if (buttons.count() != 1 or not buttons.evaluate("(el, old) => el === old", button)
+                    or not button.is_enabled() or not button.evaluate(enabled)
+                    or (component and not component.evaluate(enabled))):
+                return None
+            return button
 
-        if not count or not host.evaluate("el => !el.shadowRoot && !el.childElementCount"):
+        if not component or not component.evaluate("el => !el.shadowRoot && !el.childElementCount"):
             return None
 
         # 创作平台在同一个闭合组件里放了「暂存离开」和「发布」。局部截图按 CSS 像素
@@ -2462,7 +2473,15 @@ class XHSPublishAtomicTasks:
         import numpy as np
         from PIL import Image
 
-        png = host.screenshot(scale="css", timeout=3000)
+        self.human.scroll_to_element(component)
+        box = component.bounding_box()
+        if not box or not component.evaluate("""el => {
+            const r = el.getBoundingClientRect();
+            return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+        }"""):
+            return None
+        # 元素截图会自行滚动，改截当前视口内的组件区域并复核位置及禁用态。
+        png = self.page.screenshot(clip=box, scale="css", timeout=3000)
         pixels = np.asarray(Image.open(BytesIO(png)).convert("RGB"))
         r, g, b = pixels.astype(np.int16).transpose(2, 0, 1)
         red = (r > 180) & (g < 120) & (b < 140) & (r - g > 90) & (r - b > 60)
@@ -2471,11 +2490,10 @@ class XHSPublishAtomicTasks:
         if (len(xs) < 44 or len(ys) < 22 or np.any(np.diff(xs) > 1) or np.any(np.diff(ys) > 1)
                 or red[np.ix_(ys, xs)].mean() < 0.5):
             return None
-        box = host.bounding_box()
-        if not box:
+        if component.bounding_box() != box or not component.evaluate(enabled) or host.count() != 1:
             return None
         point = (float(box["x"] + xs.mean()), float(box["y"] + ys.mean()))
-        if host.evaluate("(el, [x,y]) => document.elementFromPoint(x,y) === el", point):
+        if component.evaluate("(el, [x,y]) => document.elementFromPoint(x,y) === el", point):
             return point
         return None
 

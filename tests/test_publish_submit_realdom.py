@@ -37,6 +37,45 @@ def test_no_guessing_when_publish_unavailable(submit):
     submit.human.click.assert_not_called()
 
 
+@pytest.mark.parametrize("mode", ["plain", "closed"])
+@pytest.mark.parametrize("disable_during_scroll", [False, True])
+def test_scroll_to_publish_with_real_wheel(submit, mode, disable_during_scroll):
+    submit.page.set_content(f"""
+        <div style="height:1600px"></div>
+        <div id="mount" style="width:680px;height:90px"></div>
+        <script>
+            const closed = '{mode}' === 'closed';
+            const host = closed ? mount.appendChild(document.createElement('xhs-publish-btn')) : mount;
+            host.style = 'display:block;width:680px;height:90px';
+            const root = closed ? host.attachShadow({{mode:'closed'}}) : mount;
+            root.innerHTML = '<button style="width:120px;height:44px;background:#ff2442">发布</button>';
+            window.events = [];
+            document.onwheel = e => {{
+                if (!e.isTrusted) return;
+                events.push('wheel');
+                if ({str(disable_during_scroll).lower()}) {{
+                    if (closed) host.setAttribute('submit-loading', 'true');
+                    else root.querySelector('button').disabled = true;
+                }}
+            }};
+            root.querySelector('button').onclick = e => {{
+                if (e.isTrusted) events.push('publish');
+                history.pushState(null, '', '/publish/success');
+            }};
+        </script>
+    """)
+    result = submit.step7_click_publish_and_wait(max_wait=1)
+    events = submit.page.evaluate("events")
+    if disable_during_scroll:
+        assert not result["success"] and set(events) == {"wheel"}
+        submit.human.click.assert_not_called()
+        return
+    assert result["success"], result
+    assert events[:-1] and set(events[:-1]) == {"wheel"}
+    assert events[-1] == "publish"
+    submit.human.click.assert_called_once()
+
+
 @pytest.mark.parametrize("mode", ["open", "closed"])
 def test_capture_short_lived_success_in_shadow(submit, mode):
     submit.page.set_content(f"""

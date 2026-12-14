@@ -162,3 +162,35 @@ test('内容脚本读取页面异常时，不能虚报发现登录按钮', async
     assert.match(result.error, /无法确认/);
     assert.ok(!result.loginRequired);
 });
+
+test('旧的个人主页消息提示手动操作，不点击链接，登录检测和信息采集仍可用', () => {
+    let receive;
+    let clicks = 0;
+    const link = {
+        href: 'https://test.invalid/user/profile/abc',
+        getAttribute: () => '/user/profile/abc',
+        click() { clicks++; }
+    };
+    const content = fs.readFileSync(path.join(__dirname, '../chrome-extension/content/content.js'), 'utf8');
+    vm.runInNewContext(content, {
+        chrome: { runtime: { onMessage: { addListener: fn => { receive = fn; } } } },
+        window: { location: { href: link.href } },
+        document: {
+            querySelector: selector => selector.includes('title="我"') ? link : null,
+            querySelectorAll: () => [],
+            evaluate: () => ({ singleNodeValue: null })
+        },
+        XPathResult: { FIRST_ORDERED_NODE_TYPE: 9 }
+    });
+    function send(action) {
+        let response;
+        receive({ action }, {}, result => { response = result; });
+        return response;
+    }
+    const result = send('clickMyProfile');
+    assert.equal(clicks, 0);
+    assert.equal(result.success, false);
+    assert.match(result.error, /手动.*我/);
+    assert.equal(send('checkPageLogin').loginStatus.isLoggedIn, true);
+    assert.equal(send('getUserInfo').userInfo.user_id, 'abc');
+});

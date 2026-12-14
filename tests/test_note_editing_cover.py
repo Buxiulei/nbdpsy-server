@@ -18,7 +18,7 @@
   改封面时**一次发布都不点**;
 - 红线:全程不点「智能推荐封面」/「PK封面」/「优质封面示例」/「遇到问题?」,
   也不动标题/正文/话题/组件/可见性;
-- 上传避原生框:走 ``set_input_files``,**绝不点**「上传图片」按钮;
+- 上传通过文件选择器完成，选择器不可用时关闭弹窗，不得直接给隐藏控件赋值。
 - 弹窗必收尾:每条失败路径都要把弹窗关掉(2026-08-02 引用弹窗盖住发布按钮同型事故);
 - 回读判据是**封面区真变了**(背景图指纹变化 / noCover 消失),不是"点了就成功";
 - REST:``cover`` 只对视频笔记有效(图文 → 422)、扩展名 + 存在性校验、单独给它也构成
@@ -92,9 +92,14 @@ class _El:
     def query_selector_all(self, sel):
         return list(self._children.get(sel) or [])
 
-    def set_input_files(self, paths):
-        if self.on_files:
-            self.on_files(paths)
+
+@pytest.fixture(autouse=True)
+def _cover_chooser(monkeypatch):
+    def choose_files(page, human, file_input, paths):
+        assert file_input.get_attribute("class") == "upload-input"
+        file_input.on_files(paths)
+
+    monkeypatch.setattr(bnc, "choose_files", choose_files)
 
 
 class _Human:
@@ -623,7 +628,7 @@ def test_cover_section_missing_hands_back_forensics():
 
 
 def test_happy_path_switches_upload_tab_and_sets_input_files():
-    """全链路:悬停缩略图 → 点「修改封面」→ **切「上传封面」tab** → set_input_files → 确定。"""
+    """悬停缩略图 → 点「修改封面」→ 切「上传封面」tab → 选择文件 → 确定。"""
     page = CoverPage()
     outcome, human = _apply(page)
 
@@ -638,11 +643,19 @@ def test_happy_path_switches_upload_tab_and_sets_input_files():
     _assert_no_forbidden_click(human)
 
 
-def test_never_clicks_the_upload_button_only_feeds_the_input():
-    """**绝不点**「上传图片」按钮:真桌面上它会弹原生 GTK 文件框卡死整条流程。"""
-    page = CoverPage()
-    _outcome, human = _apply(page)
+def test_never_clicks_the_upload_button_only_feeds_the_input(monkeypatch):
+    """选择器不可用时不额外点上传按钮或直接填文件，取消并退出。"""
+    def unavailable(*args):
+        raise RuntimeError("文件选择器不可用")
 
+    monkeypatch.setattr(bnc, "choose_files", unavailable)
+    page = CoverPage()
+    outcome, human = _apply(page)
+
+    assert outcome["status"] == "error"
+    assert "文件选择器不可用" in outcome["reason"]
+    assert page.chosen_files == [] and page.cancelled == 1
+    assert not page.modal_open and not page._confirmed
     assert all("上传图片" not in t for _r, t in human.clicks), human.clicks
 
 
