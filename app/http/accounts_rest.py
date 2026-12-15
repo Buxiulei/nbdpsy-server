@@ -3,7 +3,8 @@
 端点均不在中间件白名单(白名单仅 /healthz、/downloads)→ 走 apikey 中间件校验后,端点内
 current_operator() 即当前运营者;RBAC 复用服务层:
 - list_accounts 本就按 visible_account_ids 收窄(admin 全见,operator 仅其被 grant 的号);
-- get/update/delete_account、get_cookies 内部 assert_account_access,无权抛 AccessDenied →
+- delete_account 仅管理员可用，删除服务端账号及全部授权，保留历史记录。
+- get/update_account、get_cookies 内部 assert_account_access,无权抛 AccessDenied →
   server.py 的全局 handler 映 403;账号不存在抛 NotFoundError → 404。
 
 /api/accounts 系返回体复用 account_service.account_view(与 accounts 分组 MCP 工具同一视图,
@@ -16,7 +17,7 @@ poll_login 工具,含 _parse_since):没有登录接口,登录靠人 + chrome 插
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import or_, select
 
@@ -47,6 +48,14 @@ class AccountUpdateRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     name: str | None = None
+
+
+class AccountDeleteRequest(BaseModel):
+    """有请求体时必须同时核对展示名和小红书身份，未绑定身份需传 null。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    expected_name: str
+    expected_user_id: str | None
 
 
 MANIFEST_ENTRIES = [
@@ -85,11 +94,13 @@ MANIFEST_ENTRIES = [
     },
     {
         "method": "DELETE", "path": "/api/accounts/{account_id}",
-        "summary": "删除账号并清其全部授权行(需 access)",
-        "admin_only": False, "params": {"account_id": "path,int"},
+        "summary": "[管理员] 全局移除账号、登录态和全部授权，保留历史记录",
+        "admin_only": True,
+        "params": {"account_id": "path,int", "expected_name": "body,str,展示名(nickname 或 name)",
+                   "expected_user_id": "body,str|null,小红书用户 ID"},
         "returns": "{deleted: account_id}",
-        "errors": "403=无该号授权",
-        "notes": "账号本体不存在时静默幂等(不报错)。",
+        "errors": "403=非管理员，409=有排队或执行中的任务，412=账号不存在或身份已变，422=参数无效",
+        "notes": "确认删除时建议在请求体中同时传入两个校验字段。兼容无请求体调用，此时删除不存在的账号仍成功。不会注销小红书或删除平台笔记。",
     },
     {
         "method": "GET", "path": "/api/login/poll",
@@ -149,11 +160,17 @@ async def update_account_endpoint(
 
 
 @router.delete("/api/accounts/{account_id}")
-async def delete_account_endpoint(account_id: int) -> dict:
-    """删除账号并清其全部授权行(需 access)。"""
+async def delete_account_endpoint(
+    account_id: int, request: Request, payload: AccountDeleteRequest | None = None,
+) -> dict:
+    """[管理员] 删除账号及全部授权，可附带确认时的账号身份。"""
     operator = current_operator()
+    if request.query_params or (payload is None and await request.body()):
+        raise HTTPException(422, "账号校验信息须在 JSON 请求体中同时提供")
     async with get_session() as session:
-        await account_service.delete_account(session, operator, account_id)
+        await account_service.delete_account(
+            session, operator, account_id, **(payload.model_dump() if payload else {})
+        )
         return {"deleted": account_id}
 
 

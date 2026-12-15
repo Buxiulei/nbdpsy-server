@@ -90,7 +90,7 @@ MANIFEST_ENTRIES = [
         "admin_only": True, "params": {"operator_id": "path,int", "xhs_account_id": "body,int"},
         "returns": "{id, operator_id, xhs_account_id}",
         "errors": "403=非管理员",
-        "notes": "授权是二元的:有 grant 即可全功能操作该号。",
+        "notes": "授权允许日常运营，只有管理员能全局删除账号。",
     },
     {
         "method": "DELETE", "path": "/api/operators/{operator_id}/grants/{xhs_account_id}",
@@ -98,7 +98,7 @@ MANIFEST_ENTRIES = [
         "admin_only": True, "params": {"operator_id": "path,int", "xhs_account_id": "path,int"},
         "returns": "{operator_id, xhs_account_id, revoked: true}",
         "errors": "403=非管理员",
-        "notes": "授权是二元的:有 grant 即可全功能操作该号。",
+        "notes": "收回该运营者的授权，账号和其他人的授权保留。",
     },
     {
         "method": "GET", "path": "/api/operators/{operator_id}/grants",

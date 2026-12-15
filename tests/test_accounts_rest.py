@@ -15,12 +15,20 @@ tmp sqlite,patch settings.ROOT_ADMIN_APIKEY,用真实 lifespan 驱动 init_db + 
 
 from datetime import datetime, timedelta
 
+import pytest
+from sqlalchemy import select
+
 import app.core.db as db_module
+from app.auth.context import AccessDenied
+from app.models.browser_job import BrowserJob
+from app.models.operator import Operator, OperatorAccountAccess
+from app.models.publish_job import PublishJob
 from app.models.xhs_account import XhsAccount
-from app.services import operator_service
+from app.services import account_service, operator_service
 from tests.rest_helpers import (
     ADMIN_KEY,
     bearer,
+    get_root_admin,
     make_operator as _make_operator,
     rest_client as isolated_client,
     seed_account as _seed_account,
@@ -226,7 +234,7 @@ async def test_update_account_rejects_extra_fields(tmp_path, monkeypatch):
 
 
 async def test_delete_account_happy_and_denied(tmp_path, monkeypatch):
-    """DELETE → {deleted:id} 后 GET → 404;未授权 → 403。"""
+    """仅管理员可全局删除。授权运营者也无权删除，删除后收回所有人的该号授权。"""
     async with isolated_client(tmp_path, monkeypatch) as c:
         acc = await _seed_account("号J", "uJ", [{"name": "a1", "value": "x"}])
         op_key = "operator-plain-key-rest-del-acc-01"
@@ -234,9 +242,14 @@ async def test_delete_account_happy_and_denied(tmp_path, monkeypatch):
         async with db_module.async_session() as s:
             await operator_service.grant_access(s, op_id, acc, op_id)
 
-        r = await c.delete(f"/api/accounts/{acc}", headers=bearer(op_key))
+        url = f"/api/accounts/{acc}"
+        assert (await c.delete(url, headers=bearer(op_key))).status_code == 403
+        assert (await c.get(url, headers=bearer(op_key))).status_code == 200
+        r = await c.delete(url, headers=bearer(ADMIN_KEY))
         assert r.status_code == 200, r.text
         assert r.json() == {"deleted": acc}
+        assert (await c.delete(url, headers=bearer(ADMIN_KEY))).json() == {"deleted": acc}
+        assert (await c.get(url, headers=bearer(op_key))).status_code == 403
 
         r_gone = await c.get(f"/api/accounts/{acc}", headers=bearer(ADMIN_KEY))
         assert r_gone.status_code == 404
@@ -246,6 +259,78 @@ async def test_delete_account_happy_and_denied(tmp_path, monkeypatch):
         await _make_operator(other_key)
         r_denied = await c.delete(f"/api/accounts/{acc2}", headers=bearer(other_key))
         assert r_denied.status_code == 403
+
+
+async def test_delete_account_rechecks_admin(tmp_path, monkeypatch):
+    async with isolated_client(tmp_path, monkeypatch):
+        acc = await _seed_account("号J", "uJ", [{"name": "a1", "value": "x"}])
+        admin = await get_root_admin()
+        async with db_module.async_session() as s:
+            (await s.get(Operator, admin.id)).role = "operator"
+            await s.commit()
+        async with db_module.async_session() as s:
+            with pytest.raises(AccessDenied):
+                await account_service.delete_account(s, admin, acc)
+        async with db_module.async_session() as s:
+            assert await s.get(XhsAccount, acc)
+
+
+async def test_delete_account_matches_current_identity(tmp_path, monkeypatch):
+    async with isolated_client(tmp_path, monkeypatch) as c:
+        acc = await _seed_account("内部名", "uJ", [{"name": "a1", "value": "x"}])
+        async with db_module.async_session() as s:
+            (await s.get(XhsAccount, acc)).nickname = "昵称"
+            await s.commit()
+        url = f"/api/accounts/{acc}"
+        auth = bearer(ADMIN_KEY)
+        target = {"expected_name": "昵称", "expected_user_id": "uJ"}
+        assert (await c.delete(url, params=target, headers=auth)).status_code == 422
+        assert (await c.request("DELETE", url, content=b"null", headers=auth)).status_code == 422
+        for body in ({"expected_name": "昵称"}, {**target, "extra": "x"},
+                     {**target, "expected_user_id": 1}):
+            assert (await c.request("DELETE", url, json=body, headers=auth)).status_code == 422
+        for body in ({**target, "expected_name": "内部名"}, {**target, "expected_user_id": None},
+                     {**target, "expected_user_id": "其他用户"}):
+            assert (await c.request("DELETE", url, json=body, headers=auth)).status_code == 412
+        assert (await c.request("DELETE", url, json=target, headers=auth)).json() == {"deleted": acc}
+        assert (await c.request("DELETE", url, json=target, headers=auth)).status_code == 412
+
+
+@pytest.mark.parametrize("status", ["pending", "publishing", "queued", "running"])
+async def test_delete_account_keeps_jobs_and_checks_busy(tmp_path, monkeypatch, status):
+    async with isolated_client(tmp_path, monkeypatch) as c:
+        acc = await _seed_account("号J", "uJ", [{"name": "a1", "value": "x"}])
+        other = await _seed_account("其他号", "uK", [{"name": "a1", "value": "x"}])
+        op_id = await _make_operator("operator-grants")
+        async with db_module.async_session() as s:
+            await operator_service.grant_access(s, op_id, acc, None)
+            await operator_service.grant_access(s, op_id, other, None)
+            publish = PublishJob(account_id=acc, title="测试", content="内容",
+                                 images_json="[]", topics_json="[]", status="published")
+            browser = BrowserJob(id="test", account_id=acc, kind="cookie_check",
+                                 operator_id=op_id, payload="{}", status="done")
+            busy = publish if status in ("pending", "publishing") else browser
+            busy.status = status
+            s.add_all([publish, browser])
+            await s.commit()
+        url = f"/api/accounts/{acc}"
+        auth = bearer(ADMIN_KEY)
+        assert (await c.delete(url, headers=auth)).status_code == 409
+        grants = select(OperatorAccountAccess.xhs_account_id).where(
+            OperatorAccountAccess.operator_id == op_id
+        )
+        async with db_module.async_session() as s:
+            assert set(await s.scalars(grants)) == {acc, other}
+            row = await s.get(type(busy), busy.id)
+            assert row.status == status
+            row.status = "published" if busy is publish else "done"
+            await s.commit()
+        assert (await c.delete(url, headers=auth)).json() == {"deleted": acc}
+        async with db_module.async_session() as s:
+            assert set(await s.scalars(grants)) == {other}
+            assert (await s.get(PublishJob, publish.id)).status == "published"
+            assert (await s.get(BrowserJob, browser.id)).status == "done"
+            assert await s.get(XhsAccount, other)
 
 
 # ---------------- GET /api/login/poll:登录闭环轮询 ----------------

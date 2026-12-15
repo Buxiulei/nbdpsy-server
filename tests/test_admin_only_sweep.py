@@ -22,6 +22,7 @@ from tests.rest_helpers import bearer, make_operator, rest_client
 # (method, manifest 里的原始 path) → 最小合法 body(GET/DELETE 无 body 用 None)。
 # path 里的 {xxx} 占位符统一替换成整数 1;守卫是 handler 首行,先于查库,id 真假不影响判定。
 _ADMIN_ONLY_BODIES: dict[tuple[str, str], dict | None] = {
+    ("DELETE", "/api/accounts/{account_id}"): {"expected_name": "测试账号", "expected_user_id": None},
     ("POST", "/api/operators"): {"name": "扫描-新建"},
     ("GET", "/api/operators"): None,
     ("PATCH", "/api/operators/{operator_id}"): {"enabled": False},

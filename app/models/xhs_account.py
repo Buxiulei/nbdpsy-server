@@ -26,6 +26,8 @@ class XhsAccount(Base):
             unique=True,
             sqlite_where=text("user_id IS NOT NULL"),
         ),
+        # 删除账号后保留历史台账，不能让新号领到旧号的编号。
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
