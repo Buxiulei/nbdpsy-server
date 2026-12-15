@@ -11,26 +11,14 @@ from loguru import logger
 from . import keyboard_paste
 
 
-# 行为档案参数（与 async 版一致）
-# 注：hasty / skilled 两档为历史死配置，全仓实例化均走 casual（默认亦为 casual），
-# 跨号随机分档属推测性防御本轮不做，故删除以免误导。
+# 鼠标移动、悬停、滚动和等待的参数。
 PROFILES = {
     "casual": {
-        # 用户要求:单次鼠标操作(移动+悬停+按压)控制在 2s 内。camoufox humanize 已关,
-        # 每步 mouse.move 仅 ~17ms,故点击总耗时=下列 sleep 预算之和。收紧后单次点击
-        # 约:移动≤0.8 + 悬停≤0.25 + 按压前≤0.18 + 按下0.05~0.15 ≈ 最坏 1.4s(元素目标另加
-        # scroll≤0.28),稳在 2s 内。
-        "click_pre_delay": (0.06, 0.18),
         "hover_delay": (0.1, 0.25),
         "think_delay": (0.4, 1.0),
-        "type_char_delay": (55, 110),
-        "type_pause_prob": 0.08,
-        "type_pause_range": (0.2, 0.5),
         "mouse_steps_range": (5, 9),
         "mouse_duration_range": (0.2, 0.45),
         "scroll_step_delay": (0.04, 0.08),
-        "mistake_prob": 0.05,
-        "typo_prob": 0.04,
     },
 }
 
@@ -427,10 +415,3 @@ class SyncHumanActions:
             py = (1-t)**3*y0 + 3*(1-t)**2*t*cp1_y + 3*(1-t)*t**2*cp2_y + t**3*y3
             points.append((px, py))
         return points
-
-    def _hesitate(self, target_x: float, target_y: float):
-        """模拟犹豫"""
-        off_x = target_x + random.uniform(-80, 80)
-        off_y = target_y + random.uniform(-80, 80)
-        self._move_to(off_x, off_y)
-        time.sleep(random.uniform(0.2, 0.6))

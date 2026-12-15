@@ -17,7 +17,7 @@ creator 域登录态的同步 Playwright ``page``,导出器完成
 import logging
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from app.core.config import settings
 from app.browser.self_heal import SelfHealLocator

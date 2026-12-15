@@ -181,15 +181,6 @@ def _validate_ball_phase_grid(sb: dict, scenes: list[dict]) -> None:
                 f"漂离 k*(T/2)={h:.4f} 栅格 {drift * 1000:.1f}ms（停/起球不在中心→跳变）")
 
 
-def _nearest_orig_color(hex_color: str) -> str:
-    """原片球色 hex → 最近的参考色名（white/green/red），用于品牌色映射。"""
-    h = hex_color.lstrip("#")
-    rgb = tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
-    return min(style.ORIG_BALL_REFS,
-               key=lambda name: sum((a - b) ** 2 for a, b in
-                                    zip(rgb, style.ORIG_BALL_REFS[name])))
-
-
 def _is_disclaimer(text: str) -> bool:
     low = (text or "").lower()
     return any(k in low for k in _DISCLAIMER_KEYWORDS)

@@ -53,7 +53,6 @@ PUBLIC_PERMISSION_CODE = 0
 
 # 推导结论的原因码:推不出来时说清楚是**卡在哪一步**。这是一次非幂等的全量覆盖提交,
 # 事后追查"当时为什么没引用/引了这篇"必须有据可查,不能只留一个 None。
-REASON_EXPLICIT = "explicit_quoted_note_id"
 REASON_PROMO_QUOTES_RECEPTIONIST = "promo_note_quotes_receptionist"
 REASON_RECEPTIONIST_NOT_CONFIGURED = "receptionist_note_not_configured"
 REASON_RECEPTIONIST_NOT_PUBLIC = "receptionist_note_not_public"

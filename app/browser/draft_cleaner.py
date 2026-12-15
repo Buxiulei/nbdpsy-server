@@ -37,17 +37,6 @@ _ENTRY_JS = r"""() => {
 }"""
 
 # 四类 tab:「视频笔记(N)/图文笔记(N)/长文笔记(N)/播客笔记(N)」
-_TABS_JS = r"""() => {
-    const out = [];
-    for (const el of document.querySelectorAll('div,span,li')) {
-        const t = (el.textContent || '').trim();
-        const m = t.match(/^(视频|图文|长文|播客)笔记\((\d+)\)$/);
-        if (m) { const r = el.getBoundingClientRect();
-            if (r.width > 0) out.push({kind: m[1], n: +m[2], x: r.x + r.width/2, y: r.y + r.height/2}); }
-    }
-    return out;
-}"""
-
 _TAB_COUNT_JS = r"""(kind) => {
     for (const el of document.querySelectorAll('div,span,li')) {
         const m = (el.textContent || '').trim().match(new RegExp('^' + kind + '笔记\\((\\d+)\\)$'));

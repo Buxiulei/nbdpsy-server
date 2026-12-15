@@ -22,7 +22,6 @@ def task(browser, monkeypatch):
         task = XHSPublishAtomicTasks(page, enable_debug=False)
         # 保留真实鼠标和键盘事件，缩短操作间隔。
         monkeypatch.setattr(sync_human_actions, "time", Mock())
-        task.human.params = dict(task.human.params, typo_prob=0, type_char_delay=(0, 0))
         yield task
 
 

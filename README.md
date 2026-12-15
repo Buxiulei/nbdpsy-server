@@ -7,25 +7,27 @@
 
 ## 架构总览
 
-一句话:**单进程 FastAPI(REST)服务,apikey 鉴权,把发布/账号/cookie 做成 REST 端点,
-登录交给 chrome 插件,全服务只有一套 sync Camoufox 浏览器栈。**
+标准部署由 `nbdpsy-api` 提供 REST 接口，`nbdpsy-worker` 从数据库取任务并调度执行。
+两者的安装、更新和回滚步骤见[双单元部署手册](docs/deployment.md)。
 
 ```
 远程 agent ──(HTTP, Bearer apikey)───────────────────────▶  /api/*
 chrome 插件 ──(HTTP, Bearer apikey)──────────────────────▶  /api/cookies/import
                                         │
-                              单进程 FastAPI
+                              nbdpsy-api (FastAPI)
                         ├─ apikey 中间件(RBAC 上下文)
-                        ├─ REST 端点面(账号/cookie/发布/插件/管理员/自描述)
-                        ├─ 发布队列(asyncio.Queue + per-account 锁 + to_thread)
-                        │     └─▶ sync Camoufox(Xvfb :99)── xiaohongshu.com
+                        └─ REST 端点 → 共享数据库
+                                        │
+                                 nbdpsy-worker
+                        ├─ 账号子进程 → sync Camoufox → xiaohongshu.com
+                        ├─ 视频调度与即梦片段调度
                         └─ 可选 cookie 周期巡检(COOKIE_CHECK_INTERVAL>0 才起)
 ```
 
 设计取舍:
 
-- **去 celery / redis**:发布调度的真相源本就是 DB 状态机,单进程用 asyncio 队列 +
-  内存 per-account 锁等价替代,甩掉两个重依赖。发布状态机 `pending → publishing →
+- **发布调度**以数据库为准，同一账号的任务串行执行，无需 Celery 或 Redis。
+  发布状态机 `pending → publishing →
   published | failed`,失败按 `PUBLISH_RETRY_SCHEDULE` 退避重试,进程重启自动恢复
   僵死 job。
 - **单套 sync 浏览器栈**:只保留发布 + cookie 检测用的 sync Camoufox,采集/AI 栈整包不搬。
@@ -33,11 +35,12 @@ chrome 插件 ──(HTTP, Bearer apikey)─────────────
   普通 operator 只能操作被 `grant_account_access` 授权的号。cookie 每个小红书账号**唯一
   一行**(共享 cookie),不按 operator 分裂。
 - **登录外置**:服务端不做登录,chrome 插件把用户已登录的 cookie 推到 `/cookies/import`。
-- **视频能力(搬运/再制作/修订)**:`/api/video/*` 端点建任务,由**独立 asyncio worker 进程**
-  (`nbdpsy-video-worker.service`,与 API 进程隔离——API 重启不杀长任务)轮询 DB 状态机执行。
+- **视频搬运、再制作和修订**通过 `/api/video/jobs` 建立任务。标准部署的
+  `nbdpsy-worker` 已包含视频调度。仅在 `all` 模式下按需启用独立的
+  `nbdpsy-video-worker`，同一数据库只运行一个视频调度器。
   能力覆盖 YouTube 搬运(下载→转写→翻译→配音→烧字幕出片)、分镜级再制作(remake)与成片
   自然语言修订(revise 增量重制);产物落 `DATA_DIR/uploads/video/` 经 HMAC token 目录直链下载。
-  详见 `app/video/` 与 `docs/DEPLOY.md`「视频 worker」节。
+  详见 `app/video/` 与[上线清单](docs/DEPLOY.md)第 2b 节。
 
 ---
 
@@ -46,6 +49,7 @@ chrome 插件 ──(HTTP, Bearer apikey)─────────────
 ```
 app/
   server.py            # create_app():FastAPI 装配 + lifespan
+  worker.py            # 标准部署的调度入口，包含视频调度
   core/                # config(Settings) / db(async SQLAlchemy) / security(Fernet + apikey hash)
   auth/                # apikey 中间件 / ContextVar 运营者上下文 / RBAC guards / bootstrap root
   models/              # operator / operator_account_access / xhs_account / publish_job
@@ -54,7 +58,7 @@ app/
   browser/             # sync_client(Camoufox 发布/检测) / profile_guard / fingerprint / cookie_checker
   publish/             # queue(asyncio 队列 + 锁) / scheduler(状态机 + 恢复) / runtime(调度器单例)
   video/               # 视频搬运/再制作管线:providers(薄 AI 直连) / scheduler(方案 C 调度器) /
-                       #   worker(独立进程入口) / stages / paths(HMAC 产物目录) / pipeline(七阶 + remake 全家)
+                       #   worker(all 模式下的独立入口) / stages / paths(HMAC 产物目录) / pipeline(七阶 + remake 全家)
 alembic/               # DB 迁移
 chrome-extension/      # Manifest V3 插件(推 cookie)
 scripts/               # xvfb.sh / run.sh / pack_extension.sh
@@ -64,6 +68,9 @@ tests/                 # 单测 + tests/e2e(冒烟,含 slow)
 ---
 
 ## 启动步骤
+
+标准部署按[双单元部署手册](docs/deployment.md)安装服务。以下命令用于本地或单进程
+`all` 模式，勿与双单元同时运行。单独执行 `scripts/run.sh` 不会启动视频调度。
 
 前置:Python 3.12、`Xvfb`、`zip` 已装(`which Xvfb zip`)。
 

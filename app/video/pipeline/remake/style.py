@@ -31,8 +31,6 @@ ORIG_BALL_REFS = {
     "green": (162, 196, 12),
     "red": (232, 25, 75),
 }
-# 原片球色 → 品牌球色映射（spec §5：白→勃艮第红、绿→淡金、红→米白）
-BALL_COLOR_MAP = {"white": BURGUNDY, "green": GOLD, "red": CREAM}
 
 # 运动球循环调色板（A4 意见 3）：运动相位按相位序循环取色，跟随原片变色节奏。
 # 静止休息球固定 CREAM 不参与循环；循环色轮到 CREAM 且相位紧邻静止段时顺延取下一色。

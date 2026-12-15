@@ -19,26 +19,30 @@
 │ nbdpsy-worker.service     python -m app.worker(NBDPSY_ROLE=worker)│
 │   调度中枢(supervisor):5s 周期扫描 publish_jobs + browser_jobs │
 │   → 按账号派生 account_worker 子进程 + op_images 执行 + reaper。│
+│   内置视频调度器 VideoScheduler 和即梦片段调度器。              │
 │   自身不起账号浏览器。After=nbdpsy-api(迁移先就绪)。           │
 │     └─ account_worker 子进程(python -m app.account_worker)      │
 │        每账号独立 OS 进程 + 独立 camoufox 真屏 headed 会话,      │
 │        本批任务串行执行完即退出;同账号同一时刻至多 1 个。       │
 └─────────────────────────────────────────────────────────────────┘
-
-另有 nbdpsy-video-worker.service(视频管线,独立 asyncio 进程)不在本次拆分范围,照旧。
-nbdpsy-server.service 保留在仓库里作单进程回滚位(NBDPSY_ROLE=all),常态不启用。
 ```
 
-角色开关是环境变量 `NBDPSY_ROLE`(默认 `all`):`api` 只挂路由;`worker` 只跑消费;
-`all` 兼跑(开发/测试/单进程小部署,行为与拆分前逐字节兼容)。
+标准部署中，`nbdpsy-api` 负责接收请求，`nbdpsy-worker` 负责消费任务。
+`python -m app.worker` 已启动视频调度器，勿同时启用 `nbdpsy-video-worker`。
+视频并发上限按进程计算，多个调度器共用同一数据库可能超出预期并发量。
+
+开发、测试或回滚可用 `nbdpsy-server.service`（默认 `NBDPSY_ROLE=all`）。
+此模式在 API 进程内调度发布。如需视频搬运、再制作和修订，另启独立视频单元，见[上线清单第 2b 节](DEPLOY.md)。
 
 ## 二、单元安装(一次性)
+
+从 `all` 模式切换时，先按第三节检查在途任务。若启用过独立视频单元，执行
+`sudo systemctl disable --now nbdpsy-video-worker`。若使用单进程服务，执行
+`sudo systemctl disable --now nbdpsy-server`。首次安装可直接按下列步骤启动双单元。
 
 ```bash
 sudo cp deploy/systemd/nbdpsy-api.service deploy/systemd/nbdpsy-worker.service /etc/systemd/system/
 sudo systemctl daemon-reload
-# 切换时先停旧的单进程单元,再起双单元
-sudo systemctl disable --now nbdpsy-server
 sudo systemctl enable --now nbdpsy-api nbdpsy-worker
 ```
 
@@ -51,8 +55,12 @@ systemctl is-active nbdpsy-api nbdpsy-worker     # 两个 active
 
 ## 三、日常部署 SOP
 
-**核心纪律:改什么就只重启什么。api 随时可 restart;restart worker 前必须先跑
-`scripts/check_no_inflight.sh` 确认没有在跑/排队任务。**
+只重启涉及改动的单元。重启或停用 worker 之前，分别核对以下任务。
+
+- `bash scripts/check_no_inflight.sh` 只检查 `publish_jobs` 和 `browser_jobs`。
+- 视频任务另查 `video_jobs`。管理员可用 `GET /api/video/jobs?status=queued` 和
+  `GET /api/video/jobs?status=running` 检查全局队列。普通运营者只能看到本人任务。
+- 即梦片段另查 `video_clips`，已知片段可用 `GET /api/video-clips/{clip_id}` 核对状态。
 
 ### 1. 只改了 API 侧代码(路由/鉴权/enqueue-poll 实现/schema)
 
@@ -69,7 +77,7 @@ api 无浏览器负载,restart 亚秒级,in-flight 浏览器任务全在 worker 
 
 ```bash
 git -C /home/roots/nbdpsy-server pull
-bash scripts/check_no_inflight.sh        # 退出码 0 才继续;非 0 会打印未完成任务明细
+bash scripts/check_no_inflight.sh        # 退出码 0 且已按本节开头另查视频任务和即梦片段后再继续
 sudo systemctl restart nbdpsy-worker
 journalctl -u nbdpsy-worker -n 20 --no-pager   # 确认 supervisor 起来、开始扫描
 ```
@@ -84,21 +92,27 @@ journalctl -u nbdpsy-worker -n 20 --no-pager   # 确认 supervisor 起来、开�
 
 ### 4. 改了 `.env` / config
 
-pydantic 启动锁定字段——**两个单元都要 restart**(还有 nbdpsy-video-worker,若视频相关
-字段也动了)。worker 侧照样先跑 `check_no_inflight.sh`。
+配置在启动时读取。标准部署重启 `nbdpsy-api` 和 `nbdpsy-worker`。
+`all` 模式重启 `nbdpsy-server`，若修改了独立视频单元使用的配置，也重启该单元。
+停用 worker 前按本节开头检查在途任务。
 
 ### 5. 带数据库迁移的发布
 
 alembic 只由 api 的 `ExecStartPre` 跑(worker 单元不跑,避免双迁移竞争)。
-顺序:`check_no_inflight.sh` → stop worker → restart api(迁移随启动执行)→ start worker
+按本节开头检查在途任务后，依次 stop worker → restart api(迁移随启动执行)→ start worker
 (worker 的浅探测 `curl -sf :8848/healthz` 保证迁移完成后才起)。
 
 ## 四、回滚
 
+先按第三节检查在途任务。切回 `all` 模式时，先停双单元，再启动单进程服务。
+
 ```bash
 sudo systemctl disable --now nbdpsy-api nbdpsy-worker
-sudo systemctl enable --now nbdpsy-server        # NBDPSY_ROLE 默认 all,单进程兼跑全部角色
+sudo systemctl enable --now nbdpsy-server        # NBDPSY_ROLE 默认 all，不包含视频调度
 ```
+
+需要视频搬运、再制作和修订时，再按[上线清单第 2b 节](DEPLOY.md)启用 `nbdpsy-video-worker`。
+它只处理 `video_jobs`，不接管即梦片段调度。
 
 `nbdpsy-server.service` 与拆分前逐项一致(8848/ExecStartPre 三件套/真屏环境),
 `browser_jobs` 表向后兼容、无破坏迁移,回滚不需要动数据库。
@@ -113,7 +127,7 @@ journalctl -u nbdpsy-api -f                      # API 实时日志
 journalctl -u nbdpsy-worker -f                   # worker/supervisor 实时日志
 journalctl -u nbdpsy-worker --since "10 min ago" --no-pager
 systemctl status nbdpsy-api nbdpsy-worker        # 进程态 + 最近日志摘要
-bash scripts/check_no_inflight.sh                # 当前未完成任务明细
+bash scripts/check_no_inflight.sh                # 仅发布与浏览器任务，视频任务和片段见第三节
 ps -ef | grep -E "app.worker|app.account_worker|camoufox" | grep -v grep   # 子进程树
 ```
 

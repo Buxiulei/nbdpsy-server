@@ -240,10 +240,6 @@ DEFAULT_ACTIVITY_KEYWORDS = (
 # 正文里的话题实体形如 ``#身边的心理学[话题]#``(设计 2.7),从提交前后的正文差里提取
 _TOPIC_PATTERN = re.compile(r"#([^#\[\]]+)\[话题\]#")
 
-# 破坏性编辑步的 applied 键(编辑设计 3.2),**元组顺序就是执行顺序**(编辑设计 4.2:
-# 图片在文本之前——最可能失败的先做,弃提交尽早发生;正文在活动之前——活动往正文末尾
-# 追加话题,反过来 Ctrl+A 会把刚注入的话题一并清掉)。
-_EDIT_STEP_KEYS = ("image_remove", "image_add", "title", "content")
 _IMAGE_STEP_KEYS = ("image_remove", "image_add")
 # 弃提交时"因前序失败压根没执行"的项(编辑设计 4.4):与"执行了但失败"必须能区分开,
 # 否则调用方会以为我们真的动过它。
@@ -2823,7 +2819,7 @@ def _run_edit_steps(
     images_before: Optional[int],
     tail_topics: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """按 ``_EDIT_STEP_KEYS`` 顺序跑破坏性编辑步;**任一失败立刻停手**(编辑设计 4.4)。
+    """依次执行请求中的删图、加图、标题和正文编辑，任一步失败立刻停止(编辑设计 4.4)。
 
     Returns:
         ``{"outcomes": {键: 步骤结果}, "aborted": bool, "abort_reason": str|None,
