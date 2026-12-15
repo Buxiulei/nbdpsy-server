@@ -94,6 +94,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 
+from app.browser.dropdown_row import resolve_option
 from app.browser.topic_dropdown import (
     MAX_ITEMS_PER_LAYER,
     MAX_LAYERS,
@@ -105,7 +106,7 @@ from app.browser.topic_dropdown import (
 MAX_MENTION_TEXT = 50
 
 # ``mentions_failed[].reason`` 的**全集**(自由文本的 ``exception: …`` 除外),分两族:
-# 前 5 个是 @ 独有的,带 ``mention_`` 前缀;后 2 个**与话题路径同码同处置**,故意不加
+# 前面是 @ 独有的,带 ``mention_`` 前缀;后 2 个**与话题路径同码同处置**,故意不加
 # 前缀 —— 同一件事(正文框没找到 / 点不进去)不该有两个码,注册表里也只该有一条。
 #
 # 它不是给代码读的枚举(判据里照旧写字面量,读起来才直白),而是**契约的单一来源**:
@@ -119,6 +120,7 @@ MENTION_FAILURE_REASONS = (
     "mention_not_anchored",
     "mention_body_limit_exceeded",
     "mention_editor_length_unknown",
+    "mention_input_mismatch",
     "content_box_not_found",
     "content_box_focus_failed",
 )
@@ -145,7 +147,7 @@ OFFICIAL_HINTS = (
 # 两处增量都不值得去动已在生产上跑稳的话题采集脚本(改共用脚本 = 让话题跟着 @ 一起
 # 承担回归风险),故本模块另起一份。
 COLLECT_MENTION_LAYERS_JS = r"""
-(name) => {
+(name, keep) => {
     const HINTS = OFFICIAL_HINTS_JSON;
     // class 在 SVG 元素上是 SVGAnimatedString,取 baseVal 才是字符串
     const clsOf = (n) => {
@@ -233,11 +235,13 @@ COLLECT_MENTION_LAYERS_JS = r"""
             if (!t || t.length > 60) continue;
             const r = row.getBoundingClientRect();
             if (r.width <= 5 || r.height <= 5 || r.height >= 140) continue;
+            const official = officialOf(row);
             items.push({
                 text: t,
                 x: r.x + r.width / 2,
                 y: r.y + r.height / 2,
-                official: officialOf(row),
+                official,
+                ...(keep && {row_index: keep(el, row, t, () => officialOf(row) === official)}),
             });
             if (items.length >= MAX_ITEMS) break;
         }
@@ -345,6 +349,7 @@ def select_mention_option(payload: Optional[Dict[str, Any]], name: str,
                 "y": best.get("y"),
                 "matched": (best.get("text") or "").strip(),
                 "official": bool(best.get("official")),
+                **({"row_index": best["row_index"]} if "row_index" in best else {}),
             }
 
     with_items = [ly for ly in accepted if (ly.get("items") or [])]
@@ -361,6 +366,10 @@ def select_mention_option(payload: Optional[Dict[str, Any]], name: str,
     out: Dict[str, Any] = {"success": False, "reason": reason}
     out.update(_forensics(focus, layers, rejected))
     return out
+
+
+def resolve_mention_option(page, name, editor_rect=None):
+    return resolve_option(page, COLLECT_MENTION_LAYERS_JS, select_mention_option, name, editor_rect)
 
 
 # =============================================================================
@@ -402,6 +411,7 @@ MAX_ANCHOR_HTML = 400
 # 元素上,也可能挂在外面那层 mention node 上,哪一层没有取证,所以两种都交给 Python 判。
 COLLECT_MENTION_ANCHORS_JS = r"""
 (el, name) => {
+    if (!el.isConnected) throw new Error('正文编辑器已脱离页面');
     // 归一**两边都做**:目标昵称也过同一个 norm。只归一 DOM 那侧、拿未归一的目标去比,
     // 两边就不在同一尺度上 —— 本仓 2026-08-17 刚因此让带多话题的正文回写全部报假失败
     // (归一了回读值、拿原始请求值比前缀)。这里的对称性由 Python 侧再做一遍兜底。
@@ -424,24 +434,29 @@ COLLECT_MENTION_ANCHORS_JS = r"""
     const want = norm(name);
     const WINDOW = want.length + 1 + SLACK;   // '@' + 昵称 + 余量
     const nodes = [];
-    for (const n of el.querySelectorAll('*')) {
+    // 新增的 @ 位于末尾，不能让前面同名的旧锚点挤占全部名额。
+    const prefix = document.createRange();
+    prefix.selectNodeContents(el);
+    for (const n of Array.from(el.querySelectorAll('*')).reverse()) {
         const t = norm(n.textContent);
         if (!t || t.indexOf(want) < 0 || t.length > WINDOW) continue;
         const chain = [];
         let p = n;
         while (p && p !== el && chain.length < 4) {
+            prefix.setEndBefore(p);
             chain.push({
                 tag: p.tagName,
+                start: prefix.toString().length,
                 text: norm(p.textContent).slice(0, 80),
                 attrs: attrsOf(p),
                 html: (p.outerHTML || '').slice(0, HTML_CAP),
             });
             p = p.parentElement;
         }
-        nodes.push({text: t, chain: chain});
+        nodes.unshift({text: t, chain: chain});
         if (nodes.length >= 12) break;
     }
-    return {nodes: nodes};
+    return {nodes, text: el.textContent};
 }
 """.replace("SLACK", str(ANCHOR_TEXT_SLACK)).replace("HTML_CAP", str(MAX_ANCHOR_HTML))
 
@@ -478,7 +493,7 @@ def normalize_mention_text(text: str) -> str:
     return " ".join(_ZERO_WIDTH_RE.sub("", text or "").split())
 
 
-def _identity_of(attrs: Dict[str, Any]) -> Optional[tuple]:
+def _identity_of(attrs: Dict[str, Any], target: str) -> Optional[tuple]:
     """从一个元素的属性表里取 ``(user_id, 取自哪个属性)``;取不到返回 None。"""
     # JSON 属性路排最前:它是唯一有编辑态生产取证的形态(job 349),MENTION_ID_ATTRS
     # 则全是无取证的猜测名 —— 若真锚点元素同时挂着 tiptap 内部 data-id 与 data-user,
@@ -494,15 +509,22 @@ def _identity_of(attrs: Dict[str, Any]) -> Optional[tuple]:
             continue  # 截断/损坏的 JSON:取不出就走下一路,宁可漏报也不谎报
         if not isinstance(data, dict):
             continue
+        # 可见文字与平台记录的昵称冲突时，同一元素上的其他属性也不能作证。
+        if "nickname" in data and normalize_mention_text(str(data["nickname"])) != target:
+            return None
         for id_key in _MENTION_JSON_ID_KEYS:
             value = data.get(id_key)
-            if isinstance(value, int):
+            if type(value) is int:
                 value = str(value)
             # 只认字符串:嵌套 dict/list/bool 被 str() 强转成 repr 串照样落库,是
             # 「宁可漏报也不谎报」的反面,还会截断本可能救回正确 id 的 href 兜底路
             if isinstance(value, str) and value.strip():
                 return value.strip(), f"{key}.{id_key}"
     for key in MENTION_ID_ATTRS:
+        # 普通富文本节点的 data-id 常常只是编辑器内部编号。
+        if (key == "data-id" and "mention" not in str(attrs.get("class", "")).split()
+                and attrs.get("data-type") != "mention"):
+            continue
         value = str(attrs.get(key) or "").strip()
         if value:
             return value, key
@@ -560,7 +582,7 @@ def select_mention_anchor(payload: Optional[Dict[str, Any]], name: str) -> Dict[
             # data-id 借来一用,死 @ 就会被判成 applied —— 那正是本次要修的病。
             if target not in text or len(text) > window:
                 continue
-            identity = _identity_of(level.get("attrs") or {})
+            identity = _identity_of(level.get("attrs") or {}, target)
             if identity:
                 user_id, via = identity
                 return {

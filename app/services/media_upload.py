@@ -10,27 +10,35 @@
 每片独立成 ``{index:06d}.part`` 则:同 index 重传天然覆盖(幂等)、零并发写竞争、
 ``complete`` 能按"分片集合是否齐全 + 每片长度对不对"精确逮住缺片。多一次拷贝换这个,值。
 
-**为什么不建 DB 表**:session 元数据创建时写一次 JSON 之后只读(分片写入不碰它),
-没有可变共享状态,也就没有并发写竞争;TTL 清理走目录 mtime 扫描。为它加一张表和一次
-迁移,是为不存在的问题增加实体。
+session 元数据只写一次。写片、拼接和过期回收按目录加锁，定时发布、
+等待重试和正在发布的任务仍引用视频、音频或封面时保留整个目录。
 
 目录布局:``DATA_DIR/uploads/media/{upload_id}/`` 下 ``meta.json`` + ``NNNNNN.part``,
 ``complete`` 后同目录产出真实文件名的成品,其绝对路径即 publish 的 ``video`` 参数。
 """
 
+import base64
+import fcntl
 import hashlib
 import json
+import os
 import secrets
 import shutil
+import sqlite3
 import time
+from contextlib import closing, contextmanager
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from loguru import logger
+from PIL import Image
 
+from app.auth.context import AccessDenied
 from app.core.config import settings
 from app.core.errors import NotFoundError
 from app.publish.policy import XHS_AUDIO_EXTENSIONS, XHS_VIDEO_EXTENSIONS
+from app.services.browser_jobs_repo import current_db_path
 
 # 播客音频扩展名(与视频白名单并列;平台侧上限 1GB,配置在 UPLOAD_AUDIO_MAX_MB)。
 # 别名到 policy 里那份**唯一**定义:发布入口(audio_reject)与上传通道必须认同一套
@@ -44,6 +52,7 @@ MAX_CHUNK_BYTES = 90 * 1024 * 1024
 # 分片文件名:定长零填充,保证目录序 = 分片序
 _PART_FMT = "{:06d}.part"
 _META_NAME = "meta.json"
+_MAX_COVER = 10 * 1024 * 1024
 
 
 def _media_root() -> Path:
@@ -150,12 +159,49 @@ def create_session(
 def _load_meta(upload_id: str, operator_id: int) -> Dict[str, Any]:
     """读 session 元数据并校验归属;不存在 → NotFoundError,不是你的 → PermissionError。"""
     meta_path = session_dir(upload_id) / _META_NAME
-    if not meta_path.is_file():
-        raise NotFoundError(f"上传会话 {upload_id} 不存在(可能已完成或已过期清理)")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise NotFoundError("上传会话不存在或已过期") from exc
     if int(meta.get("operator_id", -1)) != int(operator_id):
         raise PermissionError(f"上传会话 {upload_id} 不属于当前调用方")
     return meta
+
+
+@contextmanager
+def _locked(directory: Path, *, wait: bool = True):
+    """同一上传的写片、拼接和清理互斥。锁在目录上，不创建影响 TTL 的文件。"""
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError as exc:
+        raise NotFoundError("上传会话不存在或已过期") from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        if not directory.is_dir():
+            raise NotFoundError("上传会话已过期")
+        yield
+    finally:
+        os.close(fd)
+
+
+def prepare_for_publish(operator_id: int, *paths: str | None) -> None:
+    """入队前重新核对上传归属和文件，并刷新 TTL，覆盖到发布任务提交完成。"""
+    root = _media_root().resolve()
+    for raw in paths:
+        if not raw:
+            continue
+        path = Path(raw.strip()).resolve()
+        directory = path.parent
+        if directory.parent != root:
+            continue  # 原有的服务器本地文件
+        with _locked(directory):
+            try:
+                _load_meta(directory.name, operator_id)
+            except PermissionError as exc:
+                raise AccessDenied("不能使用其他运营者上传的媒体") from exc
+            if not path.is_file():
+                raise NotFoundError("上传文件已过期，请重新上传")
+            os.utime(directory, None)
 
 
 def write_chunk(
@@ -181,24 +227,66 @@ def write_chunk(
             f"分片长度不符:末片收到 {len(data)} 字节,超过 chunk_size {chunk_size}"
         )
     part = session_dir(upload_id) / _PART_FMT.format(index)
-    # 先写临时文件再原子 rename:重传与读取并发时不会读到写了一半的片
-    tmp = part.with_suffix(".part.tmp")
-    tmp.write_bytes(data)
-    tmp.replace(part)
+    with _locked(part.parent):
+        if (part.parent / meta["filename"]).is_file():
+            raise ValueError("分片已拼接，不能覆盖成品")
+        tmp = part.with_suffix(".part.tmp")
+        tmp.write_bytes(data)
+        tmp.replace(part)
     return {"index": index, "size": len(data), "chunk_count": total}
 
 
+def _decode_cover(uri: str) -> tuple[str, bytes]:
+    header, _, payload = uri.partition(",")
+    extensions = {"jpeg": "jpg", "png": "png", "webp": "webp"}
+    kind = next((k for k in extensions if header == f"data:image/{k};base64"), None)
+    if not kind or len(payload) > 4 * ((_MAX_COVER + 2) // 3):
+        raise ValueError("封面须为不超过 10 MiB 的 JPEG、PNG 或 WebP 图片")
+    try:
+        raw = base64.b64decode(payload, validate=True)
+        if not raw or len(raw) > _MAX_COVER:
+            raise ValueError
+        with Image.open(BytesIO(raw), formats=[kind.upper()]) as image:
+            image.verify()
+        with Image.open(BytesIO(raw), formats=[kind.upper()]) as image:
+            image.load()
+    except (ValueError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError("封面图片损坏、格式不符或尺寸过大") from exc
+    return f"cover-{hashlib.sha256(raw).hexdigest()}.{extensions[kind]}", raw
+
+
 def complete_session(
-    upload_id: str, operator_id: int, sha256: Optional[str] = None
+    upload_id: str, operator_id: int, sha256: Optional[str] = None,
+    cover_image: str | None = None,
 ) -> Dict[str, Any]:
+    """完成视频或音频。封面只存入同一私有会话，重试不会覆盖其他版本。"""
+    directory = session_dir(upload_id).resolve()
+    with _locked(directory):
+        meta = _load_meta(upload_id, operator_id)
+        if cover_image is not None and meta["kind"] != "video":
+            raise ValueError("仅视频上传支持附加封面")
+        cover = _decode_cover(cover_image) if cover_image is not None else None
+        result = _assemble(directory, meta, sha256)
+        if cover:
+            name, data = cover
+            target = directory / name
+            if not target.exists():
+                tmp = target.with_suffix(".tmp")
+                tmp.write_bytes(data)
+                tmp.replace(target)
+            result["cover_path"] = str(target)
+        os.utime(directory, None)
+        return result
+
+
+def _assemble(directory: Path, meta: dict, sha256: str | None) -> dict:
     """校验分片齐全后按序拼接,返回 ``{path, size, kind, filename}``。
 
     校验三件事,任一不过就不产出成品(**绝不把半截文件交出去让发布链路去炸**):
     ① 分片集合齐全(缺哪片就报哪片);② 拼出来的总长与 ``total_size`` 一致;
     ③ 给了 ``sha256`` 就逐字节校验和。
     """
-    meta = _load_meta(upload_id, operator_id)
-    directory = session_dir(upload_id)
+    upload_id = meta["upload_id"]
     total = int(meta["chunk_count"])
 
     # 幂等:成品已在就直接返回同一个 path。这不是顺手加的健壮性 —— 网络抖动下调用方
@@ -207,6 +295,10 @@ def complete_session(
     # 归属校验在 _load_meta 里已经做过,幂等不放宽访问控制。
     done = directory / meta["filename"]
     if done.is_file():
+        if sha256:
+            with done.open("rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != sha256.lower():
+                    raise ValueError("sha256 校验失败，已拼接文件与本次请求不符")
         return {
             "upload_id": upload_id,
             "path": str(done),
@@ -223,7 +315,8 @@ def complete_session(
             f"请补传缺失分片后再调 complete"
         )
 
-    target = directory / meta["filename"]
+    # 校验完再原子替换，进程中断时下一次 complete 不能拿到半截成品。
+    target = directory / ".assembling"
     digest = hashlib.sha256() if sha256 else None
     written = 0
     with open(target, "wb") as out:
@@ -240,7 +333,7 @@ def complete_session(
                         digest.update(buf)
 
     expected = int(meta["total_size"])
-    if expected and written != expected:
+    if written != expected:
         target.unlink(missing_ok=True)
         raise ValueError(f"拼接后总长 {written} 字节,与声明的 total_size {expected} 不符")
     if digest is not None and digest.hexdigest() != sha256.lower():
@@ -249,17 +342,29 @@ def complete_session(
             f"sha256 校验失败:实际 {digest.hexdigest()},声明 {sha256.lower()}"
         )
 
+    target.replace(done)
     # 成品已产出,分片碎片没用了,当场清掉(省一倍磁盘)
     for i in range(total):
         (directory / _PART_FMT.format(i)).unlink(missing_ok=True)
-    logger.info(f"[media_upload] session {upload_id} 完成,成品 {target}({written} 字节)")
+    logger.info(f"[media_upload] session {upload_id} 完成({written} 字节)")
     return {
         "upload_id": upload_id,
-        "path": str(target),
+        "path": str(done),
         "size": written,
         "kind": meta["kind"],
         "filename": meta["filename"],
     }
+
+
+def _active_media_dirs() -> set[Path]:
+    """只读在用路径，含仍需等待排期、重试或正在发布的任务。"""
+    uri = Path(current_db_path()).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+        rows = db.execute(
+            "SELECT video_path, audio_path, cover_path FROM publish_jobs "
+            "WHERE status NOT IN ('published', 'failed', 'canceled')"
+        )
+        return {Path(path).resolve().parent for row in rows for path in row if path}
 
 
 def sweep_expired_sessions(ttl_hours: Optional[int] = None) -> int:
@@ -276,13 +381,29 @@ def sweep_expired_sessions(ttl_hours: Optional[int] = None) -> int:
         return 0
     cutoff = time.time() - hours * 3600
     removed = 0
+    protected = None
     for directory in root.iterdir():
         try:
-            if not directory.is_dir() or directory.stat().st_mtime >= cutoff:
+            if not directory.is_dir() or directory.is_symlink() or directory.stat().st_mtime >= cutoff:
                 continue
-            shutil.rmtree(directory, ignore_errors=True)
-            removed += 1
-        except OSError:
+            with _locked(directory, wait=False):
+                if directory.stat().st_mtime >= cutoff:
+                    continue
+                # 纯分片还不能被发布，直接回收。已有成品时必须先确认未被引用。
+                if protected is None and any(
+                    classify_media_kind(p.name) or p.name.startswith("cover-")
+                    for p in directory.iterdir()
+                ):
+                    try:
+                        protected = _active_media_dirs()
+                    except (OSError, sqlite3.Error, ValueError):
+                        logger.warning("[media_upload] 无法确认媒体引用，暂停清理")
+                        break
+                if protected and directory.resolve() in protected:
+                    continue
+                shutil.rmtree(directory)
+                removed += 1
+        except (OSError, NotFoundError):
             continue  # 单个目录删不掉就跳过,不影响其余
     if removed:
         logger.info(f"[media_upload] 清理过期上传会话 {removed} 个(TTL {hours}h)")

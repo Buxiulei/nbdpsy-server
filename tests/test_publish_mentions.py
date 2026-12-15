@@ -27,6 +27,7 @@ class 表示红V"在真号 DOM 上**尚未取证**(本功能不做真号验证,�
 """
 
 import json
+from unittest.mock import Mock
 
 import app.core.db as db_module
 from app.browser.atomic_tasks import (
@@ -527,11 +528,24 @@ class _MentionEl:
     def bounding_box(self):
         return dict(_EDITOR_RECT)
 
+    def evaluate_handle(self, js, arg):
+        return Mock()
+
     def evaluate(self, js, arg=None):
         """正文回读只走元素级 evaluate(锚在编辑器上,右侧预览面板的镜像根本进不来)。"""
+        from app.browser.editor_input import EDITOR_END_JS
+
+        if js == EDITOR_END_JS:
+            return {"text": self._page.body, "plain": self._page.body}
         assert "chain" in js, f"意料外的正文框 evaluate: {js[:60]}"
         self._page.calls.append(("anchor", arg))
-        return self._page.anchors(arg)
+        result = self._page.anchors(arg)
+        result["text"] = self._page.body
+        prefix = self._page.body.removesuffix("@" + arg)
+        for node in result["nodes"]:
+            for level in node["chain"]:
+                level.setdefault("start", len(prefix.encode("utf-16-le")) // 2)
+        return result
 
 
 class _MentionPage:
@@ -558,11 +572,22 @@ class _MentionPage:
                         else (self._panels[0] if self._panels else False))
             self.calls.append(("panel", open_now))
             return {"panels": [_panel()] if open_now else []}
+        raise AssertionError(f"意料外的页面 evaluate: {js[:50]}")
+
+    def evaluate_handle(self, js, arg):
         self.calls.append(("collect", arg))
-        return self._collect(arg)
+        result = self._collect(arg)
+        for layer in result["layers"]:
+            for i, item in enumerate(layer["items"]):
+                item["row_index"] = i
+        handle = Mock()
+        handle.evaluate.return_value = result
+        return handle
 
     def press(self, key):
         self.keys.append(key)
+        if key == "Backspace":
+            self.body = self.body[:-1]
 
 
 class _MentionHuman:
@@ -662,10 +687,51 @@ def test_step6b_clicked_but_dead_mention_is_not_applied():
     assert dead and dead[0]["reason"] == "mention_not_anchored"
     # 取证:当场 outerHTML 进回执 —— 编辑态结构没取证过,下次一看就知道它长什么样
     assert "@心理薯" in dead[0]["anchor_html"]
-    # 死 @ **不回删**:检出为假阴性时盲删会啃掉正文(chip 是 atomic node,一下删一整块)
-    assert _page.keys.count("Backspace") == 0
+    # 确认是本次粘贴的纯文本，可以逐键撤回，前后已生效的 @ 不受影响。
+    assert _page.body == "正文内容 @人文薯 @薯队长"
     # 后面那个照常 @,整步照常 success
     assert len([c for c in human.clicks if "@ 选项" in c[1]]) == 3
+
+
+def test_read_mention_anchor_requires_a_new_exact_entity_with_user_id():
+    from app.browser.atomic_tasks import XHSPublishAtomicTasks
+
+    tasks = XHSPublishAtomicTasks.__new__(XHSPublishAtomicTasks)
+    before = "🙂正文 @演示"
+    editor = Mock()
+    old = _anchored("演示")["nodes"][0]
+    old["chain"][0]["start"] = 5
+    start = len((before + " ").encode("utf-16-le")) // 2
+
+    def read(attrs, text="@演示", tag="A"):
+        new = _anchor_node(text, [(tag, text, attrs)])
+        new["chain"][0]["start"] = start
+        editor.evaluate.return_value = {"nodes": [old, new], "text": before + " " + text}
+        return tasks._read_mention_anchor(editor, "演示", timeout=0, before=before)
+
+    assert not read({})["success"]
+    assert not read({"data-user-id": ""})["success"]
+    assert not read({"data-id": "unrelated"}, tag="SPAN")["success"]
+    assert not read({"data-user": '{"nickname":"别的号","userId":"other"}'})["success"]
+    assert not read({"data-user": '{"userId":true}'})["success"]
+    assert not read({"data-user-id": "other"}, "@演示官方")["success"]
+    assert read({"data-user-id": "new"})["user_id"] == "new"
+
+
+def test_cleanup_stops_on_unverified_text_and_after_losing_focus():
+    from app.browser.editor_input import cleanup_editor_suffix
+
+    page = Mock()
+    editor = Mock()
+    added = {"text": "正文 @演示", "plain": " @演示"}
+    for state in [None, {**added, "plain": ""}, {**added, "text": "正文已改 @演示"}]:
+        editor.evaluate.return_value = state
+        assert not cleanup_editor_suffix(page, editor, "正文", " @演示")
+    page.keyboard.press.assert_not_called()
+    # 第一键后同一编辑器已失焦，不能继续按剩余三键。
+    editor.evaluate.side_effect = [added, added, None]
+    assert not cleanup_editor_suffix(page, editor, "正文", " @演示")
+    assert [c.args[0] for c in page.keyboard.press.call_args_list] == ["Escape", "Backspace"]
 
 
 def test_step6b_waits_for_the_panel_to_close_before_typing_the_next_at():

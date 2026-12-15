@@ -224,3 +224,82 @@ def test_topic_menu_replaced_between_query_and_click(task, monkeypatch):
     assert not page.evaluate("!!window.clicked")
     assert result["topics_failed"][0]["reason"] == "no_exact_match"
     assert page.locator(".tiptap").inner_text().strip() == "正文"
+
+
+@pytest.mark.parametrize("name, topic_id, label, applied", [
+    ("日常", "17", "#日常", True), ("日常", "", "#日常", False),
+    ("其他", "17", "#日常", False), ("日常", "17", "#其他", False),
+])
+def test_legacy_topic_needs_a_new_matching_entity_in_this_editor(task, name, topic_id, label, applied):
+    page = task.page
+    page.set_content("""
+        <div id=editor contenteditable=true>正文<a contenteditable=false
+            data-topic='{"id":"old","name":"日常"}'>#日常</a>结尾</div>
+        <div id=panel style="position:absolute;top:150px;width:240px">
+            <div id=row>#日常</div><div>#日常记录</div>
+        </div>
+        <script>
+            window.backspaces = 0;
+            document.onkeydown = e => { if (e.key === 'Backspace') backspaces++ };
+            row.onmousedown = e => e.preventDefault();
+            row.onclick = e => {
+                window.chosen = e.isTrusted;
+                editor.lastChild.innerHTML = '<a contenteditable=false></a>';
+                editor.lastChild.firstChild.textContent = window.link.label;
+                editor.lastChild.firstChild.dataset.topic = JSON.stringify(window.link);
+                getSelection().collapse(editor, editor.childNodes.length);
+                panel.remove();
+            };
+        </script>
+    """)
+    page.evaluate("data => window.link = data", {"id": topic_id, "name": name, "label": label})
+    result = task.step6_set_publish_options(["日常"])
+    assert page.evaluate("window.chosen")
+    assert result["topics_applied"] == (["日常"] if applied else [])
+    assert [f["reason"] for f in result["topics_failed"]] == (
+        [] if applied else ["topic_link_not_created"]
+    )
+    assert page.evaluate("backspaces") == 0
+    assert page.locator("#editor a").count() == 2
+
+
+def test_topic_input_stops_if_focus_moves_before_enter(task):
+    page = task.page
+    page.set_content("""
+        <div id=editor contenteditable=true>正文</div><textarea id=other>不要改我</textarea>
+        <script>
+            editor.onkeyup = e => { if (e.key === 'End') other.focus() };
+        </script>
+    """)
+    result = task.step6_set_publish_options(["#日常", "生活"])
+    assert page.locator("#other").input_value() == "不要改我"
+    assert not result["topics_applied"]
+    assert [f["tag"] for f in result["topics_failed"]] == ["日常", "生活"]
+
+
+def test_topic_cleanup_preserves_a_body_ending_with_the_same_emoji(task):
+    body = "正文#日常👨‍👩‍👧‍👧"
+    task.page.set_content(f'<div id=editor contenteditable=true>{body}</div>')
+    result = task.step6_set_publish_options(["日常👨‍👩‍👧‍👧"])
+    assert result["topics_failed"][0]["tag"] == "日常👨‍👩‍👧‍👧"
+    assert task.page.locator("#editor").inner_text().strip() == body
+
+
+def test_late_id_on_an_old_topic_is_not_new_selection(task):
+    page = task.page
+    page.set_content("""
+        <div id=editor class="tiptap ProseMirror" contenteditable=true>正文<a id=old
+            data-topic='{"name":"日常"}' contenteditable=false>#日常</a>结尾</div>
+        <div id="creator-editor-topic-container" style="position:absolute;top:150px">
+            <div class="item"><span class="name" id="term">#日常</span></div>
+        </div>
+        <script>
+            term.onmousedown = e => e.preventDefault();
+            term.onclick = () => { old.dataset.topic = JSON.stringify({id:"17", name:"日常"}) };
+        </script>
+    """)
+    result = task.step6_set_publish_options(["日常"])
+    assert "17" in page.locator("#old").get_attribute("data-topic")
+    assert not result["topics_applied"]
+    assert result["topics_failed"][0]["reason"] == "topic_link_not_created"
+    assert page.locator("#editor").inner_text().strip() == "正文#日常结尾"

@@ -12,9 +12,16 @@
 - 未完成 session 有 TTL,不会把磁盘吃满。
 """
 
+import base64
 import hashlib
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from app.services import media_upload as mu
 
@@ -384,3 +391,130 @@ def test_creating_a_session_lazily_sweeps_expired_ones(root):
 
     assert not mu.session_dir(stale["upload_id"]).exists()
     assert mu.session_dir(fresh["upload_id"]).exists()
+
+
+def _cover(mime="png", color="teal"):
+    data = BytesIO()
+    Image.new("RGB", (32, 32), color).save(data, format=mime.upper())
+    return f"data:image/{mime};base64," + base64.b64encode(data.getvalue()).decode()
+
+
+def test_video_complete_replay_concurrent_covers(root):
+    uid = _mk(root, b"abcd")[0]["upload_id"]
+    mu.write_chunk(uid, 0, b"abcd", 1)
+    covers = [_cover(), _cover("jpeg"), _cover("webp")]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda c: mu.complete_session(uid, 1, cover_image=c), covers * 2))
+    assert sum(not r.get("already_completed") for r in results) == 1
+    assert len({r["cover_path"] for r in results}) == 3
+    for result, cover in zip(results, covers * 2):
+        output = Path(result["cover_path"])
+        assert output.parent == Path(result["path"]).parent == mu.session_dir(uid)
+        assert output.read_bytes() == base64.b64decode(cover.split(",")[1])
+    assert "cover_path" not in mu.complete_session(uid, 1)
+    with pytest.raises(PermissionError):
+        mu.complete_session(uid, 2, cover_image=covers[0])
+    with pytest.raises(ValueError, match="sha256"):
+        mu.complete_session(uid, 1, sha256="0" * 64, cover_image=covers[0])
+
+
+def test_video_cover_rejects_invalid_or_audio(root):
+    uid = _mk(root, b"abcd")[0]["upload_id"]
+    mu.write_chunk(uid, 0, b"abcd", 1)
+    for bad in ("", "data:image/png;base64,xx", "data:image/png;base64,ZmFrZQ==",
+                _cover().replace("png", "jpeg"), "data:image/png;base64," + "A" * 14_000_000):
+        with pytest.raises(ValueError, match="封面"):
+            mu.complete_session(uid, 1, cover_image=bad)
+    assert not (mu.session_dir(uid) / "a.mp4").exists()
+    audio = mu.create_session("a.mp3", 4, 1)["upload_id"]
+    mu.write_chunk(audio, 0, b"abcd", 1)
+    with pytest.raises(ValueError, match="视频"):
+        mu.complete_session(audio, 1, cover_image=_cover())
+    assert mu.complete_session(audio, 1)["kind"] == "audio"
+
+
+def test_sweep_protects_cover_even_if_video_missing_and_db_unavailable(root, monkeypatch):
+    uid = _mk(root, b"abcd")[0]["upload_id"]
+    mu.write_chunk(uid, 0, b"abcd", 1)
+    result = mu.complete_session(uid, 1, cover_image=_cover())
+    Path(result["path"]).unlink()
+    directory = mu.session_dir(uid)
+    old = time.time() - 25 * 3600
+    os.utime(directory, (old, old))
+    monkeypatch.setattr(mu, "current_db_path", lambda: str(root / "missing.db"))
+    assert mu.sweep_expired_sessions(24) == 0
+    assert Path(result["cover_path"]).is_file()
+    assert not (root / "missing.db").exists()
+
+
+def test_sweep_skips_locked_session(root):
+    uid = _mk(root, b"abcd")[0]["upload_id"]
+    directory = mu.session_dir(uid)
+    old = time.time() - 25 * 3600
+    os.utime(directory, (old, old))
+    with mu._locked(directory):
+        assert mu.sweep_expired_sessions(24) == 0
+    assert mu.sweep_expired_sessions(24) == 1
+
+
+async def test_video_private_cover_protected_until_publish_finishes(root, monkeypatch):
+    import app.core.db as db
+    from app.models import PublishJob
+    from app.services import operator_service
+    from tests.rest_helpers import ADMIN_KEY, bearer, make_operator, rest_client, seed_account
+
+    async with rest_client(root, monkeypatch) as client:
+        account = await seed_account("测试", "owner", [{"name": "a1", "value": "v"}])
+        auth = bearer(ADMIN_KEY)
+        other = "test-other"
+        other_id = await make_operator(other)
+        async with db.async_session() as s:
+            await operator_service.grant_access(s, other_id, account, None)
+        session = (await client.post("/api/uploads/media-sessions", headers=auth, json={
+            "filename": "内容.mp4", "total_size": 4,
+        })).json()
+        url = "/api/uploads/media-sessions/" + session["upload_id"]
+        assert (await client.put(url + "/chunks/0", headers=auth, content=b"data")).status_code == 200
+        body = {"cover_image": _cover()}
+        assert (await client.post(url + "/complete", headers=bearer(other), json=body)).status_code == 403
+        result = (await client.post(url + "/complete", headers=auth, json=body)).json()
+        private = Path(result["cover_path"])
+        assert (await client.get("/uploads/media/" + private.parent.name + "/" + private.name)).status_code == 404
+        payload = {"account_id": account, "title": "测试", "content": "内容",
+                   "video": result["path"], "cover": str(private)}
+        denied = await client.post("/api/publish-jobs", headers=bearer(other), json=payload)
+        assert denied.status_code == 403
+        r = await client.post("/api/publish-jobs", headers=auth, json=payload)
+        assert r.status_code == 202, r.text
+        job_id = r.json()["job_id"]
+        detail = (await client.get(f"/api/publish-jobs/{job_id}", headers=auth)).json()
+        assert detail["media_type"] == "video" and "cover_path" not in detail and "video_path" not in detail
+        old = time.time() - 25 * 3600
+        os.utime(private.parent, (old, old))
+        assert mu.sweep_expired_sessions(24) == 0
+        async with db.async_session() as s:
+            job = await s.get(PublishJob, job_id)
+            job.status = "publishing"
+            job.video_path = None  # 只引用封面也不能删
+            await s.commit()
+            Path(result["path"]).unlink()
+            os.utime(private.parent, (old, old))
+            assert mu.sweep_expired_sessions(24) == 0
+            assert private.is_file()
+            job.status = "published"
+            await s.commit()
+        assert mu.sweep_expired_sessions(24) == 1
+        assert not private.exists()
+
+
+def test_job_media_type_excludes_paths_and_empty_posts():
+    from app.http.publish_rest import _job_view
+    from app.models import PublishJob
+
+    for kind, fields in (("video", {"video_path": "/private/a.mp4"}),
+                         ("audio", {"audio_path": "/private/a.wav"}),
+                         ("image", {"images_json": '["/private/a.jpg"]'}),
+                         (None, {"images_json": "[]"})):
+        result = _job_view(PublishJob(status="published", **fields))
+        assert result.get("media_type") == kind
+        assert "/private" not in str(result)

@@ -14,6 +14,7 @@
 (manifest 只列 /api/* 鉴权端点)。
 """
 
+import asyncio
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -107,13 +108,16 @@ MANIFEST_ENTRIES = [
         "params": {
             "upload_id": "path,str",
             "sha256": "body,str|None(给了就逐字节校验,强烈建议给)",
+            "cover_image": "body,str|None(仅视频，JPEG/PNG/WebP 的 base64 data URI，解码后最多 10 MiB)",
         },
-        "returns": "{upload_id, path, size, kind, filename, already_completed?}——"
+        "returns": "{upload_id, path, size, kind, filename, cover_path?, already_completed?}——"
                     "path 直接当 publish 的 video 参数;already_completed:true 表示这次是"
                     "幂等重放,不是重新拼的",
-        "errors": "422=分片不齐(报缺哪片)/ 总长与 total_size 不符 / sha256 对不上;"
+        "errors": "422=分片不齐(报缺哪片)/ 总长与 total_size 不符 / sha256 对不上 / 封面无效;"
                   "403=会话不属于你;404=会话不存在或已过期",
-        "notes": "三道校验都过才产出成品:分片集合齐全、拼接总长一致、sha256(若给)。"
+        "notes": "传 cover_image 时返回同会话私有 cover_path，供创建视频发布任务时填入 cover。"
+                 "已关联未完结发布任务的会话文件保留至任务结束。"
+                 "三道校验都过才产出成品:分片集合齐全、拼接总长一致、sha256(若给)。"
                  "**任一不过就不产出文件**,不会把半截文件交给你去发布。"
                  "**complete 是幂等的**:重复调用返回同一个 path(带 already_completed:true),"
                  "不报错也不重拼 —— 拿不到响应时放心重试。"
@@ -136,6 +140,7 @@ class MediaCompleteRequest(BaseModel):
     """收工入参;sha256 可选但强烈建议给(唯一能逮住静默损坏的手段)。"""
 
     sha256: str | None = None
+    cover_image: str | None = None
 
 
 @router.post("/api/uploads/images")
@@ -164,7 +169,8 @@ async def create_media_session(payload: MediaSessionRequest) -> dict:
     """开分片上传会话。扩展名/体积不合规 → ValueError,经 app 级处理器转 400→这里显式 422。"""
     operator = current_operator()
     try:
-        return media_upload.create_session(
+        return await asyncio.to_thread(
+            media_upload.create_session,
             payload.filename, payload.total_size, operator.id, payload.chunk_size
         )
     except ValueError as exc:
@@ -181,7 +187,7 @@ async def upload_media_chunk(upload_id: str, index: int, request: Request) -> di
     operator = current_operator()
     body = await request.body()
     try:
-        return media_upload.write_chunk(upload_id, index, body, operator.id)
+        return await asyncio.to_thread(media_upload.write_chunk, upload_id, index, body, operator.id)
     except NotFoundError:
         # NotFoundError 继承自 ValueError:不先放行就会被下面的 422 吞掉,
         # 「会话不存在」会伪装成「入参非法」,调用方查错方向。交 app 级处理器转 404。
@@ -199,7 +205,9 @@ async def complete_media_session(
     """校验并拼接分片,返回服务器侧成品路径(可直接当 publish 的 video 参数)。"""
     operator = current_operator()
     try:
-        return media_upload.complete_session(upload_id, operator.id, payload.sha256)
+        return await asyncio.to_thread(
+            media_upload.complete_session, upload_id, operator.id, payload.sha256, payload.cover_image
+        )
     except NotFoundError:
         # NotFoundError 继承自 ValueError:不先放行就会被下面的 422 吞掉,
         # 「会话不存在」会伪装成「入参非法」,调用方查错方向。交 app 级处理器转 404。

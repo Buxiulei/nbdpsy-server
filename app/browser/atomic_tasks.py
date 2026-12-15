@@ -29,16 +29,18 @@ from playwright.sync_api import Page, ElementHandle
 from loguru import logger
 
 from app.core.config import settings
+from app.browser.editor_input import cleanup_editor_suffix, read_editor_end, suffix_matches
 from app.browser.text_formatter import get_display_length, truncate_by_display
 from app.browser.selector_registry import get_default_registry
-from app.browser.topic_dropdown import COLLECT_LAYERS_JS, select_topic_option
+from app.browser import topic_dropdown
+from app.browser.dropdown_row import guarded_row
 from app.browser.mention_dropdown import (
     COLLECT_MENTION_ANCHORS_JS,
-    COLLECT_MENTION_LAYERS_JS,
     MENTION_PANEL_PROBE_JS,
     mention_panel_open,
+    normalize_mention_text,
+    resolve_mention_option,
     select_mention_anchor,
-    select_mention_option,
 )
 from app.browser.self_heal import SelfHealLocator
 from app.browser.visible_upload import choose_files
@@ -1913,247 +1915,178 @@ class XHSPublishAtomicTasks:
             )
         return focused
 
+    def _select_publish_topic(self, content_el, tag_name: str, before: str) -> dict:
+        """只点选本次输入的候选。新旧编辑器均须在正文中新增同名且带 ID 的实体。"""
+        tag_text = f"#{tag_name}"
+        # 旧的同名实体可能异步补齐 ID，不能只比总数。只认原文之后新挂载的实体。
+        new_link = r"""(el, [name, before]) => Array.from(
+            el.querySelectorAll('[data-topic][contenteditable=false]')
+        ).some(node => {
+            try {
+                const topic = JSON.parse(node.dataset.topic);
+                const validId = typeof topic.id === 'string' ? topic.id.trim() :
+                    Number.isSafeInteger(topic.id) && topic.id > 0;
+                const label = node.textContent.trim().replace(/^#/, '').replace(/\[话题\]#$/, '');
+                if (!validId || topic.name.replace(/^#/, '').trim() !== name ||
+                    label !== name || !node.getClientRects().length) return false;
+                const prefix = document.createRange();
+                prefix.selectNodeContents(el);
+                prefix.setEndBefore(node);
+                const text = prefix.toString().replace(/\u00a0/g, ' ');
+                return text.startsWith(before) && !text.slice(before.length).trim();
+            } catch { return false; }
+        })"""
+        if read_editor_end(content_el) != before:
+            return {"success": False, "reason": "topic_input_mismatch"}
+        self.human.type_text(content_el, tag_text, click_first=False)
+        for tick in range(7):
+            # 下拉内容异步返回，第一帧可能只有图片工具栏。
+            delay = (1.4, 1.8) if not tick else (0.6, 0.9)
+            self.human.wait(*delay, context="等待话题下拉")
+            if not suffix_matches(content_el, before, tag_text):
+                return {"success": False, "reason": "topic_input_mismatch"}
+            menu = self.page.query_selector("#creator-editor-topic-container:visible")
+            if menu:
+                labels = menu.eval_on_selector_all(
+                    ".item > .name", "els => els.map(el => el.innerText.trim())"
+                )
+                option = {
+                    "success": False,
+                    "reason": "no_exact_match" if labels else "topic_dropdown_not_shown",
+                    "candidates": labels[:10], "item_count": len(labels),
+                    "layer_class": "creator-editor-topic-container",
+                }
+                if tag_text not in labels:
+                    continue
+                # 重新按名称取真实节点，避免候选异步换行后点到别的词。
+                handle = menu.evaluate_handle("""(el, tag) =>
+                    Array.from(el.querySelectorAll('.item > .name'))
+                        .find(node => node.innerText.trim() === tag)
+                """, tag_text)
+                try:
+                    row = handle.as_element()
+                    if row is None:
+                        continue
+                    target = guarded_row(row, tag_text)
+                finally:
+                    handle.dispose()
+            else:
+                try:
+                    option = topic_dropdown.resolve_topic_option(
+                        self.page, tag_name, editor_rect=content_el.bounding_box()
+                    )
+                except RuntimeError:
+                    return {"success": False, "reason": "topic_option_obscured"}
+                if not option.get("success"):
+                    continue
+                target = option.pop("element")
+
+            try:
+                if not menu and not re.fullmatch(
+                    r"#?\s*" + re.escape(tag_name)
+                    + r"(?:\s+[\d,.]+[千万亿]?\s*(?:次|人)?(?:浏览|参与|阅读|观看|讨论)(?:讨论)?)?",
+                    option["matched"],
+                ):
+                    option.update(success=False, reason="no_exact_match")
+                    continue
+                if not suffix_matches(content_el, before, tag_text):
+                    option.update(success=False, reason="topic_input_mismatch")
+                    return option
+                self.human.click(target, reason=f"点击话题选项: {tag_text}")
+            except RuntimeError:
+                option.update(success=False, reason="topic_option_obscured")
+                return option
+            finally:
+                target.dispose()
+
+            for _ in range(5):
+                if content_el.evaluate(new_link, [tag_name, before]):
+                    return {"success": True}
+                self.human.wait(0.2, 0.4, context="确认话题链接")
+            option.update(success=False, reason="topic_link_not_created")
+            return option
+        return option
+
     def step6_set_publish_options(
         self,
         tags: Optional[List[str]] = None,
         location: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """步骤6: 添加话题标签(可选)。
-
-        §6.4 坑#4:去重截断 ≤10 + 下拉精确/完整前缀匹配 + 失败回删。
-        """
+        """步骤6: 逐项添加话题，失败只记入回执，不阻断发布。"""
         self.current_step = 6
-        logger.info("=" * 60)
-        logger.info("步骤6: 设置发布选项")
-        logger.info("=" * 60)
+        options_set = []
+        topics_applied: List[str] = []
+        topics_failed: List[Dict[str, Any]] = []
+        names = [tag.lstrip("#").strip() for tag in dedupe_topics(tags)]
+
+        if names:
+            try:
+                content_el = self._find_content_box()
+                if content_el is None:
+                    topics_failed = [{"tag": name, "reason": "content_box_not_found"} for name in names]
+                else:
+                    focused = self._focus_content_box(content_el, reason="聚焦正文框(添加话题)")
+                    if focused:
+                        self.human.press_key("Control+End", reason="光标移到正文末尾")
+                        focused = read_editor_end(content_el) is not None
+                    if focused:
+                        self.human.press_key("Enter", reason="话题另起一行")
+                        options_set.append("tags")
+                    for name in names:
+                        before = read_editor_end(content_el) if focused else None
+                        if before is None:
+                            topics_failed.append({"tag": name, "reason": "content_box_focus_failed"})
+                            continue
+                        try:
+                            option = self._select_publish_topic(content_el, name, before)
+                        except Exception as exc:
+                            logger.warning(f"话题 #{name} 处理失败: {exc}")
+                            option = {"success": False, "reason": "topics_exception"}
+                        if option.get("success"):
+                            topics_applied.append(name)
+                        else:
+                            # 先取证再撤回。仅撤回本次末尾的纯文本，已生成的实体一律保留。
+                            detail = topic_failure_detail(name, option, read_editor_tail(content_el))
+                            topics_failed.append(detail)
+                            logger.warning(f"话题 #{name} 未确认: {detail['reason']}")
+                            cleanup_editor_suffix(self.page, content_el, before, f"#{name}")
+                        self.human.wait(0.8, 1.5, context="话题处理")
+            except Exception as exc:
+                logger.warning(f"添加话题异常，跳过剩余话题: {exc}")
+                done = set(topics_applied) | {entry["tag"] for entry in topics_failed}
+                topics_failed.extend(
+                    {"tag": name, "reason": "topics_exception"} for name in names if name not in done
+                )
+            logger.info(f"话题添加完成: {len(topics_applied)}/{len(names)} 个精选实体")
+
+        if location:
+            logger.info(f"6.2 设置地点: {location}")
+            logger.info("地点设置功能待实现")
+            options_set.append("location")
 
         try:
-            options_set = []
-            # 逐话题记账:调用方要拿它回显给运营(参数被静默丢弃时当场可见,不用等
-            # 笔记发出去人工读正文才发现 —— 2026-08-03 运营为此白删了一篇笔记)
-            topics_applied: List[str] = []
-            # 失败条目带当场证据(候选文案 / 条数 / 浮层 class / 正文框回读),故值不止 str
-            topics_failed: List[Dict[str, Any]] = []
-
-            if tags and len(tags) > 0:
-                # 去重 + 截断 ≤10(纯函数)
-                tags = dedupe_topics(tags)
-                # 走主仓(薯营家)实证过的下拉精选流:逐个输入 #tag → 等下拉 → JS 只读定位
-                # 精确匹配项坐标 → 拟人真实鼠标点击选中 → 生成**真话题实体**(蓝色可点击 chip),
-                # 纯文本 #tag 只是文字不参与话题分发。无精确匹配则 Escape+回删,绝不留残缺文本
-                # (残缺话题会撑爆 10 个上限拦发布,RCA 2026-05-18)。
-                # 历史注:旧版曾因"逐个等下拉要几十秒、编辑器驻留窗口撑不住"降级成纯文本——
-                # 那个慢主因是 camoufox humanize 与贝塞尔双重拟人化叠乘(单击 24s),已根治
-                # (单击 1.3s),现在每个话题全流程 ~5-7s,窗口内绰绰有余,故恢复下拉精选流。
-                logger.info(f"6.1 下拉精选流添加话题: {tags}")
-                try:
-                    # 找框 + **先滚进视口再点、点完验焦点**(2026-08-03 文字版事故的两层修,
-                    # 详见 _focus_content_box);两个 helper 与 step6b 的 @ 提及共用。
-                    content_el = self._find_content_box()
-                    if content_el is None:
-                        logger.warning("未找到正文框,跳过话题(不阻断发布)")
-                        topics_failed = [
-                            {"tag": str(t), "reason": "content_box_not_found"} for t in tags
-                        ]
-                    else:
-                        focused = self._focus_content_box(content_el, reason="聚焦正文框(添加话题)")
-                        if not focused:
-                            logger.warning("正文框聚焦失败,跳过话题(不阻断发布,但如实记账)")
-                            topics_failed = [
-                                {"tag": str(t), "reason": "content_box_focus_failed"}
-                                for t in tags
-                            ]
-                            raise RuntimeError("content_box_focus_failed")
-                        self.human.press_key("Control+End", reason="光标移到正文末尾")
-                        self.human.press_key("Enter", reason="话题另起一行")
-                        added = 0
-                        # Tiptap 输入时是 suggestion，选中后才会在本编辑器中生成带 id 的话题链接。
-                        tiptap = content_el.evaluate("el => el.matches('.tiptap.ProseMirror')")
-                        count_links = """(el, name) => Array.from(
-                            el.querySelectorAll('a.tiptap-topic[data-topic][contenteditable=false]')
-                        ).filter(a => {
-                            try {
-                                const data = JSON.parse(a.dataset.topic);
-                                return data.id && data.name.replace(/^#/, '') === name;
-                            } catch { return false; }
-                        }).length"""
-
-                        for tag_idx, tag in enumerate(tags):
-                            tag_name = str(tag).lstrip("#").strip()
-                            tag_text = f"#{tag_name}"
-                            before = read_editor_tail(content_el)
-                            previous = content_el.evaluate(count_links, tag_name) if tiptap else 0
-                            self.human.type_text(None, tag_text, click_first=False)
-                            logger.info(f"   [{tag_idx+1}/{len(tags)}] 输入话题: {tag_text}")
-
-                            # 下拉内容异步返回，第一帧可能只剩图片工具栏的「编辑」。
-                            for tick in range(7):
-                                delay = (1.4, 1.8) if not tick else (0.6, 0.9)
-                                self.human.wait(*delay, context="等待话题下拉")
-                                menu = self.page.query_selector("#creator-editor-topic-container:visible")
-                                if menu:
-                                    labels = menu.eval_on_selector_all(
-                                        ".item > .name", "els => els.map(el => el.innerText.trim())"
-                                    )
-                                    option_pos = {
-                                        "success": False,
-                                        "reason": "no_exact_match" if labels else "topic_dropdown_not_shown",
-                                        "candidates": labels[:10], "item_count": len(labels),
-                                        "layer_class": "creator-editor-topic-container",
-                                    }
-                                    if tag_text in labels:
-                                        # 候选可能在枚举后被替换，按名称重新取，不能沿用旧行号。
-                                        target = menu.evaluate_handle("""(el, tag) =>
-                                            Array.from(el.querySelectorAll('.item > .name'))
-                                                .find(node => node.innerText.trim() === tag)
-                                        """, tag_text).as_element()
-                                        if not target:
-                                            continue
-                                        try:
-                                            self.human.scroll_to_element(target)
-                                        except RuntimeError:
-                                            option_pos["reason"] = "topic_option_obscured"
-                                            continue
-                                        point = target.evaluate("""(el, tag) => {
-                                            const r = el.getBoundingClientRect();
-                                            const x = r.left + r.width/2, y = r.top + r.height/2;
-                                            return el.innerText.trim() === tag &&
-                                                el.parentElement?.contains(document.elementFromPoint(x,y)) ? {x,y} : null;
-                                        }""", tag_text)
-                                        if point:
-                                            option_pos.update(point, success=True, matched=tag_text)
-                                        else:
-                                            option_pos["reason"] = "topic_option_obscured"
-                                else:
-                                    # 旧版视频/播客页面继续按编辑器所在列排除预览镜像。
-                                    option_pos = select_topic_option(
-                                        self.page.evaluate(COLLECT_LAYERS_JS, tag_name),
-                                        tag_name, editor_rect=content_el.bounding_box(),
-                                    )
-                                    if option_pos.get("success") and not re.fullmatch(
-                                        r"#?\s*" + re.escape(tag_name)
-                                        + r"(?:\s+[\d,.]+[千万亿]?\s*(?:次|人)?(?:浏览|参与|阅读|观看|讨论)(?:讨论)?)?",
-                                        option_pos["matched"],
-                                    ):
-                                        option_pos.update(success=False, reason="no_exact_match")
-                                if option_pos.get("success"):
-                                    break
-
-                            if option_pos.get("success"):
-                                try:
-                                    self.human.click((option_pos["x"], option_pos["y"]),
-                                                     reason=f"点击话题选项: {tag_text}")
-                                except RuntimeError:
-                                    option_pos.update(success=False, reason="topic_option_obscured")
-                                if tiptap and option_pos["success"]:
-                                    for _ in range(5):
-                                        if content_el.evaluate(count_links, tag_name) > previous:
-                                            break
-                                        self.human.wait(0.2, 0.4, context="确认话题链接")
-                                    else:
-                                        option_pos.update(success=False, reason="topic_link_not_created")
-                            if option_pos.get("success"):
-                                added += 1
-                                topics_applied.append(tag_name)
-                            else:
-                                # 没定位到选项:回删刚输入的 #tag,绝不留残缺文本。
-                                # 回删**之前**先取证(回删后正文框就看不出打进去过什么了)。
-                                detail = topic_failure_detail(
-                                    tag_name, option_pos, read_editor_tail(content_el)
-                                )
-                                # 「没找到下拉」「下拉没弹」和「下拉里没这词」是两种处置,日志
-                                # 也别糊在一起:前两个是我们的定位/采集失灵(要改代码),只有
-                                # 后者是词本身不存在(换词)。与 @ 侧同一条分级线(2026-08-17)。
-                                _fail_log = (
-                                    logger.info
-                                    if detail["reason"] == "no_exact_match"
-                                    else logger.warning
-                                )
-                                _fail_log(
-                                    f"   话题未选中({detail['reason']}),回删该话题不插入"
-                                    f" | 浮层候选 {detail.get('candidates')}"
-                                    f" | 浮层 {detail.get('layer_class')}"
-                                    f" 共 {detail.get('layers_seen')} 层"
-                                    f",被拒 {detail.get('rejected_classes')}"
-                                    f" | 正文框末尾「{detail['editor_tail']}」"
-                                )
-                                topics_failed.append(detail)
-                                try:
-                                    self.page.keyboard.press("Escape")
-                                    for _ in range(len(tag_text)):
-                                        tail = read_editor_tail(content_el)
-                                        if tail == before or not residual_typed_len(tail, tag_text):
-                                            break
-                                        if not self.page.evaluate("el => el === document.activeElement", content_el):
-                                            break
-                                        self.human.press_key("Backspace", reason="撤回未选中的话题")
-                                except Exception as _be:
-                                    logger.info(f"   回删话题异常: {_be}")
-                            self.human.wait(0.8, 1.5, context="话题处理")
-                        logger.info(f"✓ 话题添加完成: {added}/{len(tags)} 个精选实体")
-                        options_set.append("tags")
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"下拉精选流添加话题失败({e}),跳过话题不阻断发布")
-                    # 聚焦失败的话题在抛错前已记账;别的异常把还没处理的话题补记上
-                    done = {t for t in topics_applied} | {f["tag"] for f in topics_failed}
-                    for t in tags:
-                        name = str(t).lstrip("#").strip()
-                        if name not in done:
-                            topics_failed.append({"tag": name, "reason": f"exception: {e}"[:80]})
-
-            if location:
-                logger.info(f"6.2 设置地点: {location}")
-                logger.info("地点设置功能待实现")
-                options_set.append("location")
-
             self._take_screenshot("11_options_set")
-            return {
-                "success": True,
-                "options_set": options_set,
-                "topics_applied": topics_applied,
-                "topics_failed": topics_failed,
-            }
-
-        except Exception as e:
-            logger.error(f"设置发布选项失败: {e}")
-            return {
-                "success": False,
-                "error": str(e),
-                "screenshot": self._take_screenshot("11_exception"),
-            }
+        except Exception as exc:
+            logger.warning(f"话题截图失败，保留逐项结果: {exc}")
+        return {
+            "success": True,
+            "options_set": options_set,
+            "topics_applied": topics_applied,
+            "topics_failed": topics_failed,
+        }
 
     # ==================== 步骤6b: 正文末尾 @ 账号 ====================
 
-    def _cleanup_inflight_mention(self, content_el, typed: str) -> None:
-        """异常清场:关掉联想浮层 + 回删**正文里实际残留**的那截 @ 文本。
-
-        为什么不是"记账就够了":异常若发生在 ``type_text`` 之后、选中/回删之前
-        (``evaluate`` 抛错 / ``click`` 超时 / ``bounding_box`` 打到 detached handle),
-        正文尾巴上就留着一串裸文本「 @名字」,随 step7 一起发出去 —— 正好违背本步自己
-        声明的「绝不留裸文本」,而且浮层还开着,step7 点发布时可能被它盖住。
-
-        回删长度按 ``residual_typed_len`` 从正文回读现算,不按 typed 全长盲删(理由见那)。
-        全程 best-effort:清场本身再抛异常也只记一行日志 —— 它是补救,不该反过来变成新故障。
-        """
-        if not typed:
-            return
+    def _cleanup_inflight_mention(self, content_el, before: str, typed: str) -> None:
+        """清理失败只记账；无法确认是本次新增的纯文字时保留现场。"""
         try:
-            self.page.keyboard.press("Escape")
+            if not cleanup_editor_suffix(self.page, content_el, before, typed):
+                logger.warning("无法确认正文末尾的 @ 文本，已停止回删")
         except Exception as exc:  # noqa: BLE001
-            logger.info(f"   清场 Escape 异常(忽略): {exc}")
-        n = residual_typed_len(read_editor_tail(content_el), typed) if content_el else 0
-        if not n:
-            logger.info("   清场:正文尾巴没有残留的 @ 文本,不回删")
-            return
-        try:
-            for _ in range(n):
-                self.page.keyboard.press("Backspace")
-            logger.info(f"   清场:回删正文尾部残留的 @ 文本 {n} 字")
-        except Exception as exc:  # noqa: BLE001
-            logger.info(f"   清场回删异常(忽略): {exc}")
+            logger.info(f"   回删 @ 异常: {exc}")
 
     def _read_mention_anchor(self, content_el, name: str,
-                             timeout: float = MENTION_ANCHOR_TIMEOUT) -> Dict[str, Any]:
+                             timeout: float = MENTION_ANCHOR_TIMEOUT, *, before: str) -> Dict[str, Any]:
         """回读正文:这个 @ 成锚点了没有(判据见 ``mention_dropdown.select_mention_anchor``)。
 
         **注入的 JS 只读**(枚举元素与属性,不设值不点击)。锚在正文框元素上而不是
@@ -2162,6 +2095,9 @@ class XHSPublishAtomicTasks:
         轮询到读出锚点或超时为止 —— 一次没读到就判死 @ 会把渲染抖动记成判决;
         读不动(evaluate 抛错)则如实返回失败,取证里带上异常原文。
         """
+        target = normalize_mention_text(name)
+        # Range.toString().length 是 UTF-16 长度，正文可能含 emoji。
+        start = len(before.encode("utf-16-le")) // 2
         deadline = time.monotonic() + timeout
         anchor: Dict[str, Any] = {
             "success": False, "reason": "mention_not_anchored",
@@ -2169,9 +2105,20 @@ class XHSPublishAtomicTasks:
         }
         while True:
             try:
-                anchor = select_mention_anchor(
-                    content_el.evaluate(COLLECT_MENTION_ANCHORS_JS, name), name
-                )
+                payload = content_el.evaluate(COLLECT_MENTION_ANCHORS_JS, name)
+                text = payload["text"].replace("\xa0", " ")
+                nodes = []
+                if (text.startswith(before)
+                        and normalize_mention_text(text[len(before):]) == f"@{target}"):
+                    for node in payload["nodes"]:
+                        # 旧的同名链接、同前缀的昵称、挂着段落 ID 的外层都不能作证。
+                        chain = [level for level in node["chain"]
+                                 if level["start"] >= start
+                                 and normalize_mention_text(level["text"]) in (target, f"@{target}")
+                                 and level["tag"] not in ("P", "DIV")]
+                        if chain:
+                            nodes.append({"text": node["text"], "chain": chain})
+                anchor = select_mention_anchor({"nodes": nodes}, name)
             except Exception as exc:  # noqa: BLE001 — 回读失败只是判不出,绝不阻断发布
                 anchor = {
                     "success": False, "reason": "mention_not_anchored",
@@ -2221,7 +2168,7 @@ class XHSPublishAtomicTasks:
 
         与话题**同语义**的三条:
         - 逐个 @ 独立成败,**单个失败既不阻断其余、也不阻断发布**(整步恒 success=True);
-        - 选不中就 Escape + 回删整段 ``@名字``,绝不在正文里留一串裸文本;
+        - 选不中时仅撤回能确认是本次新增的纯文本，绝不盲删正文或已插入的实体;
         - 回删**之前**先取证(回删完正文框就看不出打进去过什么了)。
 
         **applied 的判据不是"点了下拉项"**,而是:该 @ 在正文 DOM 里成了锚点元素 **且**
@@ -2230,9 +2177,6 @@ class XHSPublishAtomicTasks:
         (``_read_mention_anchor``),``mentions_applied`` 的每条是
         ``{"name", "user_id", "official"}`` 而不是一个昵称字符串 —— 有了 user_id 它才是
         **可核对的事实**:平台存在与官方号逐字同名的山寨号,只记昵称答不了"@ 的是谁"。
-
-        回读判失败(``mention_not_anchored``)时**不回删**:mention 是 atomic node,盲删
-        会连正文一起啃掉,而回读判据在编辑态是"多形态兼容"的猜测,假阴性必须是**便宜的**。
 
         长度闸见 ``plan_mentions``:@ 计入正文长度,拼装后超平台硬天花板就跳过并记原因。
         """
@@ -2258,7 +2202,7 @@ class XHSPublishAtomicTasks:
 
         # 在 try 之外先立住:异常清场要用它们,而异常可能发生在赋值之前
         content_el = None
-        in_flight = ""   # 刚敲进正文、还没被选中或回删的那一段(异常清场按它回删)
+        in_flight = None
 
         try:
             content_el = self._find_content_box()
@@ -2297,36 +2241,44 @@ class XHSPublishAtomicTasks:
             self.human.press_key("Control+End", reason="光标移到正文末尾(@ 提及)")
             logger.info(f"6b.1 下拉精选流 @ 账号: {accepted}")
             for idx, name in enumerate(accepted):
+                before = read_editor_end(content_el)
+                if before is None:
+                    _fail_rest("content_box_focus_failed", accepted[idx:])
+                    break
                 typed = mention_text(name)
                 # 先登记再敲:type_text 自己半途抛错时,已落地的那半截也得能被清掉
-                in_flight = typed
-                self.human.type_text(None, typed, click_first=False)
+                in_flight = (before, typed)
+                self.human.type_text(content_el, typed, click_first=False)
                 logger.info(f"   [{idx+1}/{len(accepted)}] 输入 @: {typed.strip()}")
                 self.human.wait(1.5, 2.5, context="等待 @ 下拉")
 
                 # JS 只**枚举**浮层,挑哪一项全在 Python 里判(见 mention_dropdown.py):
                 # 锚定编辑器挡掉右侧预览面板的镜像层,昵称精确相等挡掉山寨号。
-                option_pos = select_mention_option(
-                    self.page.evaluate(COLLECT_MENTION_LAYERS_JS, name),
-                    name,
-                    editor_rect=content_el.bounding_box(),
-                )
+                if suffix_matches(content_el, before, typed):
+                    option_pos = resolve_mention_option(
+                        self.page, name, editor_rect=content_el.bounding_box()
+                    )
+                else:
+                    option_pos = {"success": False, "reason": "mention_input_mismatch"}
+                if option_pos.get("success"):
+                    row = option_pos.pop("element")
+                    try:
+                        if suffix_matches(content_el, before, typed):
+                            self.human.click(row, reason=f"点击 @ 选项: {name}")
+                        else:
+                            option_pos.update(success=False, reason="mention_input_mismatch")
+                    except RuntimeError:
+                        option_pos.update(success=False, reason="mention_dropdown_not_found")
+                    finally:
+                        row.dispose()
 
-                if option_pos and option_pos.get("success"):
-                    matched = option_pos.get("matched", "")
-                    self.human.click(
-                        (option_pos["x"], option_pos["y"]),
-                        reason=f"点击 @ 选项: {matched[:20]}",
-                    )
-                    logger.info(
-                        f"   ✓ @ 下拉点击成功: '{matched}'"
-                        f"{'(带官方认证标记)' if option_pos.get('official') else ''}"
-                    )
+                if option_pos.get("success"):
                     # **点中了不等于 @ 上了**:回读正文,确认它真成了带 userid 的锚点。
                     # job348 实证过「点选成功、正文里只是一串纯文本」——死 @ 不通知任何人、
                     # 零流量,记成 applied 会让 @ 的效果实验无论正负都是错的。
-                    anchor = self._read_mention_anchor(content_el, name)
+                    anchor = self._read_mention_anchor(content_el, name, before=before)
                     if anchor.get("success"):
+                        in_flight = None
                         mentions_applied.append({
                             "name": name,
                             "user_id": anchor.get("user_id", ""),
@@ -2337,9 +2289,6 @@ class XHSPublishAtomicTasks:
                             f" (取自 {anchor.get('via')} / <{anchor.get('tag', '').lower()}>)"
                         )
                     else:
-                        # **不回删**:检出为假阴性时,mention 是 atomic node,一下 Backspace
-                        # 删掉一整块、剩下的键接着啃正文 —— 正文比一个 @ 值钱得多。
-                        # 死 @ 留在正文里读起来与真 @ 一样,与本次修复前的产出逐字相同。
                         mentions_failed.append({
                             "mention": name,
                             "reason": "mention_not_anchored",
@@ -2348,8 +2297,7 @@ class XHSPublishAtomicTasks:
                             "anchor_html": anchor.get("anchor_html", ""),
                         })
                         logger.warning(
-                            f"   @ 点中了却没成锚点(mention_not_anchored):正文里只是文字,"
-                            f"不通知任何人 | 命中节点 {anchor.get('anchor_nodes')} 个"
+                            f"   @ 未确认新锚点(mention_not_anchored) | 命中节点 {anchor.get('anchor_nodes')} 个"
                             f" | 当场结构「{str(anchor.get('anchor_html'))[:120]}」"
                         )
                 else:
@@ -2376,14 +2324,9 @@ class XHSPublishAtomicTasks:
                         f" | 正文框末尾「{detail['editor_tail']}」"
                     )
                     mentions_failed.append(detail)
-                    try:
-                        self.page.keyboard.press("Escape")
-                        for _ in range(len(typed)):
-                            self.page.keyboard.press("Backspace")
-                    except Exception as _be:  # noqa: BLE001
-                        logger.info(f"   回删 @ 异常: {_be}")
-                # 这一个已经有归宿(选中了 / 回删了),不再算在飞
-                in_flight = ""
+                if in_flight:
+                    self._cleanup_inflight_mention(content_el, *in_flight)
+                    in_flight = None
                 self.human.wait(0.8, 1.5, context="@ 处理")
                 # 敲下一个 @ 之前先确认上一个面板真关了(DEBT #28)。最后一个也等:
                 # 面板留到 step7 会盖住发布按钮 —— 本仓被浮层挡住发布按钮吃过亏。
@@ -2394,9 +2337,8 @@ class XHSPublishAtomicTasks:
 
         except Exception as e:  # noqa: BLE001 — @ 提及绝不阻断发布
             logger.warning(f"@ 提及失败({e}),清场后跳过不阻断发布")
-            # 只记账不清场是不够的:在飞的那截裸文本会随 step7 一起发出去,浮层还可能
-            # 盖住发布按钮。清自己的场 —— 话题侧的同病属存量,本分支不动。
-            self._cleanup_inflight_mention(content_el, in_flight)
+            if in_flight:
+                self._cleanup_inflight_mention(content_el, *in_flight)
             done = ({m["name"] for m in mentions_applied}
                     | {f["mention"] for f in mentions_failed})
             _fail_rest(f"exception: {e}"[:80], [n for n in names if n not in done])

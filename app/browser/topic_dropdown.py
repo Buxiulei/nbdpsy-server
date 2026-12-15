@@ -44,6 +44,8 @@
 import re
 from typing import Any, Dict, List, Optional
 
+from app.browser.dropdown_row import resolve_option
+
 # 一层浮层最多回传多少个子项 / 一页最多回传多少层:回执要塞进 job 台账,不能无界
 MAX_LAYERS = 24
 MAX_ITEMS_PER_LAYER = 60
@@ -66,7 +68,7 @@ MIRROR_CLASS_HINTS = ("base-info", "top-nickname", "nickname", "preview")
 # 过滤条件沿用旧实现(absolute/fixed、可见、不在 contenteditable 里、尺寸区间),
 # 唯一的变化是不再在 JS 里挑一个 —— 候选整体交给 select_topic_option。
 COLLECT_LAYERS_JS = r"""
-(tagName) => {
+(tagName, keep) => {
     const layers = [];
     for (const el of document.querySelectorAll('*')) {
         const style = window.getComputedStyle(el);
@@ -84,7 +86,8 @@ COLLECT_LAYERS_JS = r"""
             const r = item.getBoundingClientRect();
             // 可点的行:太扁太窄的是装饰,太高的是包裹容器(旧实现 okRect 同阈值)
             if (r.width <= 5 || r.height <= 5 || r.height >= 80) continue;
-            items.push({text: t, x: r.x + r.width / 2, y: r.y + r.height / 2});
+            items.push({text: t, x: r.x + r.width / 2, y: r.y + r.height / 2,
+                        ...(keep && {row_index: keep(el, item, t)})});
             if (items.length >= MAX_ITEMS) break;
         }
         layers.push({
@@ -185,7 +188,8 @@ def _match_in_layer(layer: Dict[str, Any], tag_name: str, exact: bool) -> Option
             rest = clean[len(tag_name):] if clean.startswith(tag_name) else ""
             hit = bool(rest) and not ("一" <= rest[0] <= "龥")
         if hit:
-            return {"success": True, "x": item.get("x"), "y": item.get("y"), "matched": text}
+            return {"success": True, "x": item.get("x"), "y": item.get("y"), "matched": text,
+                    **({"row_index": item["row_index"]} if "row_index" in item else {})}
     return None
 
 
@@ -278,3 +282,7 @@ def select_topic_option(payload: Optional[Dict[str, Any]], tag_name: str,
     # 还是垂直方向的事。**临时诊断字段**,同 rejected_with_items 的保质期纪律。
     out["caret_rect"] = (payload or {}).get("caret")
     return out
+
+
+def resolve_topic_option(page, tag_name, editor_rect=None):
+    return resolve_option(page, COLLECT_LAYERS_JS, select_topic_option, tag_name, editor_rect)

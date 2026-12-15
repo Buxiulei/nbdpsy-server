@@ -362,6 +362,10 @@ ERROR_CODES: dict[str, dict[str, str]] = {
 
     # --- 话题(topics) -----------------------------------------------------------
     "topic_not_confirmed_on_readback": _e("编辑器内点选了话题,但回读平台实况没有确认生效"),
+    "topic_input_mismatch": _e(
+        "粘贴话题后，无法确认正文末尾完整新增了本次输入，已跳过点选",
+        note="请核对原任务的正文和话题。该笔记仍可发布，勿自动重发。",
+    ),
     "topic_option_obscured": _e(
         "找到同名话题,但点击前候选已变化或中心被遮挡,未点击",
         note="保留候选和遮挡现场,核对原任务结果。不要据此换词或重发笔记。",
@@ -681,6 +685,10 @@ ERROR_CODES: dict[str, dict[str, str]] = {
     # topic_dropdown_not_found / no_exact_match)**一一对应,处置也照抄同一支**——两族
     # 的分型逻辑是同一份代码的两份实例,语义近似但**目标不同**:话题换个词就行,
     # @ 换名字可能压根没有那个号,所以码分前缀不共用。
+    "mention_input_mismatch": _e(
+        "粘贴提及后，无法确认正文末尾完整新增了本次输入，已跳过点选",
+        note="请核对原任务的正文和提及。该笔记仍可发布，勿自动重发。",
+    ),
     "mention_dropdown_not_shown": _e(
         "输入 @昵称 后联想浮层压根没弹,或弹了个 0 选项的空壳",
         "retry", "provisional",

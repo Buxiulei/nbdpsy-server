@@ -13,8 +13,10 @@ images/topics 序列化成 images_json/topics_json 落库;images 每项为 URL/b
 扩展名、体积与(音频的)时长在入参校验层就查掉(422),不造注定失败的 pending 任务。
 """
 
+import asyncio
 import json
 import random
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -39,7 +41,7 @@ from app.publish.policy import (
 )
 from app.publish.runtime import get_active_scheduler
 from app.http.job_polling import QUEUE_MANIFEST_NOTE
-from app.services import counselor_quote, queue_status
+from app.services import counselor_quote, media_upload, queue_status
 from app.services.quota import assert_operator_quota
 
 # 发布任务状态枚举(与 DB / 调度器生命周期一致):校验 list_publish_jobs 的 status 入参用。
@@ -90,8 +92,17 @@ def _job_view(job: PublishJob) -> dict:
     astimezone 到目标时区。不转成 +08:00,避免把 Beijing-only 假设硬编码进通用 REST 契约,
     也避免与存储/调度器一直锚定 UTC 的语义分裂(详见入口 _parse_schedule_time)。
     """
+    media_type = None
+    if job.video_path:
+        media_type = "video"
+    elif job.audio_path:
+        media_type = "audio"
+    elif re.match(r'\s*\[\s*["{]', job.images_json or ""):
+        # 不解析可能内嵌大图的整个 JSON。无素材的旧稿不标为图文。
+        media_type = "image"
     return {
         "job_id": job.id,
+        **({"media_type": media_type} if media_type else {}),
         "account_id": job.account_id,
         "title": job.title,
         "status": job.status,
@@ -362,7 +373,7 @@ MANIFEST_ENTRIES = [
         "queue": QUEUE_MANIFEST_NOTE,
         "summary": "轮询发布任务状态(caller 须对该 job 的账号有 access)",
         "admin_only": False, "params": {"job_id": "path,int"},
-        "returns": "{job_id, account_id, title, status, note_id, note_url, error, "
+        "returns": "{job_id, account_id, title, media_type?:image|video|audio, status, note_id, note_url, error, "
                     "retries, schedule_time, next_retry_at, created_at, "
                     "applied?:{topics_requested, topics_applied, topics_failed, "
                     "mentions_requested, mentions_applied, mentions_failed, "
@@ -379,11 +390,13 @@ MANIFEST_ENTRIES = [
                  "── **applied 是「服务端到底应用了什么」的回显**,只有 published 的任务才有"
                  "(本功能上线前发布的老任务不下发该键,别把「没记录」渲染成「什么都没应用」)。"
                  "topics_requested vs topics_applied 一对比就知道话题有没有被平台静默丢弃。"
-                 "topics_failed 的每条除 tag/reason 外还带**当场取证**:`candidates`="
+                 "topics_failed 每条记录 tag 和 reason，能读取时还会附上现场信息。`candidates`="
                  "话题下拉浮层里实际枚举到的候选文案(前 10 条)、`item_count`=候选总数、"
                  "`layer_class`=浮层容器 class、`editor_tail`=正文框末尾回读。"
-                 "reason=`no_exact_match` 时看这几项即可定性:候选是一排不相干的默认推荐话题 "
-                 "→ 搜索没被触发;候选确是相关词但差一点 → 这个话题平台真没有,换词即可。"
+                 "`topic_input_mismatch` 表示无法核实正文末尾或光标位置，已跳过点选。"
+                 "`topic_dropdown_not_shown` 表示候选未出现，`topic_dropdown_not_found` 表示未定位到正确列表，"
+                 "`no_exact_match` 表示当前列表无完全匹配项，`topic_option_obscured` 表示候选已变或被遮挡。"
+                 "`topic_link_not_created` 表示点选后未确认新增话题链接，`topics_exception` 表示添加话题时发生异常。"
                  "mentions_* 是 @ 账号的同款回显(requested/applied/failed 三件套),"
                  "但 **`mentions_applied` 不是字符串数组**:每条是 "
                  "`{name, user_id, official}` —— `user_id` 是发布当场从正文 DOM 里读回来的"
@@ -392,25 +405,15 @@ MANIFEST_ENTRIES = [
                  "「该 @ 在正文 DOM 里是锚点元素 **且** 其 user_id 记下了」,缺一不算。"
                  "有 user_id 才答得了「@ 的到底是谁」—— 平台存在与官方号逐字同名的山寨号,"
                  "只记昵称的回执核对不了。**渲染时别再当字符串用**(会显示 [object Object])。"
-                 "failed 每条带 mention/reason + 同一组取证字段。**reason 共 8 种**,分三族:"
-                 "① @ 独有的六种(带 `mention_` 前缀):`mention_no_exact_match`=下拉里没有"
-                 "**昵称完全相同**的号(@ 只认逐字同名,「人文薯官方」之于「人文薯」一律不认,"
-                 "宁可不 @ —— 请核对昵称,重试无用);`mention_dropdown_not_shown`=联想浮层"
-                 "没弹出来或弹了个空壳(时序问题,**别据此改名字**,可重试);"
-                 "`mention_dropdown_not_found`=有浮层但没认出真下拉(**我们的定位判据失灵**,"
-                 "请带 job_id 上报);`mention_body_limit_exceeded`=正文+话题已顶到 1000 字"
-                 "硬上限,装不下这个 @ 故跳过(要 @ 就把正文写短点);"
-                 "`mention_editor_length_unknown`=正文框回读失败量不到长度,过不了上面那道闸"
-                 "故不 @(可重试);`mention_not_anchored`=**点中了下拉项,正文里那个 @ 却只是"
-                 "一串文字、没成锚点**——不通知任何人、零流量,故不算 applied(可重试,"
-                 "**重试前不必换名字**:名字是对的,坏的是这一次的落地)。这一条带两个额外取证:"
-                 "`anchor_html`=当场那段 outerHTML,`anchor_nodes`=正文里文字命中的元素数"
-                 "(0 说明这段字整个没落进正文)—— 以上共 6 种。"
-                 "② **与话题路径同码同处置**的两种(故意不加前缀,同一件事不该有两个码):"
-                 "`content_box_not_found` / `content_box_focus_failed`,都是正文框没找到或"
-                 "点不进去,话题那边同时也会全军覆没,查页面结构或视口。"
-                 "③ 兜底自由文本 `exception: …`(意料外异常的原文前 80 字,带 job_id 上报)。"
-                 "**@ 失败一律不阻断发布**,笔记照发。"
+                 "mentions_failed 每条记录 mention 和 reason。`mention_input_mismatch` 表示无法确认粘贴后的"
+                 "正文末尾或光标位置，已跳过点选。`mention_no_exact_match` 表示候选中没有昵称完全相同的账号。"
+                 "`mention_dropdown_not_shown` 表示联想浮层未出现或为空，`mention_dropdown_not_found` "
+                 "表示无法可靠定位或点选候选。`mention_body_limit_exceeded` 表示提及会超出 1000 字上限，"
+                 "`mention_editor_length_unknown` 表示无法读取正文长度。`mention_not_anchored` 表示未确认正文"
+                 "新增了带用户 ID 的提及链接，可检查 anchor_html 与 anchor_nodes。"
+                 "话题和提及共用 `content_box_not_found`（找不到正文框）和 `content_box_focus_failed`"
+                 "（无法聚焦正文框）。`exception: …` 表示其他异常，请带 job_id 上报。"
+                 "话题或提及失败不阻断发布，先核对原任务和笔记，不要自动重发。"
                  "components 是逐项组件结果,键只含**请求过的**组件,外加一个恒有的 "
                  "**original_declaration ——「原创声明」每次发布无条件打开,不需要传参**。"
                  "它和其余组件同为三态:done=点开成功;skipped=**本来就是开的,零点击**"
@@ -762,6 +765,10 @@ async def publish_note_endpoint(payload: PublishNoteRequest) -> dict:
                 raise ValueError("图文笔记至少需要 1 张图片")
             if len(payload.images) > _MAX_IMAGES:
                 raise ValueError(f"最多 {_MAX_IMAGES} 张图片")
+        else:
+            await asyncio.to_thread(
+                media_upload.prepare_for_publish, operator.id, video_path or audio_path, payload.cover
+            )
         now_utc = datetime.utcnow()
         created: list[tuple[int, int, bool]] = []
         for account_id in targets:

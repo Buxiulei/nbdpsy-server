@@ -353,9 +353,19 @@ class _TopicEl:
     def __init__(self, page):
         self._page = page
 
-    def evaluate(self, js):
-        assert "matches('.tiptap.ProseMirror')" in js
-        return False  # 此夹具模拟旧版编辑器
+    def evaluate(self, js, arg=None):
+        from app.browser.editor_input import EDITOR_END_JS
+
+        if js == EDITOR_END_JS:
+            return {"text": self._page.body, "plain": self._page.body.rsplit("[话题]#", 1)[-1]}
+        assert "data-topic" in js
+        name, before = arg
+        return self._page.body == f"{before}#{name}[话题]#"
+
+    def evaluate_handle(self, js, arg):
+        from unittest.mock import Mock
+
+        return Mock()
 
     def inner_text(self):
         return self._page.body
@@ -380,8 +390,26 @@ class _TopicPage:
             return True          # 焦点验证:替身里一律认为聚焦成功
         return self._collect(arg)   # 采集 JS:返回浮层清单,判定由 select_topic_option 做
 
+    def evaluate_handle(self, js, name):
+        from unittest.mock import Mock
+
+        data = self._collect(name)
+        rows = []
+        for layer in data["layers"]:
+            for item in layer["items"]:
+                item["row_index"] = len(rows)
+                row = Mock()
+                row.evaluate.return_value = [item["text"]]
+                rows.append(row)
+        batch = Mock()
+        batch.evaluate.return_value = data
+        batch.evaluate_handle.side_effect = lambda _js, index: rows[index]
+        return batch
+
     def press(self, key):        # page.keyboard.press
         self.keys.append(key)
+        if key == "Backspace":
+            self.body = self.body[:-1]
 
 
 class _TopicHuman:
@@ -394,12 +422,16 @@ class _TopicHuman:
 
     def click(self, target, reason="", **_k):
         self.clicks.append((target, reason))
+        if "话题选项" in reason:
+            assert target.evaluate("el => el.innerText").startswith("#" + self.page.body.rsplit("#", 1)[-1])
+            self.page.body += "[话题]#"
         return None
 
     def press_key(self, _key, **_k):
         return None
 
     def type_text(self, _el, text, **_k):
+        assert _el is self.page.content_el
         self.page.body += text   # 打进去的字要能被正文框回读看到
 
     def wait(self, *_a, **_k):
@@ -457,7 +489,7 @@ def test_topic_evidence_is_read_before_the_backspace_cleanup():
 
 
 def test_topic_success_path_still_applies_without_evidence_noise():
-    """匹配上的话题照旧进 topics_applied,坐标取自被点中的那一行。"""
+    """只点击命中的真实行，编辑器生成实体后逐个记入 topics_applied。"""
     def _collect(tag):
         return {"layers": [_dropdown_layer([f"#{tag} 1.2万次浏览", "#别的话题 5千次浏览"])]}
 
