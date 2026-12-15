@@ -46,10 +46,12 @@ import json
 import random
 import sqlite3
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from loguru import logger
+from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 
 from app.browser.account_locks import account_locks
 from app.browser.browser_gate import browser_slot
@@ -58,10 +60,13 @@ from app.browser.matrix_interact import MatrixInteractError, interact_with_note
 from app.browser.sync_client import SyncClient
 from app.core.config import settings
 from app.core.db import get_session
+from app.models.publish_job import PublishJob
+from app.models.published_note import PublishedNote
 from app.models.xhs_account import XhsAccount
 from app.services import browser_jobs_repo, risk_events
 from app.services.cookie_check import load_account_cookies
 from app.services.interaction_results import summarize_actions
+from app.services.queue_status import norm_created
 
 # browser_jobs 的 kind(登记 / 派发 / 轮询 / 风控留痕四处同名)
 JOB_KIND = "matrix_interact"
@@ -144,6 +149,8 @@ def schedule_matrix_interact(db_path: str, publish_job_id: int) -> list[str]:
             "publisher_account_id": publisher_id,
             "publisher_user_id": publisher["user_id"],
             "title": job["title"],
+            # 登记早于发布台账写入，保留此次发布的时间锚点，合并和续排时沿用。
+            "registered_at": datetime.utcnow().isoformat(sep=" "),
         }
         job_ids: list[str] = []
         merged_count = 0
@@ -275,6 +282,7 @@ def _normalize_notes(payload: dict) -> list[dict]:
                     "publisher_account_id",
                     "publisher_user_id",
                     "title",
+                    "registered_at",
                 )
             }
         )
@@ -285,6 +293,35 @@ def _normalize_notes(payload: dict) -> list[dict]:
         if (note.get("publisher_user_id") or "").strip()
         and (note.get("title") or "").strip()
     ]
+
+
+async def _newest_first(notes: list[dict]) -> list[dict]:
+    """一次查询补齐排队期间回填的发布时间。同刻和时间未知的笔记保持原顺序。"""
+    if len(notes) < 2:
+        return notes
+    job_ids = {n["source_publish_job_id"] for n in notes if n.get("source_publish_job_id")}
+    published = {}
+    if job_ids:
+        stmt = (
+            select(PublishJob.id, func.coalesce(
+                PublishedNote.platform_published_at, PublishedNote.published_at, PublishJob.published_at
+            ))
+            .outerjoin(PublishedNote, PublishedNote.source_publish_job_id == PublishJob.id)
+            .where(PublishJob.id.in_(job_ids))
+        )
+        try:
+            async with get_session() as session:
+                published = dict((await session.execute(stmt)).all())
+        except OperationalError as exc:
+            if str(exc.orig) not in ("no such table: publish_jobs", "no such table: published_notes"):
+                raise
+            logger.warning("[matrix_interact] 缺少发布时间表，按登记时间排序")
+
+    def timestamp(note):
+        value = published.get(note.get("source_publish_job_id")) or norm_created(note.get("registered_at"))
+        return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+
+    return sorted(notes, key=timestamp, reverse=True)
 
 
 async def execute(account_id: int, payload: dict) -> dict:
@@ -302,9 +339,10 @@ async def execute(account_id: int, payload: dict) -> dict:
     notes = _normalize_notes(payload)
     if not notes:
         return {"error": "payload 缺 publisher_user_id / title,无法定位目标笔记"}
-    take = _round_limit()
-    targets, over_cap = notes[:take], notes[take:]
     try:
+        notes = await _newest_first(notes)
+        take = _round_limit()
+        targets, over_cap = notes[:take], notes[take:]
         cookies = await load_account_cookies(account_id)
         if not cookies:
             return {"error": "账号无可用 cookie,跳过互动"}

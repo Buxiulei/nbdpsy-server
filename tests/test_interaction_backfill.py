@@ -10,7 +10,7 @@
 - **撞墙立刻中止**:剩余篇目一篇不碰,已完成的部分照常记账不回滚,actor 置 restricted
   并落 risk_events;
 - **间隔抖动落在 [60, 240] 秒**:绝不连续快跑;
-- 三种 scope(account / all / newcomer)的选篇口径,以及"新发现 > 最近发布 > 更早"的优先级;
+- 三种 scope(account / all / newcomer)按可执行笔记的发布时间从新到旧选篇;
 - ``interaction_backfill`` **非幂等**,不得进 ``_IDEMPOTENT_KINDS``。
 
 patch 纪律:打在**被测模块的命名空间**(``svc.SyncClient`` / ``svc.interact_with_note`` /
@@ -399,12 +399,7 @@ async def test_scope_requires_matching_ids(wired_db):
 
 
 async def test_priority_newest_published_first(wired_db):
-    """优先级(2026-08-14 老板指令):各级内部按**真实发布时间**新到老。
-
-    此前按 first_seen_at 降序为主——手工老笔记的 first_seen 是"入台账时刻",会让
-    老帖伪装成新帖排到前面,与"新笔记优先吃推荐窗口期"的业务意图相反。
-    本用例的「刚发现的」是 2024 年的老帖(只是台账 08-02 才捞到),必须排最后。
-    """
+    """平台时间缺失时回退到本机发布时间。刚入账的老笔记仍排最后。"""
     await _add_account(1)
     await _add_account(2)
     old = datetime(2026, 1, 1)
@@ -413,21 +408,19 @@ async def test_priority_newest_published_first(wired_db):
                     platform_published_at=datetime(2026, 6, 1))
     await _add_note(1, "刚发现的", first_seen_at=datetime(2026, 8, 2),
                     platform_published_at=datetime(2024, 1, 1))
+    await _add_note(1, "缺平台时间", first_seen_at=old)
 
     plan = await _plan(svc.SCOPE_ACCOUNT, target=1)
-    assert [t["note_id"] for t in plan["targets"]] == ["老帖但新发的", "老帖", "刚发现的"]
+    assert [t["note_id"] for t in plan["targets"]] == ["缺平台时间", "老帖但新发的", "老帖", "刚发现的"]
+    assert plan["first_published_at"] == datetime(2026, 7, 1).isoformat()
 
 
 async def test_priority_zero_interaction_floats_to_top(wired_db):
-    """零互动的笔记永远排最前(哪怕它比别的旧);已有互动的按新到老跟在后面。
-
-    「零互动」= 池内任何 actor 都没有 done/skipped 行。注意:是**别的 actor** 互动过
-    也算"有互动"——本用例里号2 给「新但已被赞」点过赞,对号5 来说它依然排在
-    「旧但零互动」之后。
-    """
+    """只有发布时间相同时，零互动笔记才排在已被其他号点赞的笔记前面。"""
     await _add_account(1)
     await _add_account(2)
     await _add_account(5)
+    await _add_note(1, "同刻零互动", platform_published_at=datetime(2026, 8, 10))
     await _add_note(1, "新但已被赞", platform_published_at=datetime(2026, 8, 10))
     await _add_note(1, "旧但零互动", platform_published_at=datetime(2026, 3, 1))
     async with db_module.async_session() as s2:
@@ -436,7 +429,67 @@ async def test_priority_zero_interaction_floats_to_top(wired_db):
         await s2.commit()
 
     plan = await _plan(svc.SCOPE_ALL, actor=5)
-    assert [t["note_id"] for t in plan["targets"]] == ["旧但零互动", "新但已被赞"]
+    assert [t["note_id"] for t in plan["targets"]] == ["同刻零互动", "新但已被赞", "旧但零互动"]
+
+
+async def test_latest_eligible_note_precedes_daily_usage_without_bypassing_caps(wired_db):
+    """2 号用量最低但新篇仍在冷却，4 号已满额，只有 3 号可以处理新篇。"""
+    now = datetime(2026, 8, 31, 12)
+    await _add_account(1)
+    await _add_account(2)
+    await _add_account(3, interaction_daily_limit=3)
+    await _add_account(4, interaction_daily_limit=1)
+    await _add_note(1, "old", platform_published_at=now - timedelta(days=7))
+    await _add_note(1, "new", platform_published_at=now - timedelta(days=1))
+    await _mark_all_error(2, "new", _NOT_FOUND, now - timedelta(hours=18))
+    await _mark_done(3, "other-1", now)
+    await _mark_done(3, "other-2", now)
+    await _mark_done(4, "other-3", now)
+
+    plan = await _plan(svc.SCOPE_ALL, now=now)
+    assert plan["actor_account_id"] == 3
+    assert [t["note_id"] for t in plan["targets"]] == ["new"]
+
+
+async def test_probe_filters_failed_notes_before_comparing_actor_heads(wired_db, monkeypatch):
+    """半开账号只能探测老篇时，不得用已排除的新篇赢得派单。"""
+    monkeypatch.setattr(svc.settings, "INTERACTION_ACTOR_BREAKER_N", 2)
+    monkeypatch.setattr(svc.settings, "INTERACTION_ACTOR_BREAKER_COOLDOWN_H", 12)
+    now = datetime(2026, 8, 31, 12)
+    for actor in (1, 2, 3):
+        await _add_account(actor)
+    for day, note in enumerate(("old", "middle", "new"), 1):
+        await _add_note(1, note, platform_published_at=datetime(2026, 8, day))
+    await _mark_done(2, "middle", now - timedelta(days=4))
+    await _mark_all_error(2, "new", _NOT_FOUND, now - timedelta(days=2))
+    await _mark_done(3, "new", now)
+
+    probe = await _plan(svc.SCOPE_ACCOUNT, target=1, actor=2, now=now)
+    assert [t["note_id"] for t in probe["targets"]] == ["old"]
+    plan = await _plan(svc.SCOPE_ACCOUNT, target=1, now=now)
+    assert plan["actor_account_id"] == 3
+    assert plan["targets"][0]["note_id"] == "middle"
+    assert plan["first_published_at"] == datetime(2026, 8, 2).isoformat()
+
+
+async def test_retry_uses_latest_allowed_note_before_truncating(wired_db):
+    """定向重试不扩大范围，已收藏的新篇优先于两项都缺的老篇。"""
+    await _add_account(1)
+    await _add_account(2)
+    old = datetime.utcnow() - timedelta(days=2)
+    for day, note in enumerate(("older", "newer", "outside"), 1):
+        await _add_note(1, note, platform_published_at=datetime(2026, 8, day))
+        await _add_interaction(2, note, "like", "error", old)
+    await _add_interaction(2, "newer", "collect", "skipped", old)
+
+    async with db_module.async_session() as session:
+        plan = await svc.plan_round(
+            session, svc.SCOPE_NEWCOMER, actor_account_id=2, limit=1,
+            retry_note_ids=["older", "newer"],
+        )
+    assert [t["note_id"] for t in plan["targets"]] == ["newer"]
+    assert plan["targets"][0]["completed_actions"] == ("collect",)
+    assert plan["first_published_at"] == datetime(2026, 8, 2).isoformat()
 
 
 async def test_actor_must_be_valid_with_cookies(wired_db):
@@ -1551,17 +1604,12 @@ async def test_rest_poll_404_on_wrong_kind(tmp_path, monkeypatch, api_role):
 
 
 async def test_failed_note_is_demoted_to_tail(wired_db, monkeypatch):
-    """某号上次失败过的篇沉到**该号**队尾,队首必须是可做篇。
-
-    ⛔ 不移出候选:可做的篇做完了照样轮到它(翻页能力修好后自然复活),只是不再挡在前面。
-    ⚠️ 判据是「当前处于 error 态」不是「累计失败 N 次」——``note_interactions`` 有
-    ``(actor, note, action)`` 唯一约束、重试覆盖同一行,"失败过几次"在数据模型里不存在。
-    """
+    """失败降权仅在同一发布时间内生效，已过冷却期的新篇仍优先于更老的篇。"""
     monkeypatch.setattr(svc.settings, "INTERACTION_NOTE_ERROR_DEMOTE_N", 1)
     monkeypatch.setattr(svc.settings, "NOTE_INTERACTION_ROUND_LIMIT", 5)
     await _add_account(1)
     await _add_account(2)
-    # 「坏篇」更新,按「零互动浮顶 + 新到老」的原序它本该排在最前
+    await _add_note(1, "同刻好篇", platform_published_at=datetime(2026, 8, 20))
     await _add_note(1, "坏篇", platform_published_at=datetime(2026, 8, 20))
     await _add_note(1, "好篇", platform_published_at=datetime(2026, 8, 1))
     stale = datetime.utcnow() - timedelta(hours=svc.ERROR_RETRY_COOLDOWN_HOURS + 1)
@@ -1569,8 +1617,7 @@ async def test_failed_note_is_demoted_to_tail(wired_db, monkeypatch):
 
     plan = await _plan(svc.SCOPE_ACCOUNT, target=1, actor=2)
     ids = [t["note_id"] for t in plan["targets"]]
-    assert ids[0] == "好篇", f"降权失效:队首仍是失败过的篇 {ids}"
-    assert "坏篇" in ids, "⛔ 不该被移出候选,只该排到后面"
+    assert ids == ["同刻好篇", "坏篇", "好篇"]
 
 
 async def test_demote_off_when_flag_zero(wired_db, monkeypatch):

@@ -531,8 +531,8 @@ async def plan_round(
     - ``newcomer``:互动方固定是 ``actor_account_id`` 这个新号,被互动的是其余所有号。
 
     ``actor_account_id`` 一旦给定就是**硬指定**(newcomer 的语义,也是 execute 复用本函数
-    时锁定自己的方式);不给则在候选 actor 里挑**今天用得最少**的那个(号间公平,
-    也让日上限自然地把负载摊开)。
+    时锁定自己的方式)。未指定时，比较各账号本轮首篇的实际发布时间，最新者优先。
+    同一时间优先今日用量少的账号，再按账号 ID 排序。
 
     共同的硬条件(与设计一致,一条都不放宽):
 
@@ -543,10 +543,8 @@ async def plan_round(
     - 已做完的篇跳过、刚失败过的篇在冷却期内跳过(**避免白开浏览器**);
     - 篇数取 ``min(单轮上限, 该 actor 当日剩余配额, 调用方 limit)``。
 
-    优先级(2026-08-14 老板指令):**零互动的笔记 > 其余;各级内部按真实发布时间
-    新到老**。此前按 first_seen_at 降序为主——但手工老笔记的 first_seen 是"入台账
-    时刻",会让 5-6 月的老帖伪装成新帖排到前面,与"新笔记优先吃推荐窗口期"的业务
-    意图相反,故主键换成 platform_published_at。
+    每个账号按发布时间从新到旧选篇，只有发布时间相同时才考虑失败降权和零互动。
+    非空计划的 ``first_published_at`` 给出首篇用于排序的 ISO 时间。
     """
     now = now or datetime.utcnow()
     if scope not in SCOPES:
@@ -745,13 +743,7 @@ async def plan_round(
             nav_error_notes,
         )
 
-    # ── 选篇顺序(2026-08-14 老板指令:「从新到老,永远优先最新的,没有赞和藏的先互动」)──
-    # 两次稳定排序合成两级优先:①零互动笔记(池内任何 actor 都没 done/skipped 过的)
-    # 永远排最前——新笔记正处平台推荐窗口期,早到的赞藏对分发有加成;②各级内部按真实
-    # 发布时间新到老(platform_published_at,缺失退 published_at 再退 first_seen_at——
-    # 手工老笔记的 first_seen 是"入台账时刻"会伪装成新,不能当主键)。
-    # ⚠️ 队列行为注记:5-6 月老积压会沉到队尾**最后才清,这是设计意图不是卡死**——
-    # 老笔记补赞只是还账,晚几天无损;将来看队列觉得"积压不动了"先读这一段。
+    # 优先用平台发布时间。缺失时回退本机发布时间，最后才用入账时间。
     covered_note_ids = {
         row.note_id for row in ledger if row.status in ("done", "skipped")
     }
@@ -760,9 +752,6 @@ async def plan_round(
     def _note_ts(n) -> datetime:
         return (n.platform_published_at or n.published_at
                 or n.first_seen_at or _EPOCH)
-
-    notes.sort(key=_note_ts, reverse=True)                      # 各级内部:新到老
-    notes.sort(key=lambda n: n.note_id in covered_note_ids)     # 稳定排序:零互动浮顶
 
     def _daily_cap_of(actor_id: int) -> int:
         """该 actor 的互动日上限:账号值优先,没设(或 <=0)退回全局。
@@ -778,7 +767,8 @@ async def plan_round(
     daily_cap = max(1, int(settings.NOTE_INTERACTION_DAILY_LIMIT))
     round_cap = _round_limit_of(limit)
     capped: list[int] = []
-    best: tuple[int, int, list[PublishedNote]] | None = None  # (今日用量, actor_id, 候选篇)
+    best: tuple[datetime, int, int, list[PublishedNote]] | None = None
+    demote = _demote_on()
     for aid in sorted(actor_pool):
         used = _used_today(ledger, aid, now)
         if used >= _daily_cap_of(aid):
@@ -792,13 +782,19 @@ async def plan_round(
         ]
         if not eligible:
             continue
-        # ── 连续 error 降权(2026-09-08)──
-        # 对**这个 actor** 累计失败够多的篇沉到队尾。⛔ 不移出候选:可做的篇做完了照样
-        # 轮到它们(翻页能力修好后自然复活),只是不再挡在前面。稳定排序,同权内部次序不变。
-        if _demote_on():
-            eligible.sort(key=lambda n: _has_failed(ledger, aid, n.note_id))
-        if best is None or used < best[0]:
-            best = (used, aid, eligible)
+        if aid in probing:
+            # 半开先排除失败篇，避免同一篇持续触发熔断。全部失败过时仍允许探测一篇。
+            fresh = [n for n in eligible if not _has_failed(ledger, aid, n.note_id)]
+            if fresh:
+                eligible = fresh
+        eligible.sort(key=lambda n: (
+            _note_ts(n),
+            not (demote and _has_failed(ledger, aid, n.note_id)),
+            n.note_id not in covered_note_ids,
+        ), reverse=True)
+        first = _note_ts(eligible[0])
+        if best is None or first > best[0] or (first == best[0] and used < best[1]):
+            best = (first, used, aid, eligible)
 
     if best is None:
         reason = (
@@ -809,20 +805,10 @@ async def plan_round(
         return _no_plan(reason + _breaker_detail(suppressed, locate_gap), suppressed,
                         locate_gap)
 
-    used, actor_id, eligible = best
+    first, used, actor_id, eligible = best
     take = min(round_cap, _daily_cap_of(actor_id) - used)
     if actor_id in probing:
-        # 半开探测只做一篇:一轮上限是 5 篇,让半死的号一次探 5 篇等于每个冷却周期照旧
-        # 白开 5 次页 —— 断路器就只剩一半意义了。探成了下一轮自然复位,照常做满一轮。
         take = 1
-        # ⚠️ **半开这一篇必须从"没失败过"的篇里挑**(2026-09-08 实证):否则探测每次都
-        # 抽到那批永远翻不到的老篇 → 必败 → 重新熔断 → 12h 后再抽到它 → **永不复位**。
-        # 号11 实测:09-07 07:21 半开成功复位 → 07:51 放满轮 5 篇全是翻不到的 → 当场
-        # 再次熔断。**探测的意义是"这个号还能不能用",不是"这篇能不能补"**,拿注定失败
-        # 的篇去探,测的是笔记不是号。全都失败过就维持原序(至少让它继续按老办法探)。
-        fresh = [n for n in eligible if not _has_failed(ledger, actor_id, n.note_id)]
-        if fresh:
-            eligible = fresh
     targets = [
         {
             "note_row_id": n.id,
@@ -847,6 +833,7 @@ async def plan_round(
             target["completed_actions"] = done
     return {
         "actor_account_id": actor_id,
+        "first_published_at": first.isoformat(),
         "targets": targets,
         "reason": None,
         "suppressed_notes": suppressed,

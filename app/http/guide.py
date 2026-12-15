@@ -266,6 +266,15 @@ CHANGELOG_COVERAGE_SINCE = "2026-07-28"
 
 CHANGELOG_ENTRIES = [
     {
+        "date": "2026-12-15",
+        "title": "发布后互动、历史补量和失败重试优先处理最新笔记",
+        "kind": "fix",
+        "endpoints": ["/api/interaction-backfills", "/api/interaction-backfills/{job_id}"],
+        "summary": "每轮先筛出可执行的笔记，再按实际发布时间从新到旧处理。发布时间相同时，"
+                   "同一账号才考虑失败降权和零互动优先，跨账号优先选当日用量较少的账号。"
+                   "点赞和收藏分别核验，已到位的动作不重复执行。接口、限额和冷却时间不变。",
+    },
+    {
         "date": "2026-12-14",
         "title": "管理员可按游标增量查询 AI 用量明细",
         "kind": "feature",
