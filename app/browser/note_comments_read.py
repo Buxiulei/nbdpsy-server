@@ -43,6 +43,7 @@ JS 现算的 ``x-s``/``x-t`` 签名头一律 406(带不带 cookie 都一样)。*
    并标 ``error="wall"``。继续滚只会把号推得更深。
 """
 
+from contextlib import ExitStack
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
@@ -163,10 +164,8 @@ def _result(comments: List[dict], complete: bool, stop_reason: str, rounds: int)
 
 
 def _has_any_comment(page) -> bool:
-    try:
-        return bool(page.query_selector_all(PARENT_COMMENT))
-    except Exception:  # noqa: BLE001 — 读不到就当没有,不打断
-        return False
+    with ExitStack() as handles:
+        return _first(handles, page, PARENT_COMMENT) is not None
 
 
 def _collect_round(
@@ -178,41 +177,41 @@ def _collect_round(
     都没 id 的评论会被并成一条,这个代价小于丢内容。
     """
     added = 0
-    try:
-        parents = page.query_selector_all(PARENT_COMMENT)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"[note_comments] 读评论列表失败: {exc}")
-        return 0
-    for parent in parents:
-        item = _first(parent, COMMENT_ITEM)
-        if item is None:
-            continue
-        parsed = _parse_item(item, note_author_user_id)
-        key = parsed["comment_id"] or f"text:{parsed['text']}"
-        if key in seen:
-            continue
-        seen.add(key)
-        parsed["sub_comments"] = [
-            _parse_item(sub, note_author_user_id) for sub in _all(parent, SUB_COMMENT)
-        ]
-        collected.append(parsed)
-        added += 1
-        if len(collected) >= max_count:
-            break
+    # 同一个窗口会反复采集，提前达到上限时也要释放整批（包括未访问的父节点）。
+    with ExitStack() as handles:
+        for parent in _all(handles, page, PARENT_COMMENT):
+            item = _first(handles, parent, COMMENT_ITEM)
+            if item is None:
+                continue
+            parsed = _parse_item(item, note_author_user_id)
+            key = parsed["comment_id"] or f"text:{parsed['text']}"
+            if key in seen:
+                continue
+            seen.add(key)
+            parsed["sub_comments"] = [
+                _parse_item(sub, note_author_user_id) for sub in _all(handles, parent, SUB_COMMENT)
+            ]
+            collected.append(parsed)
+            added += 1
+            if len(collected) >= max_count:
+                break
     return added
 
 
 def _parse_item(item, note_author_user_id: Optional[str]) -> dict:
     """单条评论 → 契约 dict。任何一格读不到都给 None,不让整条失败。"""
     raw_id = _attr(item, "id") or ""
-    author_el = _first(item, COMMENT_AUTHOR)
-    like_raw = _text(_first(item, COMMENT_LIKE))
-    author_id = _attr(author_el, "data-user-id")
+    with ExitStack() as handles:
+        author_el = _first(handles, item, COMMENT_AUTHOR)
+        author_id = _attr(author_el, "data-user-id")
+        author = _text(author_el) or None
+        like_raw = _text(_first(handles, item, COMMENT_LIKE))
+        text = _text(_first(handles, item, COMMENT_TEXT))
     return {
         "comment_id": raw_id.replace("comment-", "") or None,
-        "author": _text(author_el) or None,
+        "author": author,
         "author_id": author_id,
-        "text": _text(_first(item, COMMENT_TEXT)),
+        "text": text,
         "like_count": _to_int(like_raw),
         "like_count_raw": like_raw,
         "is_author_reply": _is_author(item, author_id, note_author_user_id),
@@ -229,14 +228,16 @@ def _is_author(item, author_id: Optional[str], note_author_user_id: Optional[str
     """
     if note_author_user_id and author_id:
         return author_id == note_author_user_id
-    return _first(item, AUTHOR_BADGE) is not None
+    with ExitStack() as handles:
+        return _first(handles, item, AUTHOR_BADGE) is not None
 
 
 def _hover_comment_list(page, human) -> bool:
     """把鼠标移到评论列表上,让滚轮事件落进真正的滚动容器;移不过去返回 False。"""
     try:
-        first = page.query_selector(PARENT_COMMENT)
-        box = first.bounding_box() if first is not None else None
+        with ExitStack() as handles:
+            first = _first(handles, page, PARENT_COMMENT)
+            box = first.bounding_box() if first is not None else None
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[note_comments] 读评论矩形失败: {exc}")
         box = None
@@ -272,18 +273,25 @@ def _clamp_to_viewport(page, x: float, y: float) -> tuple[float, float]:
 # ---- 读元素的小工具(全部吞异常降级成 None:一格读不到不该炸整篇)----
 
 
-def _first(scope, selector: str):
+def _first(handles: ExitStack, scope, selector: str):
     try:
-        return scope.query_selector(selector)
+        element = scope.query_selector(selector)
     except Exception:  # noqa: BLE001
         return None
+    if element is not None:
+        handles.callback(element.dispose)
+    return element
 
 
-def _all(scope, selector: str) -> List[Any]:
+def _all(handles: ExitStack, scope, selector: str) -> List[Any]:
     try:
-        return list(scope.query_selector_all(selector))
-    except Exception:  # noqa: BLE001
+        elements = scope.query_selector_all(selector)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[note_comments] 读评论列表失败: {type(exc).__name__}")
         return []
+    for element in elements:
+        handles.callback(element.dispose)
+    return elements
 
 
 def _text(element) -> str:

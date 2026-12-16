@@ -6,7 +6,11 @@
 - sanitize_launch_options proxy=None 剔除
 - clean_locks / delete_cookies_db 的存在即删 + 缺失不抛
 """
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 from app.browser import profile_guard
 from app.browser.profile_guard import (
@@ -143,3 +147,50 @@ def test_kill_orphans_no_match_no_raise(tmp_path, monkeypatch):
     pdir = tmp_path / "browser" / "account_999999"
     # 不 mock /proc:环境里不会有指向该临时 profile 的 camoufox 进程
     profile_guard.kill_orphans(pdir)
+
+
+def test_cross_process_lock(tmp_path):
+    path = tmp_path / "browser" / "account_5"
+    with profile_guard.acquire_profile(path):
+        with pytest.raises(BlockingIOError):
+            profile_guard.acquire_profile(path)
+        subprocess.run([sys.executable, "-c", """
+import sys
+from pathlib import Path
+from app.browser.profile_guard import acquire_profile
+try:
+    acquire_profile(Path(sys.argv[1]))
+except BlockingIOError:
+    sys.exit(0)
+sys.exit(1)
+""", str(path)], timeout=10, check=True)
+    with profile_guard.acquire_profile(path) as handle:
+        assert not handle.closed
+
+
+def test_watchdog_requires_own_driver_and_exact_profile(tmp_path, monkeypatch):
+    path = tmp_path / "account_1"
+    argv = ["camoufox-bin", "-profile", str(path)]
+    # 枚举结果保留原始命令行，模拟进程号重用后实际参数改变。
+    scan = [(111, argv.copy())]
+    monkeypatch.setattr(profile_guard, "iter_camoufox_procs", lambda: scan)
+    kills = []
+    monkeypatch.setattr(profile_guard.os, "pidfd_open", lambda pid: profile_guard.os.open("/dev/null", 0))
+    monkeypatch.setattr(profile_guard.signal, "pidfd_send_signal", lambda fd, sig: kills.append(sig))
+    parents = {111: 222, 222: 333}
+    monkeypatch.setattr(profile_guard, "_parent_pid", parents.get)
+    monkeypatch.setattr(profile_guard, "_read_argv", lambda pid: argv)
+    profile_guard.kill_owned_browser(path)
+    assert not kills
+    with profile_guard.acquire_profile(path):
+        profile_guard.kill_owned_browser(path)
+        assert not kills
+        parents[222] = profile_guard.os.getpid()
+        argv[-1] = str(tmp_path / "account_10")
+        profile_guard.kill_owned_browser(path)
+        assert not kills
+        argv[-1] = str(path)
+        profile_guard.kill_owned_browser(path)
+        assert kills == [profile_guard.signal.SIGKILL]
+    profile_guard.kill_owned_browser(path)
+    assert kills == [profile_guard.signal.SIGKILL]

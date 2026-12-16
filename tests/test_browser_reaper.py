@@ -1,7 +1,7 @@
 """browser_reaper 孤儿回收单测(不扫真 /proc、不杀真进程)。
 
 隔离手法:monkeypatch 进程枚举 ``_scan_processes``(返 ``(pid, is_camoufox,
-account_id, age_seconds)`` 元组列表)+ ``os.kill``(记录被杀 pid)+ ``account_locks``
+account_id, age_seconds)`` 元组列表)+ ``terminate_profile_process``(记录被杀 pid)+ ``account_locks``
 (假锁控制 locked 状态),使 reap_once 的判定行为可确定性验证,绝不触碰真实进程。
 
 覆盖:
@@ -28,7 +28,7 @@ from app.browser.browser_reaper import (
     reap_once,
     should_reap,
 )
-from app.browser.profile_guard import browser_profiles_root
+from app.browser.profile_guard import acquire_profile, browser_profiles_root, profile_dir
 from app.core.config import settings
 
 
@@ -55,15 +55,21 @@ class _FakeLocks:
         return _FakeLock(self._states.get(account_id, False))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_profiles(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "DATA_DIR", str(tmp_path))
+
+
 def _patch(monkeypatch, procs, states=None, age_threshold=900):
     """统一装配:替换进程枚举 / 锁表 / 阈值,并返回被杀 pid 列表。"""
     killed: list[int] = []
 
-    def fake_kill(pid, sig):
+    def fake_kill(pid, path):
         killed.append(pid)
+        return True
 
     monkeypatch.setattr(reaper_mod, "_scan_processes", lambda: list(procs))
-    monkeypatch.setattr(reaper_mod.os, "kill", fake_kill)
+    monkeypatch.setattr(reaper_mod, "terminate_profile_process", fake_kill)
     monkeypatch.setattr(reaper_mod, "account_locks", _FakeLocks(states or {}))
     monkeypatch.setattr(reaper_mod.settings, "BROWSER_REAP_AGE", age_threshold)
     return killed
@@ -96,6 +102,15 @@ def test_reap_skips_locked(monkeypatch):
     killed = _patch(monkeypatch, [(111, True, 5, 5000)], states={5: True})
     assert reap_once() == 0
     assert killed == []
+
+
+def test_reap_skips_externally_owned_profile(monkeypatch):
+    killed = _patch(monkeypatch, [(111, True, 5, 5000)])
+    with acquire_profile(profile_dir(5)):
+        assert reap_once() == 0
+        assert killed == []
+    assert reap_once() == 1
+    assert killed == [111]
 
 
 def test_reap_skips_young(monkeypatch):
@@ -133,15 +148,16 @@ def test_reap_kill_exception_safe(monkeypatch):
     """单进程 kill 抛异常(如已退出/无权限)→ 不中断,其余进程照杀,返回成功数。"""
     killed: list[int] = []
 
-    def flaky_kill(pid, sig):
+    def flaky_kill(pid, path):
         if pid == 111:
             raise ProcessLookupError("已退出")
         killed.append(pid)
+        return True
 
     monkeypatch.setattr(
         reaper_mod, "_scan_processes", lambda: [(111, True, 5, 1000), (222, True, 6, 1000)]
     )
-    monkeypatch.setattr(reaper_mod.os, "kill", flaky_kill)
+    monkeypatch.setattr(reaper_mod, "terminate_profile_process", flaky_kill)
     monkeypatch.setattr(reaper_mod, "account_locks", _FakeLocks({}))
     monkeypatch.setattr(reaper_mod.settings, "BROWSER_REAP_AGE", 900)
 

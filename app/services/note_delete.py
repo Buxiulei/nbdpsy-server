@@ -15,12 +15,12 @@
   新流程不再写它,仅供进行中任务的内存直读兼容与既有测试语义,无 TTL/后台任务。
 """
 
-import asyncio
 import uuid
 
 from loguru import logger
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.note_delete import NoteDeleteError, delete_notes_by_title
 from app.browser.sync_client import SyncClient
@@ -111,8 +111,8 @@ async def execute(account_id: int, payload: dict) -> dict:
         cookies = await load_account_cookies(account_id)
         async with account_locks.get(account_id):
             async with browser_slot():
-                result = await asyncio.to_thread(
-                    _delete_sync, account_id, cookies, title, count,
+                result = await run_browser(
+                    "note_delete", _delete_sync, account_id, cookies, title, count,
                     bool((payload or {}).get("allow_ambiguous")),
                 )
         if deletion_id:

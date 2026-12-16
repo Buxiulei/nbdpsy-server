@@ -16,9 +16,9 @@
   ``div.d-topbar``(祖先 ``.main-page-container`` 是 ``overflow:hidden``),滚轮事件因此
   全部空转。列表真正的滚动容器是 ``div.content``(``overflow-y:scroll``),窗口本身根本
   不滚(``document.scrollHeight == clientHeight``),所以连"页面往下走了一点"都不会发生。
-- **零 JS 注入**:全程不点击、不输入、不 ``page.evaluate``。笔记 DOM 里根本
+- **只读页面**:全程不点击、不输入、不修改 DOM。笔记 DOM 里根本
   不暴露 note_id(真号实测:含 24 位 hex 的元素 0 个),这条路本就封死,只能读响应。
-  定位滚动区也不用 evaluate —— 拿第一张 ``.note-card`` 的矩形即可,它就在滚动容器里。
+  定位滚动区时只读卡片位置，必要时用鼠标滚轮使它可见。
 - **等待必须用 ``page.wait_for_timeout``**:playwright 同步 API 的事件是在调用
   playwright 时才被派发的,``time.sleep`` 期间监听器一个都不会触发,循环会空转到超时。
 
@@ -45,6 +45,7 @@ from loguru import logger
 # 复用导出器的 creator 域导航(容忍 SSO 重定向中断 + 等页面基本加载完成),
 # 两处对 creator 域的预热语义必须一致,不另抄一份。
 from app.browser.creator_export import _goto_creator
+from app.browser.login_detector import is_wall_url
 from app.browser.sync_human_actions import SyncHumanActions
 
 _NOTE_MANAGER_URL = "https://creator.xiaohongshu.com/new/note-manager"
@@ -169,26 +170,26 @@ def _hover_note_list(page, human: SyncHumanActions, account_id: int) -> bool:
     三次滚动后仍是 0、一个分页请求都不发。悬停到列表上之后,同样的 ``human.scroll``
     立刻把 scrollTop 推到 450 → 710 → 1065,``page=2`` / ``page=3`` 应声而来。
 
-    只取第一张 ``.note-card`` 的矩形当落点(它就在滚动容器 ``div.content`` 里),
-    不用 ``page.evaluate`` 找容器 —— 保持本模块"零 JS 注入"的纪律。
+    用第一张 ``.note-card`` 的可见位置当落点，必要时先用滚轮将它移到视口内。
     """
     try:
         card = page.query_selector(_NOTE_CARD)
-        box = card.bounding_box() if card is not None else None
+        try:
+            point = human.scroll_to_element(card) if card is not None else None
+        finally:
+            if card is not None:
+                card.dispose()
     except Exception as exc:  # noqa: BLE001 — 定位失败只降级,不打断抓取
         logger.warning(f"[creator_note_list] 账号{account_id}: 读笔记卡矩形失败: {exc}")
-        box = None
-    if not box:
+        point = None
+    if not point:
         logger.warning(
             f"[creator_note_list] 账号{account_id}: 找不到笔记卡,鼠标无法移到列表上"
             f"——滚轮会打在不滚动的顶栏上,翻页多半停在首屏"
         )
         return False
     # 只悬停不点击(卡片悬停会显出操作图标,但我们一个都不碰)
-    human.hover(
-        (box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5),
-        reason="移到笔记列表滚动区(滚轮落点)",
-    )
+    human.hover(point, reason="移到笔记列表滚动区(滚轮落点)")
     return True
 
 
@@ -236,6 +237,11 @@ def permission_msg_of(raw: Dict[str, Any]) -> Optional[str]:
     return value if isinstance(value, str) else None
 
 
+def _ensure_ledger_access(page) -> None:
+    if is_wall_url(getattr(page, "url", "")):
+        raise CreatorNoteListError("need_manual_login")
+
+
 def fetch_posted_notes(
     page, account_id: int, max_pages: int = MAX_PAGES
 ) -> List[Dict[str, Any]]:
@@ -254,13 +260,17 @@ def fetch_posted_notes(
         CreatorNoteListError: 始终没拿到列表接口响应(多半是 creator 域未登录)。
     """
     collector = _PostedCollector()
-    page.on("response", collector.handle)
+    listener = collector.handle
+    page.on("response", listener)
     try:
         human = SyncHumanActions(page)
 
-        # Fast-path:cookie 双域已登录时直接进笔记管理页就能收到列表响应。
+        # 即使已在笔记管理页，主动核验也需要本轮首批响应。只更新原标签，不另开窗口。
+        _ensure_ledger_access(page)
         _goto_creator(page, _NOTE_MANAGER_URL)
+        _ensure_ledger_access(page)
         first = _wait_for_new_batch(page, collector, 0, _FIRST_BATCH_FAST_S)
+        _ensure_ledger_access(page)
         if first is None:
             # 没响应多半是 creator 域 SSO 未建立(首访被重定向到登录页),预热后重进。
             logger.info(
@@ -268,10 +278,13 @@ def fetch_posted_notes(
                 f"走 publish_url 预热 SSO 后重进"
             )
             _goto_creator(page, _PUBLISH_URL)
+            _ensure_ledger_access(page)
+            # 列表响应常在导航等待期间就送达，基线必须在进入笔记管理页之前取。
+            seen = len(collector.batches)
             _goto_creator(page, _NOTE_MANAGER_URL)
-            first = _wait_for_new_batch(
-                page, collector, len(collector.batches), _FIRST_BATCH_TIMEOUT_S
-            )
+            _ensure_ledger_access(page)
+            first = _wait_for_new_batch(page, collector, seen, _FIRST_BATCH_TIMEOUT_S)
+            _ensure_ledger_access(page)
         if first is None:
             raise CreatorNoteListError(
                 "no_posted_response: 笔记管理页始终未返回笔记列表接口响应"
@@ -290,6 +303,7 @@ def fetch_posted_notes(
             human.wait(0.8, 2.0, context="笔记列表浏览")
             human.scroll("down")
             batch = _wait_for_new_batch(page, collector, seen, _NEXT_BATCH_TIMEOUT_S)
+            _ensure_ledger_access(page)
             if batch is None:
                 # 没抓够(或压根不知道该有多少)就再滚几次:实测列表中段就有一次滚动只挪了
                 # 260px 没触发请求,下一次才发出 page=3 —— 单次无响应判不了到底。
@@ -336,6 +350,6 @@ def fetch_posted_notes(
     finally:
         # 监听器必须摘掉:同一个 page 会被后续任务复用,留着会继续吃响应体
         try:
-            page.remove_listener("response", collector.handle)
+            page.remove_listener("response", listener)
         except Exception:  # noqa: BLE001 — 摘监听失败不影响已抓到的结果
             logger.warning("[creator_note_list] 摘除 response 监听失败(忽略)")

@@ -6,7 +6,8 @@ REST 装配:路由见 app/http 注册表,自描述见 GET /api/manifest。
 
 import asyncio
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
+from functools import partial
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -22,6 +23,7 @@ from app.core.errors import NotFoundError
 from app.http import ALL_ROUTERS
 from app.mcp_facade import mcp
 from app.browser.account_locks import account_locks
+from app.browser.account_window import authorize_window, resident_windows
 from app.publish.runtime import set_active_scheduler
 from app.publish.scheduler import PublishScheduler
 from app.services import browser_jobs_repo
@@ -84,20 +86,26 @@ def create_app() -> FastAPI:
                         logger.exception("台账清道夫僵死恢复失败(下轮重试)")
 
             janitor_task = asyncio.create_task(_ledger_janitor())
-        try:
-            yield
-        finally:
-            set_active_scheduler(None)
-            if sentinel is not None:
-                await sentinel.stop()
-            if janitor_task is not None:
-                janitor_task.cancel()
-                try:
-                    await janitor_task
-                except asyncio.CancelledError:
-                    pass
-            if scheduler is not None:
-                await scheduler.stop()
+        windows = nullcontext()
+        if role == "all":
+            windows = resident_windows(
+                authorize=partial(authorize_window, browser_jobs_repo.current_db_path())
+            )
+        with windows:
+            try:
+                yield
+            finally:
+                set_active_scheduler(None)
+                if sentinel is not None:
+                    await sentinel.stop()
+                if janitor_task is not None:
+                    janitor_task.cancel()
+                    try:
+                        await janitor_task
+                    except asyncio.CancelledError:
+                        pass
+                if scheduler is not None:
+                    await scheduler.stop()
 
     # 1.1 薄 MCP facade 的 Streamable HTTP ASGI app(子 app 内路径 "/",挂到父应用 /mcp)。
     #      host_origin_protection=False:关掉 MCP 传输层的 Host/Origin(DNS-rebinding)防护,

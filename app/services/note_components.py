@@ -9,8 +9,8 @@
 - ``execute()``:契约执行函数(account_worker 子进程消费)——持号锁串行 → 浏览器闸 →
   线程内跑同步设置,**不碰 browser_jobs 台账**(claim/finish 由调用方);任何异常收敛成
   ``{"error": reason}``,**绝不抛出**。
-- ``read_catalog()``:同步读该号可用的合集 / 活动列表(REST 的两个 GET 端点用)。
-  它也要起一个真浏览器会话(这两个列表只有编辑器页会去要),故同样过号锁与浏览器闸。
+- ``read_catalog()``:两个 GET 同步等待账号进程的 ``execute_catalog`` 只读结果。
+  跟编辑共用账号窗口、号锁、浏览器闸与任务额度。
 
 ``note_components`` **非幂等**,不在 ``browser_jobs_repo._IDEMPOTENT_KINDS`` 里:
 
@@ -22,12 +22,17 @@
 """
 
 import asyncio
+import time
 from datetime import datetime
+from uuid import uuid4
 
+from anyio import CancelScope
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
+from app.auth.context import current_operator
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.note_components import (
     NoteComponentsError,
@@ -36,6 +41,7 @@ from app.browser.note_components import (
 )
 from app.browser.sync_client import SyncClient
 from app.core.db import get_session
+from app.models.browser_job import BrowserJob
 from app.models.note_interaction import NoteInteraction
 from app.models.published_note import PublishedNote
 from app.services import browser_jobs_repo
@@ -170,12 +176,13 @@ async def execute(account_id: int, payload: dict) -> dict:
         quoted_note_is_own = await _quoted_note_is_own(
             account_id, components.get("quoted_note_id")
         )
-        # 与发布/cookie 检测共用同一把 per-account 锁:同号浏览器操作串行,避免 kill_orphans 互杀。
+        # 与发布和登录检测共用号锁，同号操作在账号窗口线程串行执行。
         async with account_locks.get(account_id):
             # 全局浏览器并发闸:封顶总 camoufox 数,超出排队。
             async with browser_slot():
-                result = await asyncio.to_thread(
-                    _apply_sync, account_id, cookies, note_id, components, edits,
+                result = await run_browser(
+                    "note_components", _apply_sync, account_id, cookies, note_id,
+                    components, edits,
                     collection_name, remove_collection_name,
                     set_original_declaration, cover_path, topics,
                     quoted_note_is_own,
@@ -358,6 +365,45 @@ async def write_back_ledger(
 
 # ---------------- 目录只读查询(合集 / 活动列表) ----------------
 
+_CATALOG_QUEUE_S = 45
+_CATALOG_TIMEOUT_S = 165  # 为现有 REST 调用方的 180 秒超时留余量
+_QUEUE_TIMEOUT = "目录读取排队超时，账号繁忙或已达会话额度，请稍后再试"
+
+
+async def _discard_catalog(job_id: str, account_id: int) -> bool:
+    """只撤回本次 GET 尚未认领的任务，避免未执行的查询占用会话额度。"""
+    async with get_session() as session:
+        result = await session.execute(delete(BrowserJob).where(
+            BrowserJob.id == job_id,
+            BrowserJob.account_id == account_id,
+            BrowserJob.kind == "note_catalog",
+            BrowserJob.status == "queued",
+        ))
+        await session.commit()
+        return result.rowcount == 1
+
+
+async def _wait_for_catalog(job_id: str, account_id: int, start_by: float) -> dict:
+    while True:
+        row = await browser_jobs_repo.get_job(job_id)
+        if not row or row["account_id"] != account_id or row["kind"] != "note_catalog":
+            return {"error": "找不到该账号的目录读取任务"}
+        if row["status"] in ("error", "done"):
+            result = row["result"]
+            if isinstance(result, dict):
+                if result.get("error"):
+                    return {"error": result["error"]}
+                if row["status"] == "done" and all(
+                    isinstance(result.get(key), list) for key in ("collections", "activities")
+                ):
+                    return result
+            return {"error": "目录读取失败，未取得完整结果"}
+        if row["status"] == "queued" and time.time() >= start_by:
+            if await _discard_catalog(job_id, account_id):
+                return {"error": _QUEUE_TIMEOUT}
+            # 读到 queued 后可能刚好被认领，此时继续等原任务，不能重复发起。
+        await asyncio.sleep(0.5)
+
 
 async def read_catalog(account_id: int, note_id: str) -> dict:
     """读该号可用的合集 + 活动列表(全程只读,不改任何东西)。
@@ -371,25 +417,60 @@ async def read_catalog(account_id: int, note_id: str) -> dict:
     note_id = str(note_id or "").strip()
     if not note_id:
         return {"error": "缺 note_id:合集/活动列表只有笔记编辑器页会返回,得先有一篇笔记"}
+    start_by = time.time() + _CATALOG_QUEUE_S
+    payload = {"note_id": note_id, "start_by": start_by}
+    job_id = uuid4().hex
     try:
+        async with asyncio.timeout(_CATALOG_TIMEOUT_S):
+            await browser_jobs_repo.enqueue(
+                "note_catalog", payload, current_operator().id, account_id=account_id, job_id=job_id
+            )
+            browser_jobs_repo.spawn_inline(job_id, lambda: execute_catalog(account_id, payload))
+            return await _wait_for_catalog(job_id, account_id, start_by)
+    except (Exception, asyncio.CancelledError) as exc:
+        # HTTP 中间件取消整组协程时仍需完成撤回，覆盖刚提交入队事务就断开的情况。
+        try:
+            with CancelScope(shield=True):
+                await _discard_catalog(job_id, account_id)
+        except Exception:
+            logger.exception(f"目录任务撤回失败 job_id={job_id}")
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        if isinstance(exc, TimeoutError):
+            return {"error": "等待目录读取结果超时，任务可能仍在执行，请稍后再查"}
+        logger.exception(f"目录任务调度异常 account_id={account_id}")
+        return {"error": "目录读取任务调度失败，请稍后再试"}
+
+
+async def execute_catalog(account_id: int, payload: dict) -> dict:
+    """在账号进程中读取，排队已超时的 GET 不再访问平台。"""
+    try:
+        note_id = str(payload.get("note_id") or "").strip()
+        if not note_id:
+            return {"error": "目录任务缺 note_id"}
+        start_by = float(payload.get("start_by") or 0)
+        if time.time() >= start_by:
+            return {"error": _QUEUE_TIMEOUT}
         cookies = await load_account_cookies(account_id)
         if not cookies:
             return {"error": "账号无可用 cookie,读不到合集/活动列表"}
         async with account_locks.get(account_id):
             async with browser_slot():
-                return await asyncio.to_thread(
-                    _catalog_sync, account_id, cookies, note_id
+                return await run_browser(
+                    "note_catalog", _catalog_sync, account_id, cookies, note_id, start_by
                 )
     except NoteComponentsError as exc:
         logger.warning(f"目录读取失败 account_id={account_id} reason={exc.reason}")
         return {"error": exc.reason}
-    except Exception as exc:  # noqa: BLE001 — 只读查询失败也不上抛,给可读错误
+    except Exception:
         logger.exception(f"目录读取异常 account_id={account_id}")
-        return {"error": f"目录读取异常:{exc}"}
+        return {"error": "目录读取异常，请检查账号登录状态和浏览器服务"}
 
 
-def _catalog_sync(account_id: int, cookies: list[dict], note_id: str) -> dict:
-    """同一线程内:建 SyncClient → start → 只读收集目录 → stop 收尾。"""
+def _catalog_sync(account_id: int, cookies: list[dict], note_id: str, start_by: float) -> dict:
+    """等到账号锁、浏览器闸和窗口线程都就绪后，再检查一次启动期限。"""
+    if time.time() >= start_by:
+        return {"error": _QUEUE_TIMEOUT}
     client = SyncClient(account_id, cookies)
     try:
         start = client.start()

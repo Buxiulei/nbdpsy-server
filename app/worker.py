@@ -4,7 +4,7 @@
 并行调度)。本进程是调度中枢,自身不起账号浏览器:
 
 - 5s 扫描循环:僵死恢复(browser_jobs)→ 取可派发工作(publish_jobs SQL 直查 +
-  browser_jobs 台账)→ 按账号公平轮转派生 ``python -m app.account_worker`` 子进程。
+  browser_jobs 台账)→ 按账号公平轮转派发给可复用的 ``app.account_worker`` 子进程。
 - 同账号同一时刻至多 1 个子进程(顶替进程内 account_locks 的串行语义);
   全局子进程数封顶 ``settings.BROWSER_CONCURRENCY``。
 - ``kind=op_images`` 无账号、纯 API 调用型,不派子进程,supervisor 进程内直接异步执行
@@ -20,6 +20,7 @@ import asyncio
 import json
 import os
 import signal
+import socket
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -30,9 +31,12 @@ import app.core.db as db_module
 from app.browser.browser_reaper import BrowserReaper
 from app.browser.cookie_checker import CookieChecker
 from app.browser.egress_guard import EgressGuard
+from app.browser.profile_guard import kill_worker_browser
 from app.core.config import settings
 from app.models.browser_job import BrowserJob
 from app.models.publish_job import PublishJob
+from app.publish.policy import SUBMISSION_UNCERTAIN_ERROR
+from app.publish.recovery import stale_publish_update
 from app.services import op_images as op_images_service
 from app.services.audience_sync_scheduler import AudienceSyncScheduler
 from app.services.content_archive import ArchiveReaper
@@ -83,6 +87,21 @@ PUBLISH_BACKLOG_ALERT = 3
 # 为什么要限频:5s 一轮全记就是 720 行/小时的同样内容,刷屏的日志没人读,
 # 真出事那几行会被埋掉。数字一有变化立刻记(见 _log_heartbeat)。
 _HEARTBEAT_EVERY_ROUNDS = 12
+_IDLE_SECONDS = 20 * 60
+
+
+def _memory_pressure() -> bool:
+    """全机剩余内存和当前 worker 服务（含浏览器子进程）的内存水位。"""
+    try:
+        mem = dict(row.split(":", 1) for row in Path("/proc/meminfo").read_text().splitlines())
+        if int(mem["MemAvailable"].split()[0]) * 10 < int(mem["MemTotal"].split()[0]):
+            return True
+        group = Path("/proc/self/cgroup").read_text().strip().removeprefix("0::")
+        if group.endswith("/nbdpsy-worker.service"):
+            return int(Path(f"/sys/fs/cgroup{group}/memory.current").read_text()) > 12 * 1024**3
+    except (KeyError, OSError, ValueError):
+        pass
+    return False
 
 
 def _sqlite_db_path() -> str:
@@ -159,8 +178,10 @@ class Supervisor:
         self._scan_round = 0
         self._last_heartbeat: tuple | None = None
         self._last_heartbeat_round = 0
-        # account_id → 存活子进程(派生登记,子进程退出即回收移除)
+        # 在途与空闲分开计数，避免常驻进程遮蔽僵死发布。空闲表按完成时间从早到晚。
         self._procs: dict[int, asyncio.subprocess.Process] = {}
+        self._idle: dict[int, tuple[asyncio.subprocess.Process, socket.socket, float]] = {}
+        self._reapers: set[asyncio.Task] = set()
         # 账号公平轮转表:本轮派过的账号移到队尾,单账号大批量不饿死其他账号
         self._rotation: list[int] = []
         # 进程内在途 op_images job id(防同一 job 重复起执行任务;真正互斥靠乐观认领)
@@ -363,7 +384,12 @@ class Supervisor:
 
     async def _terminate_children(self) -> None:
         """停机收尾:给存活子进程 child_grace 秒收尾机会,超时 SIGKILL 进程组并回收。"""
+        self._stop_event.set()
         procs = dict(self._procs)
+        for account_id, (proc, control, _) in self._idle.items():
+            control.close()
+            procs[account_id] = proc
+        self._idle.clear()
         if not procs:
             return
         waiters = [asyncio.ensure_future(p.wait()) for p in procs.values()]
@@ -380,6 +406,8 @@ class Supervisor:
                 self._kill_process_group(proc)
         # SIGKILL 后 wait 立即返回;统一回收避免僵尸
         await asyncio.gather(*(p.wait() for p in procs.values()), return_exceptions=True)
+        # 停机时必须先完成提交结果核对，再取消其他后台任务。
+        await asyncio.gather(*self._reapers, return_exceptions=True)
 
     async def _cancel_tasks(self) -> None:
         """取消并回收全部内部后台 task(子进程已终止,回收 task 会自然结束)。"""
@@ -401,6 +429,7 @@ class Supervisor:
     async def scan_once(self) -> None:
         """单轮扫描:僵死恢复 → 取可派发工作 → op_images 进程内执行 → 账号公平派发 → 记心跳。"""
         self._scan_round += 1
+        await self._reclaim_idle()
         # a. browser_jobs 僵死恢复(repo 缺席 = P1 未集成,跳过)
         if self._repo is not None:
             try:
@@ -445,7 +474,7 @@ class Supervisor:
         )
 
     async def _recover_stale_publish(self) -> int:
-        """publishing 且 started_at 超 PUBLISH_JOB_TIMEOUT 的僵死发布复位 pending。
+        """超时且已进入提交阶段的发布交给人工核对，提交前中断的仍回到 pending。
 
         排除 self._procs 中仍有存活子进程的账号:该号 account_worker 可能仍在真发布,
         复位会触发重派 + 二次发布(重复笔记)。子进程消亡后下一轮即可命中复位。
@@ -456,15 +485,9 @@ class Supervisor:
             acc for acc, proc in self._procs.items() if proc.returncode is None
         ]
         async with self._session_factory() as session:
-            stmt = (
-                update(PublishJob)
-                .where(PublishJob.status == "publishing")
-                .where(PublishJob.started_at.is_not(None))
-                .where(PublishJob.started_at <= cutoff)
-            )
+            stmt = stale_publish_update(cutoff)
             if live_accounts:
                 stmt = stmt.where(PublishJob.account_id.not_in(live_accounts))
-            stmt = stmt.values(status="pending", started_at=None)
             res = await session.execute(stmt)
             await session.commit()
         if res.rowcount:
@@ -555,8 +578,8 @@ class Supervisor:
     ) -> int:
         """按账号分组 + 轮转排序,每账号一批(oldest first,封顶 batch)派 1 个子进程。
 
-        - 同账号已有存活子进程 → 跳过(同账号严格串行);
-        - 全局子进程数达 ``max_procs`` → 本轮停派(排队等下轮);
+        - 同账号已有在途批次 → 跳过(同账号严格串行);
+        - 全局在途数达 ``max_procs`` → 本轮停派(空闲进程可让位);
         - 同号一小时会话总闸(``_apply_session_cap``)可能滤掉本批任务(系统层严、运营层宽);
         - 派过的账号移到轮转表尾:单账号灌大批量不饿死其他账号。
 
@@ -597,8 +620,8 @@ class Supervisor:
                 continue  # 全批被会话总闸拦下:任务留队列,下轮按新窗口重估
             publish_ids = sorted(jid for _c, src, jid, _op in items if src == SOURCE_PUBLISH)
             browser_ids = [jid for _c, src, jid, _op in items if src == SOURCE_BROWSER]
-            await self._spawn_account_worker(acc, publish_ids, browser_ids)
-            dispatched.append(acc)
+            if await self._spawn_account_worker(acc, publish_ids, browser_ids):
+                dispatched.append(acc)
         # 本轮派过的账号移到轮转表尾(公平:下轮优先照顾没派到的账号)
         for acc in dispatched:
             self._rotation.remove(acc)
@@ -745,46 +768,92 @@ class Supervisor:
             cap_s=settings.VIDEO_UPLOAD_TIMEOUT_CAP_S,
         )
 
+    async def _close_idle(self, account_id: int) -> None:
+        proc, control, _ = self._idle.pop(account_id)
+        await self._close_worker(proc, control)
+
+    async def _close_worker(self, proc, control) -> None:
+        control.close()
+        if proc.returncode is not None:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), self._child_grace)
+        except asyncio.TimeoutError:
+            self._kill_process_group(proc)
+            await proc.wait()
+
+    async def _reclaim_idle(self) -> None:
+        if not self._idle:
+            return
+        cutoff = asyncio.get_running_loop().time() - _IDLE_SECONDS
+        expired = [acc for acc, (proc, _, used) in self._idle.items()
+                   if proc.returncode is not None or used <= cutoff]
+        if not expired and _memory_pressure():
+            expired.append(next(iter(self._idle)))  # 每轮额外释放一个，先收最久未用的
+        if expired:
+            await asyncio.gather(*(self._close_idle(acc) for acc in expired))
+
     async def _spawn_account_worker(
         self, account_id: int, publish_ids: list, browser_ids: list
-    ) -> None:
-        """派生账号子进程(独立进程组,cwd=仓库根),登记并挂回收 task。"""
-        cmd = [
-            str(_REPO_ROOT / ".venv" / "bin" / "python"),
-            "-m",
-            "app.account_worker",
-            "--account-id",
-            str(account_id),
-            "--db",
-            _sqlite_db_path(),
-        ]
-        if publish_ids:
-            cmd += ["--publish-job-ids", ",".join(str(i) for i in publish_ids)]
-        if browser_ids:
-            cmd += ["--browser-job-ids", ",".join(str(i) for i in browser_ids)]
-        try:
-            # start_new_session=True:子进程独立进程组,硬超时/停机可 SIGKILL 整组
-            # (含其派生的 camoufox),不误伤 supervisor 自身。
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, cwd=str(_REPO_ROOT), start_new_session=True
-            )
-        except Exception:
-            logger.exception("账号 {} 子进程派生失败(下轮重试)", account_id)
-            return
-        self._procs[account_id] = proc
-        # 本次载荷带大视频就给这一个子进程加时(普通任务恒等于基准,见 _spawn_timeout_for)
+    ) -> bool:
+        """首批随命令行传入，后续批次通过账号专有的本地管道传递任务编号。"""
+        if self._stop_event.is_set() or account_id in self._procs:
+            return False
         timeout = self._spawn_timeout_for(
             self._proc_timeout, self._publish_video_sizes(publish_ids)
         )
-        self._track(self._reap_child(account_id, proc, timeout))
+        idle = self._idle.pop(account_id, None)
+        if idle and idle[0].returncode is not None:
+            idle[1].close()
+            idle = None
+        if idle:
+            proc, control, _ = idle
+            command = json.dumps({"publish": publish_ids, "browser": browser_ids}).encode() + b"\n"
+        else:
+            if len(self._procs) + len(self._idle) >= self._max_procs:
+                if not self._idle:
+                    return False
+                await self._close_idle(next(iter(self._idle)))
+                if self._stop_event.is_set():
+                    return False
+            cmd = [
+                str(_REPO_ROOT / ".venv" / "bin" / "python"),
+                "-m", "app.account_worker", "--account-id", str(account_id),
+                "--db", _sqlite_db_path(),
+            ]
+            if publish_ids:
+                cmd += ["--publish-job-ids", ",".join(str(i) for i in publish_ids)]
+            if browser_ids:
+                cmd += ["--browser-job-ids", ",".join(str(i) for i in browser_ids)]
+            command = None
+            control, child = socket.socketpair()
+            control.setblocking(False)
+            try:
+                with child:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd, "--control-fd", str(child.fileno()), pass_fds=(child.fileno(),),
+                        cwd=str(_REPO_ROOT), start_new_session=True,
+                    )
+            except (Exception, asyncio.CancelledError) as exc:
+                control.close()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                logger.exception("账号 {} 子进程派生失败(下轮重试)", account_id)
+                return False
+        self._procs[account_id] = proc
+        task = self._track(self._reap_child(account_id, proc, timeout, control, command, publish_ids))
+        self._reapers.add(task)
+        task.add_done_callback(self._reapers.discard)
         logger.info(
-            "已派生账号 {} 子进程 pid={}(publish={}, browser={}, 硬超时={}s)",
+            "已{}账号 {} 子进程 pid={}(publish={}, browser={}, 本批硬超时={}s)",
+            "复用" if idle else "派生",
             account_id,
             proc.pid,
             publish_ids,
             browser_ids,
             int(timeout),
         )
+        return True
 
     @staticmethod
     def _publish_video_sizes(publish_ids: list) -> list:
@@ -820,32 +889,65 @@ class Supervisor:
             return []
         return [media_file_size(r[0] or r[1]) for r in rows]
 
-    async def _reap_child(self, account_id: int, proc, timeout: float | None = None) -> None:
-        """等子进程退出并出表;超硬超时 SIGKILL 进程组防僵死占坑。
+    async def _fail_unconfirmed(self, account_id: int, pid: int, publish_ids: list) -> None:
+        """只有本批子进程已进入提交阶段、终态又未落库的任务才需要人工核对。"""
+        async with self._session_factory() as session:
+            await session.execute(
+                update(PublishJob).where(
+                    PublishJob.account_id == account_id,
+                    PublishJob.id.in_(publish_ids),
+                    PublishJob.status == "publishing",
+                    PublishJob.error == f"发布提交待核对（进程 {pid}）",
+                ).values(status="failed", started_at=None, error=SUBMISSION_UNCERTAIN_ERROR)
+            )
+            await session.commit()
 
-        ``timeout`` 由 spawn 按本次载荷算好传进来(带大视频的会更长);不传退回基准。
-        """
-        proc_timeout = self._proc_timeout if timeout is None else timeout
+    async def _reap_child(self, account_id, proc, timeout, control, command, publish_ids) -> None:
+        """只收到完整的 READY 才复用。断开或超时不重发命令，后续以台账状态为准。"""
+        loop = asyncio.get_running_loop()
+        ready = False
         try:
             try:
-                await asyncio.wait_for(proc.wait(), timeout=proc_timeout)
+                async with asyncio.timeout(timeout):
+                    if command is not None:
+                        await loop.sock_sendall(control, command)
+                    remaining = b"READY\n"
+                    while remaining:
+                        data = await loop.sock_recv(control, len(remaining))
+                        if not data or not remaining.startswith(data):
+                            break
+                        remaining = remaining[len(data):]
+                    ready = not remaining
             except asyncio.TimeoutError:
-                logger.warning(
-                    "账号 {} 子进程超硬超时 {}s,SIGKILL 进程组",
-                    account_id,
-                    proc_timeout,
-                )
+                logger.warning("账号 {} 本批任务超时 {}s，终止进程组", account_id, timeout)
                 self._kill_process_group(proc)
-                await proc.wait()
+            except OSError:
+                logger.warning("账号 {} 子进程控制通道中断", account_id)
+            if not ready:
+                await self._close_worker(proc, control)
+            if publish_ids:
+                try:
+                    await self._fail_unconfirmed(account_id, proc.pid, publish_ids)
+                except Exception:
+                    logger.exception("账号 {} 未能核对发布终态，交给超时扫描处理", account_id)
         finally:
-            if self._procs.get(account_id) is proc:
-                self._procs.pop(account_id, None)
+            if ready and not self._stop_event.is_set() and proc.returncode is None:
+                self._idle[account_id] = (proc, control, loop.time())
+            elif control.fileno() != -1:
+                await self._close_worker(proc, control)
+            self._procs.pop(account_id, None)
 
     @staticmethod
     def _kill_process_group(proc) -> None:
-        """SIGKILL 子进程整个进程组;进程组已消亡则回退杀单进程,均容错。"""
+        """先中断可能在独立进程组中的浏览器，再终止账号子进程组。"""
+        if proc.returncode is not None:
+            return
+        kill_worker_browser(proc.pid)
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            if os.getpgid(proc.pid) == proc.pid:  # start_new_session=True
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
         except (ProcessLookupError, PermissionError, OSError):
             try:
                 proc.kill()

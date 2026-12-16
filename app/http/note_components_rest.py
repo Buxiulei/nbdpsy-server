@@ -17,8 +17,8 @@ docs/design/2026-08-03-note-editing-design.md):同一次请求、同一次提交
   部分生效一律 ``partially_applied``。
 - **非幂等**:一次设置就是一次全量覆盖提交,且关联活动会往正文**追加**话题;失败**不会**
   自动重跑,调用方也别盲目重试。
-- 两个 GET **要起一个真浏览器会话**(这两个列表只有笔记编辑器页会去要,没有独立只读页),
-  常态 40-90 秒才返回 —— 调用方的 HTTP 超时请设到 ≥180 秒。
+- 两个 GET 经过账号任务队列，复用该号浏览器窗口进入笔记编辑器。
+  常态 40-90 秒才返回，调用方的 HTTP 超时请设到 ≥180 秒。
 """
 
 import asyncio
@@ -72,7 +72,7 @@ _VIDEO_NOTE_TYPES = ("video",)
 MANIFEST_ENTRIES = [
     {
         "method": "GET", "path": "/api/accounts/{account_id}/collections",
-        "summary": "读该号的合集列表(会起浏览器,慢)",
+        "summary": "读该号的合集列表(等待账号浏览器，慢)",
         "admin_only": False,
         "params": {
             "account_id": "path,int",
@@ -82,16 +82,16 @@ MANIFEST_ENTRIES = [
         "returns": "{collections:[{id,name,desc,note_num}], note_id(实际打开的那篇)}",
         "errors": "400=该号台账里没有任何带 note_id 的笔记(给不出落脚点,请显式传 note_id);"
                   "403=无该号授权;404=账号不存在;429=运营者未完成任务配额已满;"
-                  "502=浏览器会话失败 / 账号无可用 cookie / 编辑页进不去(detail 给原因)",
+                  "502=排队或读取超时 / 浏览器会话失败 / 账号无可用 cookie / 编辑页进不去(detail 给原因)",
         "notes": "⚠️ **同步阻塞端点,常态 40-90 秒**:合集列表只有笔记编辑器页会去要,没有"
-                 "独立的只读页面,故要起一个真 camoufox 会话打开一篇笔记的编辑页被动读接口。"
-                 "调用方 HTTP 超时请设 ≥180 秒。全程只读:打开编辑器不提交就不落库,对那篇"
+                 "独立的只读页面。通过账号任务队列复用浏览器窗口，排队超过 45 秒停止等待启动，"
+                 "等待结果最长 165 秒。调用方 HTTP 超时请设 ≥180 秒。全程只读，打开编辑器不提交，对那篇"
                  "笔记无副作用。同号浏览器操作共享 per-account 锁串行,别对同号并发发起。"
                  "collections[].id 就是 POST 三组件时的 collection_id。",
     },
     {
         "method": "GET", "path": "/api/accounts/{account_id}/activities",
-        "summary": "读平台活动列表并按心理学关键词筛选(会起浏览器,慢)",
+        "summary": "读平台活动列表并按心理学关键词筛选(等待账号浏览器，慢)",
         "admin_only": False,
         "params": {
             "account_id": "path,int",
@@ -467,8 +467,7 @@ def _parse_keywords(raw: str | None) -> tuple:
 async def _prepare_catalog(account_id: int, note_id: str | None) -> str:
     """两个 GET 的公共前置:鉴权 + 配额闸 + 确定要打开哪篇笔记;返回最终 note_id。
 
-    过配额闸的理由与其它浏览器端点一致:这两个 GET 也要起一个真 camoufox 会话,
-    配额闸护的正是这条浏览器流水线。
+    这两个 GET 与其他浏览器任务共用账号窗口和配额。
     """
     operator = current_operator()
     await assert_operator_quota(operator)
@@ -499,7 +498,7 @@ def _unwrap(catalog: dict) -> dict:
 async def list_collections_endpoint(
     account_id: int, note_id: str | None = Query(default=None)
 ) -> dict:
-    """读该号的合集列表(同步阻塞,内部起一次只读浏览器会话)。"""
+    """读该号的合集列表，同步等待账号队列的只读结果。"""
     resolved = await _prepare_catalog(account_id, note_id)
     catalog = _unwrap(await note_components.read_catalog(account_id, resolved))
     return {"collections": catalog.get("collections", []), "note_id": resolved}
@@ -511,7 +510,7 @@ async def list_activities_endpoint(
     note_id: str | None = Query(default=None),
     keywords: str | None = Query(default=None),
 ) -> dict:
-    """读平台活动列表并按关键词筛选(同步阻塞,内部起一次只读浏览器会话)。"""
+    """同步等待账号队列的活动列表，再按关键词筛选。"""
     resolved = await _prepare_catalog(account_id, note_id)
     words = _parse_keywords(keywords)
     catalog = _unwrap(await note_components.read_catalog(account_id, resolved))

@@ -15,10 +15,12 @@
 纯逻辑函数(``_argv_targets_profile`` / ``sanitize_launch_options`` /
 ``clean_locks`` / ``delete_cookies_db``)不依赖真实进程或浏览器,可直接单测。
 """
+import fcntl
 import os
 import signal
 from pathlib import Path
 from typing import Iterator, List, Union
+from weakref import WeakValueDictionary
 
 from loguru import logger
 
@@ -28,6 +30,77 @@ from app.core.config import settings
 _LOCK_FILES = ("lock", ".parentlock")
 # 需一并清理的 cookie 数据库及其 WAL/SHM 边车(否则 WAL 可回放出旧 cookie)
 _COOKIE_FILES = ("cookies.sqlite", "cookies.sqlite-wal", "cookies.sqlite-shm")
+# 弱引用不延长锁的寿命。看门狗还要检查句柄未关闭，且属于当前进程。
+_leases = WeakValueDictionary()
+
+
+def acquire_profile(path: Path):
+    """在启动、清理之前独占账号目录。锁文件不删除，关闭句柄即解锁。"""
+    path.mkdir(parents=True, exist_ok=True)
+    handle = (path / ".worker.lock").open("ab")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _leases[os.getpid(), path] = handle
+    except BaseException:
+        handle.close()
+        raise
+    return handle
+
+
+def _parent_pid(pid: int) -> int:
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    return int(stat.rsplit(")", 1)[1].split()[1])
+
+
+def _read_argv(pid: int) -> list[str]:
+    return Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").split("\x00")
+
+
+def terminate_profile_process(pid: int, path: Path, *, owner_pid: int | None = None) -> bool:
+    """先固定 PID，再核验进程和目录。超时只处理指定进程的 Playwright 子树。"""
+    fd = os.pidfd_open(pid)
+    try:
+        argv = _read_argv(pid)
+        if Path(argv[0]).name != "camoufox-bin" or not _argv_targets_profile(argv, path):
+            return False
+        if owner_pid is not None:
+            if str(path) not in argv or _parent_pid(_parent_pid(pid)) != owner_pid:
+                return False
+            if owner_pid == os.getpid():
+                lease = _leases.get((owner_pid, path))
+                if lease is None or lease.closed:
+                    return False
+            elif _parent_pid(owner_pid) != os.getpid():
+                return False
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        return True
+    finally:
+        os.close(fd)
+
+
+def kill_owned_browser(path: Path, *, owner_pid: int | None = None) -> None:
+    """只处理中断目标持有的浏览器，默认仅限当前进程。"""
+    if owner_pid is None:
+        owner_pid = os.getpid()
+    for pid, argv in iter_camoufox_procs():
+        if _argv_targets_profile(argv, path):
+            try:
+                terminate_profile_process(pid, path, owner_pid=owner_pid)
+            except (OSError, ValueError, IndexError):
+                continue
+
+
+def kill_worker_browser(worker_pid: int) -> None:
+    """在杀进程组前核验本进程派生的账号 worker，祖父进程退出后无法追溯归属。"""
+    try:
+        if _parent_pid(worker_pid) != os.getpid():
+            return
+        argv = _read_argv(worker_pid)
+        if argv[1:4] != ["-m", "app.account_worker", "--account-id"]:
+            return
+        kill_owned_browser(profile_dir(int(argv[4])), owner_pid=worker_pid)
+    except (OSError, ValueError, IndexError):
+        return  # worker 已退出或无法确认身份，留给常规孤儿回收处理。
 
 
 def browser_profiles_root() -> Path:
@@ -141,12 +214,9 @@ def iter_camoufox_procs() -> Iterator[tuple[int, list[str]]]:
         if not entry.name.isdigit():
             continue
         try:
-            raw = (entry / "cmdline").read_bytes()
+            argv = _read_argv(int(entry.name))
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
-        if not raw:
-            continue
-        argv = raw.decode("utf-8", "replace").split("\x00")
         # 仅针对 camoufox-bin 进程(argv[0] 为可执行路径)
         if "camoufox" not in argv[0]:
             continue
@@ -164,7 +234,8 @@ def kill_orphans(profile_dir: Path) -> None:
         if not _argv_targets_profile(argv, profile_dir):
             continue
         try:
-            os.kill(pid, signal.SIGKILL)
+            if not terminate_profile_process(pid, profile_dir):
+                continue
             logger.info(f"[profile_guard] 已强杀 camoufox 孤儿进程 PID={pid} (profile={profile_dir})")
-        except (ProcessLookupError, PermissionError) as e:
+        except OSError as e:
             logger.warning(f"[profile_guard] 强杀进程失败 PID={pid}: {e}")

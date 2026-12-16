@@ -143,9 +143,7 @@ def test_check_login_api_unreachable_falls_back_to_dom_valid(monkeypatch):
     ],
 )
 def test_api_login_status_distinguishes_guest_from_unknown(response, expected):
-    cli = _client()
-    cli.page = SimpleNamespace(evaluate=lambda js: response)
-    assert cli._api_login_status() is expected
+    assert SyncClient._parse_login_response(SimpleNamespace(json=lambda: response)) is expected
 
 
 def test_check_login_api_unreachable_with_only_avatar_is_inconclusive(monkeypatch):

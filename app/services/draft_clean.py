@@ -16,6 +16,7 @@ from loguru import logger
 from sqlalchemy import select
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.draft_cleaner import DraftCleanError, clean_drafts
 from app.browser.sync_client import SyncClient
@@ -57,7 +58,7 @@ async def execute(account_id: int, payload: dict) -> dict:
             return {"error": "该账号未接入 cookie,无法打开草稿箱"}
         async with account_locks.get(account_id):
             async with browser_slot():
-                return await asyncio.to_thread(_clean_sync, account_id, cookies)
+                return await run_browser("draft_clean", _clean_sync, account_id, cookies)
     except Exception as exc:  # noqa: BLE001
         logger.exception(f"草稿清理任务异常 account_id={account_id}")
         return {"error": f"草稿清理任务异常:{exc}"}

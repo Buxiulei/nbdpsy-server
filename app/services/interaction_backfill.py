@@ -43,7 +43,6 @@
 任何异常收敛成 ``{"error": reason}`` **绝不上抛**。
 """
 
-import asyncio
 import json
 import random
 import time
@@ -55,6 +54,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.login_detector import PAGE_TEXT_JS, classify_wall_text, is_wall_url
 from app.browser.matrix_interact import MatrixInteractError, interact_with_note
@@ -1044,8 +1044,8 @@ async def execute(account_id: int, payload: dict) -> dict:
             # 全局浏览器并发闸:封顶总 camoufox 数,超出排队。整轮(含篇间抖动)都在闸内
             # ——见模块 docstring:会话频次的风险高于闸的周转率。
             async with browser_slot():
-                outcome = await asyncio.to_thread(
-                    _interact_sync, account_id, cookies, targets
+                outcome = await run_browser(
+                    JOB_KIND, _interact_sync, account_id, cookies, targets
                 )
         # 记账先于风控写回:已完成的部分不因后续处置丢失
         await _record_outcome(account_id, outcome.get("results") or [])

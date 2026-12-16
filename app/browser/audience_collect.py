@@ -77,32 +77,21 @@ STATE_JS = r"""
         body_text_len: (document.body ? document.body.innerText : '').length,
         has_login_modal: !!document.querySelector(
             ".login-container, .login-modal, [class*='login-box'], [class*='qrcode']"),
+        active_tab: document.querySelector(".notification-page .reds-tab-item.active")?.innerText.trim(),
         url: location.href,
     };
 }
 """
 
-# 取文案完全等于给定文本的**最内层可见**元素(堆叠浮层里点容器中点会命中错误子元素,
-# 本仓踩过三次)。两轮匹配:先全等,再"包含且没长多少" —— tab 上常挂未读数徽标,
-# 「赞和收藏 3」用全等会落空。**纯查询,不改 DOM。**
+# 只点通知栏中唯一可见的目标 tab。允许未读数徽标，排除通知正文中的同名链接。
 _INNERMOST_JS = r"""
 (texts) => {
-    const vis = [...document.querySelectorAll('body *')].filter((el) => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
+    const hits = [...document.querySelectorAll('.notification-page .reds-tab-item')].filter(el => {
+        if (!el.checkVisibility({opacityProperty:true, visibilityProperty:true})) return false;
+        const text = el.innerText.trim().replace(/\s*\d+\+?$/, '');
+        return texts.includes(text);
     });
-    const txt = (el) => (el.innerText || '').replace(/\s+/g, ' ').trim();
-    const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
-    let hits = vis.filter((el) => texts.includes(txt(el)));
-    if (!hits.length) {
-        hits = vis.filter((el) => {
-            const t = txt(el);
-            return texts.some((w) => t.includes(w) && t.length <= w.length + 6);
-        });
-    }
-    if (!hits.length) return null;
-    hits.sort((a, b) => area(a) - area(b));
-    return hits[0];
+    return hits.length === 1 ? hits[0] : null;
 }
 """
 
@@ -151,7 +140,7 @@ def collect_audience(
         未登录 / 撞墙 → ``{"error": str}``(撞墙另带 ``wall`` 取证),**不返回半截数据**。
     """
     buffers: dict[str, list[dict]] = {ch: [] for ch in targets}
-    marks = {CHANNEL_SPEC[ch]["api_mark"]: ch for ch in targets}
+    marks = {"https://edith.xiaohongshu.com" + CHANNEL_SPEC[ch]["api_mark"]: ch for ch in targets}
 
     def _on_response(resp) -> None:
         """被动监听:只认这两个接口的 JSON 体,读不到就当没发生(监听器绝不抛)。"""
@@ -159,7 +148,7 @@ def collect_audience(
             url = resp.url or ""
         except Exception:  # noqa: BLE001
             return
-        channel = next((ch for mark, ch in marks.items() if mark in url), None)
+        channel = marks.get(url.partition("?")[0])
         if channel is None:
             return
         try:
@@ -173,9 +162,19 @@ def collect_audience(
         })
 
     page.on("response", _on_response)
+    try:
+        return _collect_channels(page, human, targets, full, deadline, buffers)
+    finally:
+        page.remove_listener("response", _on_response)
 
-    human.navigate(NOTIFICATION_URL)
-    human.wait(1.5, 2.5, context="等通知页渲染")
+
+def _collect_channels(page, human, targets, full, deadline, buffers):
+    # 停在另一标签时可直接点击切换。已选标签重复点击不会加载新事件，需在原页刷新。
+    active = _state(page).get("active_tab") if page.url == NOTIFICATION_URL else None
+    first = next((ch for ch in CHANNELS if ch in targets), None)
+    if not active or not first or any(active.startswith(t) for t in CHANNEL_SPEC[first]["tab_texts"]):
+        human.navigate(NOTIFICATION_URL)
+        human.wait(1.5, 2.5, context="等通知页渲染")
     wall = _wall(page)
     if wall is not None:
         return {"error": f"wall_{wall['wall_type']}: 采集撞上风控验证墙,已停手", "wall": wall}
@@ -199,7 +198,10 @@ def collect_audience(
             logger.warning(f"[audience_collect] 找不到 tab「{spec['label']}」,跳过该 channel")
             continue
         # **唯一的点击**:切 tab。除此之外全程只 hover 与滚动。
-        human.click(tab, reason=f"切到「{spec['label']}」tab(只读浏览)")
+        try:
+            human.click(tab, reason=f"切到「{spec['label']}」tab(只读浏览)")
+        finally:
+            tab.dispose()
         human.wait(1.5, 2.5, context=f"等「{spec['label']}」首屏渲染")
         wall = _wall(page)
         if wall is not None:
@@ -323,9 +325,13 @@ def _empty(stopped_by: str) -> dict:
 
 
 def _find_tab(page, texts: list[str]):
-    """找 tab 元素(最内层可见、文案匹配);找不到返回 None。"""
+    """返回的 tab 由点击方释放。"""
     try:
-        return page.evaluate_handle(_INNERMOST_JS, list(texts)).as_element()
+        handle = page.evaluate_handle(_INNERMOST_JS, list(texts))
+        tab = handle.as_element()
+        if tab is None:
+            handle.dispose()
+        return tab
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[audience_collect] 定位 tab 失败: {exc}")
         return None
@@ -335,11 +341,15 @@ def _hover_list(page, human, channel: str) -> bool:
     """把鼠标悬到通知行上(滚轮落点);悬不上去返回 False 并告警。"""
     box = None
     for selector in _HOVER_SELECTORS:
+        element = None
         try:
             element = page.query_selector(selector)
             candidate = element.bounding_box() if element is not None else None
         except Exception:  # noqa: BLE001
             candidate = None
+        finally:
+            if element is not None:
+                element.dispose()
         if candidate and candidate["width"] >= 200 and candidate["height"] > 10:
             box = candidate
             break

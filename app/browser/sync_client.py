@@ -19,13 +19,16 @@
   返回契约**允许 success=True 但 note_id=""**(只有 note_url)。
 """
 import os
+import re
 import subprocess
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
 
+from app.browser.account_window import _bounded, current_window, driver_gone, PROBE_SECONDS
 from app.browser.atomic_tasks import XHSPublishAtomicTasks
 from app.browser.fingerprint import get_fingerprint
 from app.browser.login_detector import (
@@ -44,6 +47,7 @@ from app.browser.note_components import (
 )
 from app.browser.podcast import select_podcast_collection
 from app.browser.profile_guard import (
+    acquire_profile,
     clean_locks,
     delete_cookies_db,
     kill_orphans,
@@ -51,6 +55,8 @@ from app.browser.profile_guard import (
     sanitize_launch_options,
 )
 from app.browser.sync_human_actions import SyncHumanActions
+
+before_publish = ContextVar("before_publish", default=None)
 
 def _build_ark_blackhole_pac() -> str:
     """构造把 ``ark.xiaohongshu.com`` 指向死代理、其余全 DIRECT 的 PAC data URL。
@@ -324,8 +330,22 @@ class SyncClient:
         self.page = None
         # start() 期间缓存登录检测结果(供 check_login 复用 profile_url)
         self._last_detect: Dict[str, Any] = {}
+        self._profile_lock = None
+        self._window = None
 
     def start(self) -> Dict[str, Any]:
+        """在账号所属线程借用窗口；独立命令在 stop 时完整释放资源。"""
+        self._window = current_window()
+        if self._window is None:
+            with _bounded(self, 100):
+                return self._launch()
+        try:
+            return self._window.acquire(self)
+        except Exception as exc:
+            logger.warning("账号 {} 无法借用浏览器 ({})", self.account_id, type(exc).__name__)
+            return {"success": False, "error": "无法核实登录态或窗口无响应，请检查账号"}
+
+    def _launch(self) -> Dict[str, Any]:
         """启动浏览器:profile 守护 → 指纹 → 起 Camoufox → 注入 cookie → 开 explore → 登录判定。"""
         try:
             from camoufox import NewBrowser, launch_options
@@ -333,6 +353,7 @@ class SyncClient:
 
             fp = get_fingerprint(self.account_id)
             pdir = profile_dir(self.account_id)
+            self._profile_lock = acquire_profile(pdir)
 
             # profile 守护:杀孤儿 + 建目录 + 清锁 + 删旧 cookie
             # (旧 cookie 若不删,持久上下文可能覆盖新注入 → 登成别人号)
@@ -474,29 +495,66 @@ class SyncClient:
                 self.context.add_cookies(cookies)
                 logger.info(f"[SyncClient] 注入 {len(cookies)} 个 cookie(含 creator 子域)")
 
-            # 带登录态访问探索页
-            self.page.goto(
-                "https://www.xiaohongshu.com/explore",
-                wait_until="domcontentloaded",
-                timeout=60000,
-            )
-            # 条件等待登录态渲染(命中即走,最多 3s),替代固定 sleep(3)。命中=真登录(安全);
-            # invalid 号轮询满 3s 退化到原状,不比原来差。SPA 渲染好后 detect 才准。
-            detect = {}
-            _deadline = time.monotonic() + 3.0
-            while time.monotonic() < _deadline:
-                detect = self._detect_login()
-                if detect.get("is_logged_in"):
-                    break
-                time.sleep(0.3)
-            self._last_detect = detect
-            logged_in = bool(self._last_detect.get("is_logged_in"))
-            logger.info(f"[SyncClient] 登录检测: {logged_in} reason={self._last_detect.get('reason')}")
-            return {"success": True, "logged_in": logged_in}
+            if not self.account_id and not self.cookies:
+                # 独立的网络连通性检查不登录、不访问小红书。
+                return {"success": True, "logged_in": False}
+            return self._open_home()
 
         except Exception as e:
             logger.error(f"[SyncClient] 启动浏览器失败: {e}")
             return {"success": False, "error": f"启动浏览器失败: {e}"}
+
+    def _open_home(self) -> Dict[str, Any]:
+        """只观察本轮导航后网页自己发出的登录请求，监听器不跨任务保留。"""
+        page = self.page
+        self._last_detect = {}
+        target = "https://www.xiaohongshu.com/explore"
+        refresh = page.url.partition("?")[0] == target
+        if page.url.startswith("https://www.xiaohongshu.com/user/profile/"):
+            own = self._detect_login().get("profile_url")
+            if own and page.url.partition("?")[0] == own.partition("?")[0]:
+                refresh = True
+        pending = observed = None
+
+        def observe_request(request):
+            nonlocal pending, observed
+            if (request.method == "GET" and request.url.partition("?")[0]
+                    == "https://edith.xiaohongshu.com/api/sns/web/v2/user/me"
+                    and request.frame == page.main_frame):
+                pending = request
+                observed = None
+
+        def observe_response(response):
+            nonlocal observed
+            if pending is not None and response.request == pending:
+                observed = response
+
+        page.on("request", observe_request)
+        page.on("response", observe_response)
+        try:
+            if refresh:
+                page.reload(wait_until="domcontentloaded", timeout=60000)
+            else:
+                page.goto(target, wait_until="domcontentloaded", timeout=60000)
+            deadline = time.monotonic() + 3
+            while True:
+                detect = self._detect_login()
+                if ((detect.get("profile_url") and (pending is None or observed is not None))
+                        or self._is_captcha()
+                        or time.monotonic() >= deadline):
+                    break
+                page.wait_for_timeout(300)
+            # 只保留结果。常驻窗口不得持有包含账号资料的 Response 和请求。
+            detect["api_logged_in"] = self._parse_login_response(observed)
+            if detect["api_logged_in"] is False:
+                detect["is_logged_in"] = False
+            self._last_detect = detect
+            logged_in = bool(detect.get("is_logged_in") and detect.get("profile_url"))
+            logger.info("[SyncClient] 账号 {} 已识别个人主页: {}", self.account_id, logged_in)
+            return {"success": True, "logged_in": logged_in}
+        finally:
+            page.remove_listener("response", observe_response)
+            page.remove_listener("request", observe_request)
 
     def _detect_login(self) -> Dict[str, Any]:
         """在当前页执行统一登录检测 JS,返回结论 dict(异常 → 未登录)。"""
@@ -512,10 +570,9 @@ class SyncClient:
             url = (self.page.url or "").lower()
             if "captcha" in url or "sec_tbc" in url:
                 return True
-            el = self.page.query_selector(
+            return self.page.locator(
                 'div.nc_wrapper, .nc-container, .slide-verify, iframe[src*="captcha"]'
-            )
-            return el is not None
+            ).count() > 0
         except Exception:
             return False
 
@@ -585,47 +642,52 @@ class SyncClient:
         return self._probe_peer_profile(pid)
 
     def _get_user_info(self, profile_url: Optional[str]) -> Optional[Dict[str, Any]]:
-        """导航到个人主页(用登录检测提取的 profile_url)抓取昵称/小红书号等。
-
-        不用 ``/user/profile/me`` —— 该路径触发小红书风控强制扫码。无 profile_url → None。
-        """
-        if not profile_url:
+        """从唯一可见的「我」入口访问本人主页，核对落地地址后再读取资料。"""
+        match = re.fullmatch(
+            r"https://www\.xiaohongshu\.com/user/profile/([0-9a-f]{24})/?(?:[?#].*)?",
+            profile_url or "",
+        )
+        if not match or not self.page.url.startswith("https://www.xiaohongshu.com/"):
             return None
+        target = "https://www.xiaohongshu.com/user/profile/" + match[1]
+
+        def at_target(url):
+            return url.partition("?")[0].partition("#")[0].rstrip("/") == target
+
         try:
-            self.page.goto(profile_url, wait_until="domcontentloaded", timeout=30000)
+            channel = self.page.locator(".channel:visible").filter(has_text=re.compile(r"^\s*我\s*$"))
+            link = channel.locator("xpath=ancestor-or-self::a[1]")
+            if link.count() != 1 or link.evaluate("el => el.href") != profile_url:
+                return None
+            if not at_target(self.page.url):
+                SyncHumanActions(self.page).click(link, reason="查看本人主页")
+                self.page.wait_for_url(
+                    lambda url: at_target(url) or is_wall_url(url), timeout=10000,
+                    wait_until="domcontentloaded",
+                )
             # 条件等待:主页渲染出昵称即走(最多 2s),替代固定 sleep(2)
             info = None
             _deadline = time.monotonic() + 2.0
             while time.monotonic() < _deadline:
+                if not at_target(self.page.url) or self._is_captcha():
+                    return None
                 info = self.page.evaluate(GET_USER_INFO_JS)
                 if info and info.get("nickname"):
                     break
-                time.sleep(0.3)
-            return info
-        except Exception as e:
-            logger.warning(f"[SyncClient] 获取用户信息失败: {e}")
+                self.page.wait_for_timeout(300)
+            if info and info.get("user_id") == match[1] and at_target(self.page.url):
+                return info
+        except Exception:
+            logger.warning("[SyncClient] 无法核实本人主页")
             return None
 
-    def _api_login_status(self) -> Optional[bool]:
-        """用小红书官方 API 权威判定登录态（在浏览器页内 fetch，用真实会话 cookie）。
-
-        返回 ``True``=已登录 / ``False``=游客或登录已过期 / ``None``=未决(降级 DOM 启发式)。
-
-        为什么需要它：``DETECT_LOGIN_JS`` 是 DOM 启发式，explore 页登出态下仍会渲染
-        笔记内容，容易把"未登录"误判成"已登录"(假阳性)—— 实测过期 cookie 也被判 valid，
-        导致 cookie_status 说谎、发布静默失败。这里直接问 ``/user/me`` 拿地面真值。
-        check_login 在 start() 后调用，此时 self.page 已在 www.xiaohongshu.com，
-        fetch 同站子域 edith.xiaohongshu.com 合法(小红书自家前端亦如此调用)。
-        """
-        js = """async () => {
-          const r = await fetch('https://edith.xiaohongshu.com/api/sns/web/v2/user/me',
-                                {credentials: 'include'});
-          return r.json();
-        }"""
+    @staticmethod
+    def _parse_login_response(response) -> Optional[bool]:
+        if response is None:
+            return None
         try:
-            res = self.page.evaluate(js)
-        except Exception as e:
-            logger.warning(f"[api_login] 验活 API 调用异常，降级 DOM 启发式: {e}")
+            res = response.json()
+        except Exception:
             return None
         if isinstance(res, dict):
             if res.get("code") == -100 or "登录已过期" in str(res.get("msg", "")):
@@ -635,8 +697,11 @@ class SyncClient:
                 guest = data.get("guest")
                 if isinstance(guest, bool):
                     return not guest
-        logger.warning("[api_login] 验活 API 未决，降级 DOM 启发式")
         return None
+
+    def _api_login_status(self) -> Optional[bool]:
+        """仅消费本次打开首页时收到的登录响应。没有可靠响应时交给页面身份核验。"""
+        return self._last_detect.get("api_logged_in")
 
     def check_login(self, probe_user_id: Optional[str] = None) -> Dict[str, Any]:
         """检查登录态,返回 ``{status, user_info, wall?}``。
@@ -644,8 +709,7 @@ class SyncClient:
         status: 'valid'(已登录,附 user_info)| 'invalid'(未登录)| 'captcha'(验证码拦截)
         | 'restricted'(cookie 有效但账号被挂风控验证墙,附 ``wall`` 取证) | 'error'(无法确认)。
 
-        判定优先级：官方 API 地面真值 > DOM 启发式。API 明确过期 → 直接 invalid；
-        API 明确登录 → valid；API 未决时，DOM 必须有“我”的主页链接才能判定登录。
+        优先判断网页自然收到的登录响应。未取得响应时须核实「我」的主页身份。
 
         ``probe_user_id`` 给定时,在判定为 valid 后**再加一次**他人主页导航探风控墙
         (见 ``_probe_peer_profile``);不给或探测失败则退化为原来的首页判定。
@@ -675,6 +739,11 @@ class SyncClient:
                 }
 
         user_info = self._get_user_info(detect.get("profile_url"))
+        if not user_info and self._is_captcha():
+            return {"status": "captcha", "user_info": None,
+                    "wall": self._current_wall(detect.get("profile_url"))}
+        if not user_info and detect.get("profile_url"):
+            return {"status": "error", "user_info": None, "reason": "无法核实本人主页，请稍后重试"}
         # cookie 本身有效,但账号可能被挂验证墙:探他人主页可达性。撞墙 → restricted,
         # 与 invalid 严格区分(cookie 没坏,是账号被风控,运营动作是扫码而非重新登录)。
         wall = self._probe_wall(probe_user_id, user_info)
@@ -721,8 +790,7 @@ class SyncClient:
         ``job_tag``:发布任务 id,只用来给失败现场截图打标,让运营能按 job 取回
         (见 ``XHSPublishAtomicTasks._take_screenshot``);不传则行为与上线前一致。
 
-        step1 会打开新窗口并把内部 page 引用切到创作中心;这里发布结束后把
-        ``self.page`` 同步到 atomic 的最终 page,供 stop() 正确收尾。
+        step1 优先使用当前发布标签。若登录流程打开新标签，保留实际进入创作中心的页面。
 
         ``mentions``:正文末尾要 @ 的账号昵称列表(空/None = 不 @)。紧跟 step6 话题之后
         跑(step6b),因为打的是同一个正文框、同一个光标位置,而三组件那几步会把焦点带走。
@@ -741,6 +809,7 @@ class SyncClient:
         验证后该保险已无必要。)
         """
         atomic = XHSPublishAtomicTasks(self.page, job_tag=job_tag)
+        self._submitting = False
         # 三组件要用到编辑器加载时页面自己发的活动列表响应,故监听必须在 step1 之后、
         # 编辑器加载之前就挂上(响应过期了就读不回来了)。不设组件时一个监听都不挂。
         responses = None
@@ -773,7 +842,8 @@ class SyncClient:
                 # 上传是弹窗里做的,且「去发布」是一次显式点击(视频传完直接就在编辑器里)。
                 r = atomic.step2a_upload_audio(audio_path, cover_path)
                 if not r.get("success"):
-                    return {"success": False, "error": r.get("error")}
+                    return {"success": False, "error": r.get("error"),
+                            "need_manual_login": r.get("need_manual_login", False)}
                 audio_cover_result = r.get("audio_cover")
                 r = atomic.step3a_wait_for_audio_upload(audio_path=audio_path)
                 if not r.get("success"):
@@ -794,7 +864,8 @@ class SyncClient:
                 # 视频传完直接就在编辑器里,也没有「继续编辑」那一步,故无 step4v。
                 r = atomic.step2v_upload_video(video_path)
                 if not r.get("success"):
-                    return {"success": False, "error": r.get("error")}
+                    return {"success": False, "error": r.get("error"),
+                            "need_manual_login": r.get("need_manual_login", False)}
                 r = atomic.step3v_wait_for_video_processing(video_path=video_path)
                 if not r.get("success"):
                     return {"success": False, "error": r.get("error")}
@@ -978,6 +1049,10 @@ class SyncClient:
                     }
 
             # step7 点击发布并等待
+            mark = before_publish.get()
+            if mark is not None:
+                mark()
+            self._submitting = True
             r = atomic.step7_click_publish_and_wait(max_wait=30)
             self.page = atomic.page
             if not r.get("success"):
@@ -1004,7 +1079,8 @@ class SyncClient:
 
         except Exception as e:
             logger.error(f"[SyncClient] 发布异常: {e}")
-            return {"success": False, "error": f"发布笔记失败: {e}"}
+            return {"success": False, "error": f"发布笔记失败: {e}",
+                    "submission_uncertain": self._submitting}
         finally:
             if responses is not None:
                 responses.detach()
@@ -1042,14 +1118,21 @@ class SyncClient:
         return outcomes
 
     def stop(self) -> None:
+        if self._window is not None:
+            self._window.release(self)
+        else:
+            with _bounded(self, PROBE_SECONDS):
+                self._dispose()
+
+    def _dispose(self) -> None:
         """关闭浏览器(page → context → playwright,逐层容错)。"""
         try:
-            if self.page:
+            if self.page and not driver_gone(self):
                 try:
                     self.page.close()
                 except Exception:
                     pass
-            if self.context:
+            if self.context and not driver_gone(self):
                 try:
                     self.context.close()
                 except Exception:
@@ -1060,6 +1143,12 @@ class SyncClient:
             logger.info("[SyncClient] 浏览器已关闭")
         except Exception as e:
             logger.warning(f"[SyncClient] 关闭浏览器出错: {e}")
+        finally:
+            if self._profile_lock is not None:
+                self._profile_lock.close()
+                self._profile_lock = None
+            self.page = self.context = self.playwright = None
+            self._last_detect = {}
 
 
 # =============================================================================
@@ -1083,7 +1172,7 @@ def publish_once(
 ) -> PublishResult:
     """一次性:建 client → start → 录入内容 → 三组件(可选)→ step7 真发布 → stop。
 
-    供上层 ``asyncio.to_thread(publish_once, ...)`` 调用。任何阶段失败都落到 ``PublishResult``。
+    由账号的窗口线程调用。任何阶段失败都落到 ``PublishResult``。
     ``components`` 为 None / 全空时完全跳过组件那一步(默认值,行为不变)。
     ``video_path`` 给了就发**视频笔记**、``audio_path`` 给了就发**播客笔记**(两种情况下
     ``image_paths`` 都应为空列表);``cover_path`` 是二者的自定义封面(可空);
@@ -1103,6 +1192,7 @@ def publish_once(
             audio_path=audio_path, podcast_collection=podcast_collection,
             mentions=mentions,
         )
+        client._discard_page = not result.get("success")
         return PublishResult(
             success=bool(result.get("success")),
             note_id=result.get("note_id", "") or "",
@@ -1123,7 +1213,9 @@ def publish_once(
         )
     except Exception as e:
         logger.error(f"[publish_once] 异常 account_id={account_id}: {e}")
-        return PublishResult(success=False, error=f"发布异常: {e}")
+        client._discard_page = True
+        return PublishResult(success=False, error=f"发布异常: {e}",
+                             submission_uncertain=getattr(client, "_submitting", False))
     finally:
         client.stop()
 

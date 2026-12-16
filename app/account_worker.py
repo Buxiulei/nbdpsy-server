@@ -1,13 +1,13 @@
-"""账号子进程:一个账号一批任务串行执行完即退出(API/Worker 拆分设计的派发单元)。
+"""账号子进程:一个账号串行执行任务，受 supervisor 管理时跨批次保留窗口。
 
 CLI 契约(supervisor 派生调用)::
 
     python -m app.account_worker --account-id N [--publish-job-ids 1,2] \
-        [--browser-job-ids h1,h2] [--db data/nbdpsy.db]
+        [--browser-job-ids h1,h2] [--db data/nbdpsy.db] [--control-fd N]
 
 同进程串行:先发布任务(按 id 升序)后 browser jobs。每账号独立 OS 进程 + 独立
-camoufox 真屏会话——本模块只是换了宿主进程调用既有拟人层(``sync_client.publish_once``
-一行不改)。发布前另有 fail-closed 去水印闸(``dewatermark_all``,每张图做一次非整数
+Camoufox 会话。未传控制连接时只执行一批。发布前另有去水印闸
+(``dewatermark_all``,每张图做一次非整数
 缩小 0.855 + PNG 重编码),任一张失败即整任务失败,绝不发未去水印的图。
 
 台账纪律(全部 sqlite3 短事务,WAL 并发安全):
@@ -18,7 +18,7 @@ camoufox 真屏会话——本模块只是换了宿主进程调用既有拟人�
   不递增 retries、不执行;
 - browser job 在跑期间心跳线程 300s touch ``heartbeat_at``(僵死判定 900s 归 supervisor);
 - 进程退出码恒 0(个别 job 失败记录在台账行);任何异常兜底写终态,绝不留
-  running/publishing 悬挂(publish 悬挂由入口 finally 归位 pending + next_retry)。
+  running/publishing 悬挂。发布进入提交阶段后结果不明的任务留给人工核对。
 """
 
 import argparse
@@ -27,10 +27,12 @@ import json
 import os
 import random
 import shutil
+import socket
 import sqlite3
 import sys
 import threading
-from contextlib import closing
+from contextlib import ExitStack, closing
+from functools import partial
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -38,11 +40,14 @@ from typing import Any, Callable, Optional
 from loguru import logger
 
 from app.browser import sync_client
+from app.browser.account_window import authorize_window, resident_windows, run_sync
 from app.browser.images import materialize_images
 from app.core.config import settings
 from app.core.security import decrypt_cookies
 from app.imagegen.postprocess import dewatermark_all
-from app.publish.policy import cooldown_remaining_s, daily_cap_reached, decide_finish
+from app.publish.policy import (
+    SUBMISSION_UNCERTAIN_ERROR, cooldown_remaining_s, daily_cap_reached, decide_finish,
+)
 
 # browser job 在跑心跳周期(秒);supervisor 侧僵死判定阈值 900s,300s 留足 3 次机会
 HEARTBEAT_INTERVAL_S = 300
@@ -231,8 +236,24 @@ def _apply_publish_decision(
         conn.commit()
 
 
+def _submission_marker():
+    return f"发布提交待核对（进程 {os.getpid()}）"
+
+
+def _mark_submitting(db_path, account_id, job_id):
+    # 按下发布按钮前先持久化。即使被看门狗终止，下一批也不能再点一次。
+    with closing(_connect(db_path)) as conn:
+        cur = conn.execute(
+            "UPDATE publish_jobs SET error=? WHERE id=? AND account_id=? AND status='publishing'",
+            (_submission_marker(), job_id, account_id),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError("发布任务已不属于该账号或状态已改变")
+        conn.commit()
+
+
 def _requeue_if_hanging(db_path: str, job_id: int, prefix: str) -> None:
-    """入口 finally 兜底:job 仍卡 publishing(落库路径双重失败)→ 归位 pending + next_retry。
+    """入口 finally 兜底。提交结果未知时转人工核对，其余悬挂任务可重试。
 
     正常路径 ``_apply_publish_decision`` 已把状态改走,这里的 UPDATE 命不中(rowcount=0)
     即 no-op;命中说明前面全挂了,按首档重试延迟(带 0.8~1.5 抖动)排期,绝不留悬挂。
@@ -241,6 +262,11 @@ def _requeue_if_hanging(db_path: str, job_id: int, prefix: str) -> None:
     delay = (delays[0] if delays else 60) * random.uniform(0.8, 1.5)
     next_retry = datetime.utcnow() + timedelta(seconds=delay)
     with closing(_connect(db_path)) as conn:
+        conn.execute(
+            "UPDATE publish_jobs SET status='failed', error=?"
+            " WHERE id=? AND status='publishing' AND error=?",
+            (SUBMISSION_UNCERTAIN_ERROR, job_id, _submission_marker()),
+        )
         cur = conn.execute(
             "UPDATE publish_jobs SET status = 'pending', started_at = NULL,"
             " next_retry_at = ? WHERE id = ? AND status = 'publishing'",
@@ -255,7 +281,7 @@ def _requeue_if_hanging(db_path: str, job_id: int, prefix: str) -> None:
 
 
 def _execute_publish(db_path: str, account_id: int, job: dict):
-    """物料化图片 + 去水印闸 + 调既有拟人层真发布(``sync_client.publish_once``,一行不改)。
+    """物料化图片 + 去水印闸 + 通过账号窗口调用 ``sync_client.publish_once``。
 
     临时物料目录发布结束(无论成败)清理。返回 ``PublishResult``。
 
@@ -274,6 +300,7 @@ def _execute_publish(db_path: str, account_id: int, job: dict):
     audio_path = job.get("audio_path") or None
     cover_path = job.get("cover_path") or None
     workdir = Path(settings.UPLOAD_DIR) / f"job_{job['id']}"
+    token = sync_client.before_publish.set(partial(_mark_submitting, db_path, account_id, job["id"]))
     try:
         if video_path or audio_path:
             image_paths = []
@@ -294,7 +321,8 @@ def _execute_publish(db_path: str, account_id: int, job: dict):
             field: (None if audio_path and field == "collection_id" else job.get(field))
             for field in ("collection_id", "quoted_note_id", "activity_id")
         }
-        return sync_client.publish_once(
+        return run_sync(
+            "publish", sync_client.publish_once,
             account_id, cookies, job["title"], job["content"], image_paths, topics,
             components,
             # 截图打上 job 标记,失败现场才能按 job 取回(GET /api/publish-jobs/{id}/artifacts)
@@ -306,6 +334,7 @@ def _execute_publish(db_path: str, account_id: int, job: dict):
             mentions=mentions,
         )
     finally:
+        sync_client.before_publish.reset(token)
         shutil.rmtree(workdir, ignore_errors=True)
 
 
@@ -313,7 +342,7 @@ def run_publish_job(db_path: str, account_id: int, job_id: int) -> None:
     """处理一条发布任务:门 → 认领 → 发布 → 终态落库;异常兜底,绝不留 publishing。"""
     prefix = f"[account_worker a{account_id}]"
     job = _load_publish_job(db_path, job_id)
-    if job is None or job["status"] != "pending":
+    if job is None or job["account_id"] != account_id or job["status"] != "pending":
         logger.info(
             "{} publish job {} 非 pending(当前 {}),跳过",
             prefix, job_id, job["status"] if job else "不存在",
@@ -351,6 +380,8 @@ def run_publish_job(db_path: str, account_id: int, job_id: int) -> None:
         # publish_once 内部已把可预期失败转成 PublishResult;能逃到这里的是载数据/物料化/
         # 落库等意外异常。兜底按普通失败裁决,交回重试/退避机制。
         logger.exception("{} publish job {} 执行异常,兜底转失败", prefix, job_id)
+        if (_load_publish_job(db_path, job_id) or {}).get("error") == _submission_marker():
+            return  # finally 保留待人工核对状态
         decision = decide_finish(
             False, False, False, str(exc), job["retries"], settings.retry_delays
         )
@@ -421,6 +452,10 @@ def _resolve_execute(kind: str) -> Callable[[Optional[int], dict], Any]:
         from app.services import note_visibility
 
         return lambda account_id, payload: note_visibility.execute(account_id, payload)
+    if kind == "note_catalog":
+        from app.services import note_components
+
+        return lambda account_id, payload: note_components.execute_catalog(account_id, payload)
     if kind == "note_components":
         from app.services import note_components
 
@@ -495,6 +530,8 @@ def run_browser_job(
     )
     hb_thread.start()
     try:
+        if row.get("account_id") not in (None, account_id):
+            raise ValueError("任务和工作进程的账号不一致")
         execute = _resolve_execute(kind)
         result = asyncio.run(execute(row.get("account_id") or account_id, payload))
         if not isinstance(result, dict):
@@ -531,7 +568,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     """CLI 主入口:同进程串行,先 publish(id 升序)后 browser jobs;退出码恒 0。"""
     parser = argparse.ArgumentParser(
         prog="python -m app.account_worker",
-        description="账号子进程:串行执行该账号本批 publish / browser 任务后退出",
+        description="账号子进程:串行执行该账号的 publish / browser 任务",
     )
     parser.add_argument("--account-id", type=int, required=True, help="账号 id")
     parser.add_argument(
@@ -541,6 +578,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "--browser-job-ids", default="", help="逗号分隔的 browser_jobs id(可空)"
     )
     parser.add_argument("--db", default="data/nbdpsy.db", help="SQLite 数据库路径")
+    parser.add_argument("--control-fd", type=int, help="supervisor 专用控制连接")
     args = parser.parse_args(argv)
 
     prefix = f"[account_worker a{args.account_id}]"
@@ -552,17 +590,36 @@ def main(argv: Optional[list[str]] = None) -> int:
         prefix, publish_ids, browser_ids, args.db,
     )
 
-    # 单 job 失败已在各 run_* 内兜底写终态;这里再兜一层保证"后续 job 照跑 + 退出码 0"
-    for job_id in publish_ids:
-        try:
-            run_publish_job(args.db, args.account_id, job_id)
-        except Exception:
-            logger.exception("{} publish job {} 处理崩溃(已跳过,继续后续)", prefix, job_id)
-    for job_id in browser_ids:
-        try:
-            run_browser_job(args.db, args.account_id, job_id, worker_tag)
-        except Exception:
-            logger.exception("{} browser job {} 处理崩溃(已跳过,继续后续)", prefix, job_id)
+    with ExitStack() as stack:
+        control = None
+        if args.control_fd is not None:
+            control = stack.enter_context(socket.socket(fileno=args.control_fd))
+            control.set_inheritable(False)
+            stream = stack.enter_context(control.makefile("rb"))
+        stack.enter_context(resident_windows(args.account_id, partial(authorize_window, args.db)))
+        while True:
+            for job_id in publish_ids:
+                try:
+                    run_publish_job(args.db, args.account_id, job_id)
+                except Exception:
+                    logger.exception("{} publish job {} 处理崩溃(已跳过,继续后续)", prefix, job_id)
+            for job_id in browser_ids:
+                try:
+                    run_browser_job(args.db, args.account_id, job_id, worker_tag)
+                except Exception:
+                    logger.exception("{} browser job {} 处理崩溃(已跳过,继续后续)", prefix, job_id)
+            if control is None:
+                break
+            try:
+                control.sendall(b"READY\n")
+                line = stream.readline(65537)
+            except ConnectionError:
+                break
+            if not line or not line.endswith(b"\n") or len(line) > 65536:
+                break
+            batch = json.loads(line)
+            publish_ids = sorted(batch["publish"])
+            browser_ids = batch["browser"]
 
     logger.info("{} 本批任务全部处理完毕,退出", prefix)
     return 0

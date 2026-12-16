@@ -41,7 +41,6 @@ note_delete 一致(浏览器动作在 app.browser.matrix_interact,本模块只�
 ``list_dispatchable``),不受影响。
 """
 
-import asyncio
 import json
 import random
 import sqlite3
@@ -54,6 +53,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.login_detector import PAGE_TEXT_JS, classify_wall_text, is_wall_url
 from app.browser.matrix_interact import MatrixInteractError, interact_with_note
@@ -351,8 +351,8 @@ async def execute(account_id: int, payload: dict) -> dict:
             # 全局浏览器并发闸:封顶总 camoufox 数,超出排队。整轮(含篇间抖动)都在闸内
             # ——见模块 docstring:会话频次的风险高于闸的周转率。
             async with browser_slot():
-                outcome = await asyncio.to_thread(
-                    _interact_sync, account_id, cookies, targets
+                outcome = await run_browser(
+                    JOB_KIND, _interact_sync, account_id, cookies, targets
                 )
         result = _summarize(targets, over_cap, outcome)
         wall = outcome.get("wall")

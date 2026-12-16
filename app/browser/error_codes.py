@@ -586,6 +586,10 @@ ERROR_CODES: dict[str, dict[str, str]] = {
 
     # --- 发布按钮与提交(publish) -------------------------------------------------
     "publish_host_not_found": _e("页面上没有发布按钮宿主元素"),
+    "publish_host_changed": _e("发布按钮已移动或不可用，未提交，请人工核对页面", "manual"),
+    "editor_changed": _e("编辑期间页面已切换，未提交，请核对目标笔记", "manual"),
+    "editor_mismatch": _e("编辑页与目标笔记不符或未完成加载，已停止操作", "manual"),
+    "verification_required": _e("创作中心要求验证，已停止操作，请人工核实", "manual"),
     "publish_button_not_located": _e("宿主像素带内没找到足够的小红书红像素,定位不出发布按钮"),
     "publish_point_mismatch": _e("算出的发布按钮落点上命中的不是发布按钮,拒绝盲点"),
     "editor_not_ready": _e(

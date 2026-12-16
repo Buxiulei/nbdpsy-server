@@ -1,4 +1,5 @@
 """只从当前视口内可确认的上传入口打开文件选择器。"""
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from playwright.sync_api import Locator
@@ -82,11 +83,14 @@ def choose_files(page, human, file_input, paths, *, trigger=None) -> None:
     files = [Path(path) for path in paths]
     if not files or not all(path.is_file() for path in files):
         raise RuntimeError("上传文件为空或不存在")
+    owned = ExitStack()
     try:
         if isinstance(file_input, Locator):
             file_input = file_input.element_handle(timeout=_CHOOSER_TIMEOUT_MS)
+            owned.callback(file_input.dispose)
         if isinstance(trigger, Locator):
             trigger = trigger.element_handle(timeout=_CHOOSER_TIMEOUT_MS)
+            owned.callback(trigger.dispose)
         # 在目标页面解析句柄，拒绝其他标签页或 iframe 的坐标。
         resolved = page.evaluate_handle(_UPLOAD_POINT, [file_input, trigger])
         try:
@@ -104,6 +108,8 @@ def choose_files(page, human, file_input, paths, *, trigger=None) -> None:
             with page.expect_file_chooser(timeout=_CHOOSER_TIMEOUT_MS) as pending:
                 human.click(target, random_offset=False, reason="打开上传文件选择器")
             chooser = pending.value
+            if chooser.element is not file_input:
+                owned.callback(chooser.element.dispose)
         finally:
             resolved.dispose()
         matches = file_input.evaluate("""(input, [chosen, before]) =>
@@ -123,3 +129,7 @@ def choose_files(page, human, file_input, paths, *, trigger=None) -> None:
         raise
     except Exception as exc:
         raise RuntimeError("文件选择器未打开或选择文件失败，已停止上传") from exc
+    finally:
+        # 外部传入的 ElementHandle 仍由调用方使用。
+        with suppress(Exception):
+            owned.close()

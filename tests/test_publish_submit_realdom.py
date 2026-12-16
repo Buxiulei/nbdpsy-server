@@ -112,6 +112,71 @@ def test_disappearing_button_and_editor_text_are_not_confirmation(submit):
     submit.human.click.assert_called_once()
 
 
+def test_publish_no_second_click_on_unconfirmed_result(submit):
+    submit.page.set_content('<button onclick="window.submitted = (window.submitted || 0) + 1">发布</button>')
+    for _ in range(2):
+        result = submit.step7_click_publish_and_wait(max_wait=0)
+        assert not result["success"] and result["submission_uncertain"]
+    assert submit.page.evaluate("window.submitted") == 1
+    submit.human.click.assert_called_once()
+
+
+def test_listener_cleanup_on_partial_setup(submit, monkeypatch):
+    page = submit.page
+    page.set_content("<button>发布</button>")
+    on = page.on
+    remove = Mock(wraps=page.remove_listener)
+
+    def register(event, fn):
+        if event == "response":
+            raise RuntimeError("监听器注册失败")
+        on(event, fn)
+
+    monkeypatch.setattr(page, "on", register)
+    monkeypatch.setattr(page, "remove_listener", remove)
+    result = submit.step7_click_publish_and_wait(max_wait=0)
+    assert not result["success"] and not result["submission_uncertain"]
+    submit.human.click.assert_not_called()
+    assert {call.args[0] for call in remove.call_args_list} == {"framenavigated", "request"}
+
+
+@pytest.mark.parametrize("case", ["wrong_note", "unchanged", "refreshed", "verification"])
+def test_edit_checks_current_document(submit, monkeypatch, case):
+    from app.browser import note_components
+
+    page = submit.page
+    target = "a" * 24
+    body = "内容设置" + ("<div class=slide-verify>验证</div>" if case == "verification" else "")
+    page.route("**/publish/update**", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=body))
+    monkeypatch.setattr(note_components, "_EDITOR_READY_TIMEOUT_S", 0.3)
+    page.goto(note_components._UPDATE_URL.format(note_id=target))
+    if case == "unchanged":
+        monkeypatch.setattr(note_components, "_goto_creator", lambda *args: None)
+    elif case == "wrong_note":
+        monkeypatch.setattr(note_components, "_goto_creator",
+                            lambda page, url: page.goto(url.replace(target, "b" * 24)))
+    if case == "refreshed":
+        note_components.open_update_page(page, 1, target)
+    else:
+        with pytest.raises(note_components.NoteComponentsError):
+            note_components.open_update_page(page, 1, target)
+
+
+def test_edit_stops_if_target_moves(submit, monkeypatch):
+    from app.browser import note_components
+
+    submit.page.set_content("""
+        <xhs-publish-btn style="display:block;background:#ff2442;width:120px;height:50px"></xhs-publish-btn>
+        <script>document.onclick = () => window.clicked = true</script>
+    """)
+    monkeypatch.setattr(submit.human, "wait", lambda *args, **kwargs: submit.page.evaluate(
+        "document.querySelector('xhs-publish-btn').setAttribute('submit-loading','true')"))
+    with pytest.raises(note_components.NoteComponentsError):
+        note_components.click_publish(submit.page, submit.human)
+    submit.human.click.assert_not_called()
+    assert not submit.page.evaluate("window.clicked")
+
+
 @pytest.mark.parametrize("action,expected", [
     ("history.pushState(null, '', '/login?next=/publish/success')", "登录"),
     ("document.body.innerHTML = '<div class=sso-login-wrapper>登 录</div>'", "登录"),

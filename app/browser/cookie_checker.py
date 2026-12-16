@@ -5,12 +5,13 @@ lifespan 仅在 ``settings.COOKIE_CHECK_INTERVAL > 0`` 时启一个 ``CookieChec
 ``account_gap`` 秒(默认 5s)防频控。
 
 设计对齐 ``PublishScheduler``:注入 ``session_factory``、``stop_event`` + 后台 task、
-优雅 ``stop``。``check_login_once`` 的阻塞浏览器调用经 ``asyncio.to_thread`` 下沉到线程,
-不卡事件循环。巡检无 operator 上下文(系统级任务),直接解密 cookie 不走 access 鉴权。
+优雅 ``stop``。worker 模式下只登记任务，由账号子进程复用窗口执行。
 """
 
 import asyncio
 import json
+import os
+import uuid
 from datetime import datetime
 
 from loguru import logger
@@ -20,6 +21,7 @@ from app.browser import sync_client
 from app.browser.account_locks import account_locks
 from app.browser.browser_gate import browser_slot
 from app.core.security import decrypt_cookies
+from app.models.browser_job import BrowserJob
 from app.models.xhs_account import XhsAccount
 from app.services import risk_events
 from app.services.cookie_check import (
@@ -76,7 +78,7 @@ class CookieChecker:
             await self._sleep(self._interval)
 
     async def check_once(self) -> int:
-        """跑一轮:取该巡的账号逐个检测并写回;返回实际检测的账号数。
+        """跑一轮，返回实际检测或新入队的账号数。
 
         号与号之间隔 ``account_gap`` 秒防频控(首个号不等);运行中收到停止信号即提前退出。
         """
@@ -133,6 +135,24 @@ class CookieChecker:
         """
         async with self._session_factory() as session:
             account = await session.get(XhsAccount, account_id)
+            if os.getenv("NBDPSY_ROLE") == "worker":
+                # supervisor 不启动浏览器，避免与账号子进程争用同一个目录。
+                if (account is None or account.cookie_status not in ("valid", "unknown")
+                        or not account.login_cookies):
+                    return False
+                in_flight = await session.scalar(select(BrowserJob.id).where(
+                    BrowserJob.account_id == account_id,
+                    BrowserJob.kind == "cookie_check",
+                    BrowserJob.status.in_(("queued", "running")),
+                ).limit(1))
+                if in_flight is not None:
+                    return False
+                session.add(BrowserJob(
+                    id=uuid.uuid4().hex, kind="cookie_check", account_id=account_id,
+                    operator_id=0, payload=json.dumps({"patrol": True}), status="queued",
+                ))
+                await session.commit()
+                return True
             cookies = _decrypt_account_cookies(account)
         if not cookies:
             return False  # 无 cookie 可检,跳过(不误改状态)
@@ -141,14 +161,13 @@ class CookieChecker:
         probe_user_id = await pick_probe_user_id(self._session_factory, account_id)
 
         # 阻塞的 sync 浏览器调用下沉到线程,避免卡事件循环。次序与另三入口一致:
-        # account_lock(外)→ browser_slot(内)→ to_thread。
+        # account_lock(外)→ browser_slot(内)→ run_browser。
         # - 持账号锁:同号的 publish/手动检测/导出串行,防同一 profile 目录被多个 camoufox
         #   争用(各自 start 时 kill_orphans 会互杀);并让孤儿回收 reaper 视本巡检浏览器"有主"不误杀。
         # - 套全局浏览器闸:周期巡检的 camoufox 也计入总并发上限(否则绕过闸,"全局"上限被击穿)。
         async with account_locks.get(account_id):
             async with browser_slot():
-                # 与手动检测同一把看门狗(180s 强杀+限时 rejoin):巡检跑在 supervisor
-                # 常驻进程里,裸 to_thread 僵死会无限占着进程内账号锁,同号发布/检测全排队。
+                # 与手动检测共用看门狗，避免僵死时无限占着进程内账号锁。
                 result = await _run_check_with_watchdog(
                     account_id, cookies, probe_user_id
                 )

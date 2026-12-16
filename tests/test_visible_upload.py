@@ -104,6 +104,23 @@ def test_wrong_or_changed_chooser_gets_no_files(upload_page, local_files, handle
     assert upload_page.locator("#other").evaluate("el => el.files.length") == 0
 
 
+def test_temporary_handles_disposed(upload_page, local_files, monkeypatch):
+    human, files = local_files
+    upload_page.set_content('<label for=pick>上传图片</label><input type=file id=pick hidden multiple>')
+    field = upload_page.locator("#pick")
+    trigger = upload_page.locator("label")
+    disposals = []
+    for locator in (field, trigger):
+        owned = locator.element_handle()
+        disposed = Mock(wraps=owned.dispose)
+        monkeypatch.setattr(owned, "dispose", disposed)
+        monkeypatch.setattr(locator, "element_handle", Mock(return_value=owned))
+        disposals.append(disposed)
+    visible_upload.choose_files(upload_page, human, field, files, trigger=trigger)
+    for dispose in disposals:
+        dispose.assert_called_once()
+
+
 def test_explicit_trigger_is_checked(upload_page, local_files):
     human, files = local_files
     upload_page.set_content("""<input hidden type=file id=pick>

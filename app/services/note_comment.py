@@ -20,11 +20,10 @@
 不能盲目重试,否则轻则刷屏重则触发平台风控。
 """
 
-import asyncio
-
 from loguru import logger
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.matrix_interact import MatrixInteractError, comment_on_note
 from app.browser.sync_client import SyncClient
@@ -80,8 +79,8 @@ async def execute(account_id: int, payload: dict) -> dict:
         async with account_locks.get(account_id):
             # 全局浏览器并发闸:封顶总 camoufox 数,超出排队。
             async with browser_slot():
-                return await asyncio.to_thread(
-                    _comment_sync,
+                return await run_browser(
+                    "note_comment", _comment_sync,
                     account_id, cookies, publisher_user_id, title, text, note_id,
                 )
     except MatrixInteractError as exc:

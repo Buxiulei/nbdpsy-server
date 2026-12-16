@@ -6,7 +6,7 @@
 1. 从 argv 里的 profile 路径 ``DATA_DIR/browser/account_{id}`` 反解出它属于哪个账号;
 2. 若该账号的 ``account_locks`` 锁**未持有**(说明当前没有在跑的浏览器操作占用它),
    **且**进程存活已超过 ``settings.BROWSER_REAP_AGE`` 秒(排除刚起还没抢到锁的新进程);
-3. → SIGKILL 回收。
+3. 非阻塞取得跨进程 profile 锁，再核验进程和目录后回收。常驻窗口持锁期间跳过。
 
 三条件缺一不杀,尤其"锁被持有"绝不杀 —— 正在发帖/检测的浏览器必须保命,防误杀。
 纯判定 ``should_reap`` 抽出可单测;``reap_once`` 全程 try/except,单进程失败不中断其余,
@@ -18,13 +18,15 @@
 
 import asyncio
 import os
-import signal
 import time
 
 from loguru import logger
 
 from app.browser.account_locks import account_locks
-from app.browser.profile_guard import browser_profiles_root, iter_camoufox_procs
+from app.browser.profile_guard import (
+    acquire_profile, browser_profiles_root, iter_camoufox_procs, profile_dir,
+    terminate_profile_process,
+)
 from app.core.config import settings
 
 
@@ -129,12 +131,18 @@ def reap_once() -> int:
             locked = account_id is None or account_locks.get(account_id).locked()
             if not should_reap(is_camoufox, locked, age, threshold):
                 continue
-            os.kill(pid, signal.SIGKILL)
+            # 账号子进程与 supervisor 不共享 asyncio.Lock。持同一目录锁直到信号发出。
+            path = profile_dir(account_id)
+            with acquire_profile(path):
+                if not terminate_profile_process(pid, path):
+                    continue
             killed += 1
             logger.info(
                 f"[browser_reaper] 已回收孤儿 camoufox PID={pid} "
                 f"account={account_id} age={age:.0f}s"
             )
+        except BlockingIOError:
+            continue
         except (ProcessLookupError, PermissionError) as e:
             logger.warning(f"[browser_reaper] 回收进程失败 PID={pid}: {e}")
         except Exception:

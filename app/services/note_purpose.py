@@ -37,6 +37,7 @@ from openai import OpenAI  # 模块级导入,便于测试 monkeypatch note_purpo
 from sqlalchemy import select
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.note_purpose import fetch_note_contents
 from app.browser.sync_client import SyncClient
@@ -309,8 +310,8 @@ async def execute(account_id: int, payload: dict) -> dict:
             async with account_locks.get(account_id):
                 # 全局浏览器并发闸:封顶总 camoufox 数,超出排队(仅罩浏览器段,不含落库/分类)。
                 async with browser_slot():
-                    contents = await asyncio.to_thread(
-                        _fetch_sync,
+                    contents = await run_browser(
+                        JOB_KIND, _fetch_sync,
                         account_id,
                         cookies,
                         [t["note_id"] for t in need_fetch],

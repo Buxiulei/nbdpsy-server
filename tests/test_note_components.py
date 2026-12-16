@@ -641,6 +641,8 @@ class _FakePage:
         pass
 
     def evaluate(self, js, _arg=None):
+        if js == "() => performance.timeOrigin":
+            return getattr(self, "navigation", 0)
         if "noCover" in js:
             # 封面区当前态(改封面链的幂等判据 + 回读判据)
             return {
@@ -709,7 +711,12 @@ def wired(monkeypatch):
 
 def _wire(monkeypatch, editor, humans, *, publish=True):
     """把 ``_goto_creator`` 接到编辑器的页面加载,把点发布接到编辑器的提交。"""
-    monkeypatch.setattr(bnc, "_goto_creator", lambda _page, _url: editor.load())
+    def navigate(page, url):
+        page.url = url
+        page.navigation = getattr(page, "navigation", 0) + 1
+        editor.load()
+
+    monkeypatch.setattr(bnc, "_goto_creator", navigate)
     if publish:
         monkeypatch.setattr(
             bnc, "click_publish",

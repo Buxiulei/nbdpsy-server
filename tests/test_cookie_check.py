@@ -123,6 +123,20 @@ async def test_inline_pipeline_exception_lands_error(monkeypatch):
 # 才把锁还回去;超时结果一律判 error(不采信被强杀线程的迟到结果,不写回账号)。
 
 
+def test_abort_resident_browser_does_not_scan_other_processes(monkeypatch):
+    from app.browser import account_window, profile_guard
+
+    called = []
+    monkeypatch.setattr(account_window, "abort_browser", lambda account_id: called.append(account_id) or True)
+    monkeypatch.setattr(profile_guard, "kill_orphans", lambda _: called.append("unsafe"))
+    monkeypatch.setattr(profile_guard, "kill_owned_browser", lambda _: called.append("fallback"))
+    cookie_check._kill_profile_browser(90301)
+    assert called == [90301]
+    monkeypatch.setattr(account_window, "abort_browser", lambda _: False)
+    cookie_check._kill_profile_browser(90301)
+    assert called == [90301, "fallback"]
+
+
 async def test_watchdog_fast_path_passes_result_through(monkeypatch):
     """未超时:结果原样透传,绝不触发强杀。"""
     killed = {"v": False}
@@ -313,6 +327,23 @@ async def _seed_account(factory, cookie_status: str) -> int:
         s.add(acc)
         await s.commit()
         return acc.id
+
+
+async def test_skips_queued_patrol_after_status_changed(db_factory, monkeypatch):
+    monkeypatch.setattr(db_module, "async_session", db_factory)
+    acc_id = await _seed_account(db_factory, "restricted")
+    async with db_factory() as session:
+        account = await session.get(XhsAccount, acc_id)
+        account.login_cookies = "sealed"
+        await session.commit()
+
+    async def unexpected(*args):
+        raise AssertionError("账号已暂停，不应继续巡检")
+
+    monkeypatch.setattr(cookie_check, "load_account_cookies", unexpected)
+    monkeypatch.setattr(cookie_check, "_run_check_with_watchdog", unexpected)
+    result = await cookie_check.execute(acc_id, {"patrol": True})
+    assert result["status"] == "skipped"
 
 
 async def test_write_back_unknown_to_valid_kicks_chain(db_factory, monkeypatch):

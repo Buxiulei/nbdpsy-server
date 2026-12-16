@@ -37,7 +37,6 @@ P1 为什么是"扫描"而不是"读合集页的成员接口":调研已确证 ``
 救不了白开浏览器与风控暴露这两份代价,与 ``interaction_backfill`` 同款取舍。)
 """
 
-import asyncio
 import random
 import time
 from typing import Any, Optional
@@ -45,6 +44,7 @@ from typing import Any, Optional
 from loguru import logger
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.login_detector import PAGE_TEXT_JS, classify_wall_text, is_wall_url
 from app.browser.note_components import (
@@ -152,8 +152,8 @@ async def execute(account_id: int, payload: dict) -> dict:
         async with account_locks.get(account_id):
             # 整轮(含篇间间隔)都在闸内 —— 会话频次的风险高于闸的周转率。
             async with browser_slot():
-                outcome = await asyncio.to_thread(
-                    _run_sync, account_id, cookies, targets,
+                outcome = await run_browser(
+                    JOB_KIND, _run_sync, account_id, cookies, targets,
                     collection_id, collection_name, dry_run,
                 )
         result = _summarize(

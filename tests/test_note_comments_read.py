@@ -32,6 +32,9 @@ class _FakeElement:
     def get_attribute(self, name: str):
         return (self._data.get("attrs") or {}).get(name)
 
+    def dispose(self):
+        pass
+
     def bounding_box(self):
         # 真号实测:评论区矩形是 y≈2099 的**文档**坐标,远在 800 高的视口之外
         return {"x": 100.0, "y": 2099.0, "width": 600.0, "height": 80.0}

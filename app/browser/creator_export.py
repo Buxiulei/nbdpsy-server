@@ -20,6 +20,7 @@ import time
 from typing import Any, Dict, List
 
 from app.core.config import settings
+from app.browser.login_detector import is_wall_url
 from app.browser.self_heal import SelfHealLocator
 from app.browser.sync_human_actions import SyncHumanActions
 
@@ -63,6 +64,8 @@ _FLOAT_FIELDS = frozenset({"cover_ctr", "avg_view_duration"})
 
 # 数据看板左导航一级菜单 —— 数据看板就绪的正向标志。
 _DATA_MENU_SELECTOR = '.d-sub-menu:has-text("数据看板")'
+_ANALYSIS_MENU = '.d-menu-item:has-text("内容分析")'
+_EXPORT_BUTTON = 'text=导出数据'
 
 
 class CreatorExportError(Exception):
@@ -229,6 +232,12 @@ def _open_data_board(page, account_id: int, max_attempts: int = 3) -> None:
     publish_url = "https://creator.xiaohongshu.com/publish/publish?source=official"
     home_url = "https://creator.xiaohongshu.com/creator/home"
 
+    if is_wall_url(page.url):
+        raise CreatorExportError("need_manual_login")
+    if (page.url.startswith("https://creator.xiaohongshu.com/")
+            and page.locator(_DATA_MENU_SELECTOR).first.is_visible()):
+        return
+
     # Fast-path:cookie 双域已登录 creator,直接 goto 数据看板首页,菜单就绪即返回
     # (实测 ~1.3s vs 传统 publish_url 预热+重试 warm-up 36s)。失败才回退慢 warm-up。
     try:
@@ -241,7 +250,11 @@ def _open_data_board(page, account_id: int, max_attempts: int = 3) -> None:
             "[creator_export] 账号%s: fast-path 未就绪,回退 publish_url 预热 warm-up", account_id)
 
     for attempt in range(1, max_attempts + 1):
+        if is_wall_url(page.url):
+            raise CreatorExportError("need_manual_login")
         _goto_creator(page, publish_url)  # 触发 creator SSO
+        if is_wall_url(page.url):
+            raise CreatorExportError("need_manual_login")
         _goto_creator(page, home_url)     # 数据看板首页
         try:
             page.locator(_DATA_MENU_SELECTOR).first.wait_for(
@@ -260,6 +273,13 @@ def _open_data_board(page, account_id: int, max_attempts: int = 3) -> None:
             time.sleep(2)
 
     raise CreatorExportError("need_manual_login")
+
+
+def _click_creator(human, element, reason):
+    try:
+        human.click(element, reason=reason)
+    finally:
+        element.dispose()
 
 
 def export_notes(
@@ -283,28 +303,28 @@ def export_notes(
     # 合规:导出流程也是真实账号上的 XHS 交互,所有点击走 SyncHumanActions 拟人化。
     human = SyncHumanActions(page)
     try:
-        # start() 已 goto explore 完成主站 cookie 握手,无需在此重复预热(省 goto 主站+等待
-        # ~5-8s);直接进 creator warm-up —— _open_data_board 内 fast-path 直连数据看板。
         _open_data_board(page, account_id)
+        # 只复用本号上次成功导出的内容分析页。菜单已展开时再次点击会将它收起。
+        if not page.locator(_ANALYSIS_MENU).first.is_visible():
+            dashboard = _find_creator_element(
+                page, [_DATA_MENU_SELECTOR],
+                "creator_data_dashboard_menu", "创作中心左侧「数据看板」菜单",
+            )
+            if dashboard is None:
+                raise CreatorExportError("data_dashboard_menu_not_found")
+            _click_creator(human, dashboard, "数据看板菜单")
+            human.wait(0.8, 2.0, context="数据看板→内容分析")
 
-        # 3) 点「数据看板」→「内容分析」。
-        dashboard = _find_creator_element(
-            page, [_DATA_MENU_SELECTOR],
-            "creator_data_dashboard_menu", "创作中心左侧「数据看板」菜单",
-        )
-        if dashboard is None:
-            raise CreatorExportError("data_dashboard_menu_not_found")
-        human.click(dashboard, reason="数据看板菜单")
-        human.wait(0.8, 2.0, context="数据看板→内容分析")
-
-        analysis = _find_creator_element(
-            page, ['.d-menu-item:has-text("内容分析")'],
-            "creator_content_analysis_menu", "数据看板下「内容分析」菜单",
-        )
-        if analysis is None:
-            raise CreatorExportError("content_analysis_menu_not_found")
-        human.click(analysis, reason="内容分析菜单")
-        human.wait(2.0, 4.0, context="内容分析页加载")
+        if (getattr(page, "_last_creator_export", None) != (account_id, page.url)
+                or not page.locator(_EXPORT_BUTTON).first.is_visible()):
+            analysis = _find_creator_element(
+                page, [_ANALYSIS_MENU],
+                "creator_content_analysis_menu", "数据看板下「内容分析」菜单",
+            )
+            if analysis is None:
+                raise CreatorExportError("content_analysis_menu_not_found")
+            _click_creator(human, analysis, "内容分析菜单")
+            human.wait(2.0, 4.0, context="内容分析页加载")
 
         # 4) 点「导出数据」并等待下载,存到调用方指定路径。
         #    先在 expect_download 之外定位按钮——expect_download 的计时从 __enter__ 起算,
@@ -320,10 +340,9 @@ def export_notes(
         _row_deadline = time.monotonic() + 12.0
         while time.monotonic() < _row_deadline:
             try:
-                row_cnt = page.evaluate(
-                    "() => document.querySelectorAll("
-                    "'.d-table tbody tr, table tbody tr, [class*=table] [class*=row]').length"
-                )
+                row_cnt = page.locator(
+                    ".d-table tbody tr, table tbody tr, [class*=table] [class*=row]"
+                ).count()
             except Exception:
                 row_cnt = -1  # 数不出来不拦路,照旧走导出
                 break
@@ -338,19 +357,26 @@ def export_notes(
         os.makedirs(download_dir, exist_ok=True)
         file_path = os.path.join(download_dir, f"export_{account_id}_{ts}.xlsx")
         export_btn = _find_creator_element(
-            page, ['text=导出数据'],
+            page, [_EXPORT_BUTTON],
             "creator_export_button", "内容分析页「导出数据」按钮",
         )
         if export_btn is None:
             raise CreatorExportError("export_button_not_found")
         with page.expect_download(timeout=30000) as download_info:
-            human.click(export_btn, reason="导出数据按钮")
+            _click_creator(human, export_btn, "导出数据按钮")
             human.wait(0.8, 2.0, context="导出下载触发")
-        download_info.value.save_as(file_path)
+        download = download_info.value
+        try:
+            download.save_as(file_path)
+        finally:
+            # 常驻上下文不再随任务关闭，及时释放浏览器的临时下载，保留 save_as 文件。
+            download.delete()
         logger.info("[creator_export] 账号%s: 文件已保存 %s", account_id, file_path)
 
         # 5) openpyxl 解析。
-        return parse_export_xlsx(file_path, account_id)
+        notes = parse_export_xlsx(file_path, account_id)
+        page._last_creator_export = (account_id, page.url)
+        return notes
 
     except CreatorExportError:
         # 已带 reason,原样上抛(need_manual_login 等语义不被吞)。

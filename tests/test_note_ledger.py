@@ -130,6 +130,9 @@ class _FakeCard:
     def bounding_box(self):
         return self._box
 
+    def dispose(self):
+        pass
+
 
 class _FakeHuman:
     """假拟人层:scroll 触发下一批投递(模拟前端下拉加载再发一次分页请求)。
@@ -145,6 +148,11 @@ class _FakeHuman:
 
     def wait(self, *_a, **_kw):
         pass
+
+    def scroll_to_element(self, target):
+        box = target.bounding_box()
+        if box:
+            return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
 
     def hover(self, target, **_kw):
         self.hovers.append(target)
@@ -347,6 +355,12 @@ def test_no_response_at_all_raises(fast_timeouts, fake_human):
     assert exc.value.reason.startswith("no_posted_response")
     # 首访没响应会做一次 SSO 预热再重进笔记管理页
     assert any("publish/publish" in url for url in page.gotos)
+
+
+def test_ledger_ssoretry_keeps_synchronous_first_page(fast_timeouts, fake_human):
+    page = _FakePage([None, None, [_note("fresh")], []])
+    assert [row["id"] for row in cnl.fetch_posted_notes(page, account_id=1)] == ["fresh"]
+    assert not page._handlers
 
 
 def test_merge_dedups_and_drops_idless():

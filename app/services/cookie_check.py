@@ -30,6 +30,7 @@ from sqlalchemy import select
 
 from app.browser import sync_client
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.core.db import get_session
 from app.core.security import decrypt_cookies
@@ -102,7 +103,17 @@ async def execute(account_id: int, payload: dict) -> dict:
     撞验证墙 → status=restricted 写回账号 + 事件落 risk_events 留痕。
     """
     try:
+        patrol = payload.get("patrol") is True
+        if patrol:
+            # 排队期间账号可能已暂停巡检。手工检测仍可在人工恢复后主动发起。
+            async with get_session() as session:
+                account = await session.get(XhsAccount, account_id)
+                if (account is None or account.cookie_status not in ("valid", "unknown")
+                        or not account.login_cookies):
+                    return {"status": "skipped", "reason": "账号已不参与巡检"}
         cookies = await load_account_cookies(account_id)
+        if patrol and not cookies:
+            return {"status": "skipped", "reason": "无可用 cookie"}
         probe_user_id = await pick_probe_user_id(get_session, account_id)
         # 与发布链共用同一把 per-account 锁:同号发布/检测串行,避免 kill_orphans 互杀。
         async with account_locks.get(account_id):
@@ -120,7 +131,9 @@ async def execute(account_id: int, payload: dict) -> dict:
         if status != "error":
             await _write_back(account_id, status, user_info)
         # 撞墙留痕(captcha / restricted 都带 wall):落库失败不影响检测结论。
-        await risk_events.record_wall(get_session, account_id, wall, "cookie_check")
+        await risk_events.record_wall(
+            get_session, account_id, wall, "cookie_patrol" if patrol else "cookie_check"
+        )
         return {
             "status": status,
             "user_info": user_info,
@@ -140,10 +153,12 @@ _REJOIN_GRACE_S = 30.0
 
 
 def _kill_profile_browser(account_id: int) -> None:
-    """强杀该账号 profile 的全部 camoufox 进程(看门狗超时专用,同步函数)。"""
-    from app.browser.profile_guard import kill_orphans, profile_dir
+    """只中断本进程持有的该账号检测窗口。"""
+    from app.browser.account_window import abort_browser
+    from app.browser.profile_guard import kill_owned_browser, profile_dir
 
-    kill_orphans(profile_dir(account_id))
+    if not abort_browser(account_id):
+        kill_owned_browser(profile_dir(account_id))
 
 
 async def _run_check_with_watchdog(
@@ -159,12 +174,12 @@ async def _run_check_with_watchdog(
     失败,保留账号原值"。
     """
     task = asyncio.ensure_future(
-        asyncio.to_thread(
-            sync_client.check_login_once, account_id, cookies, probe_user_id
+        run_browser(
+            "cookie_check", sync_client.check_login_once, account_id, cookies, probe_user_id
         )
     )
     try:
-        # shield:超时只取消外层等待,不取消线程 task(to_thread 本就不可取消)
+        # shield:超时只取消外层等待，保留线程任务供中断后等待归队。
         return await asyncio.wait_for(asyncio.shield(task), timeout=_WATCHDOG_S)
     except asyncio.TimeoutError:
         logger.warning(

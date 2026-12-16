@@ -23,7 +23,6 @@
 没采过",于是每轮都挑中它 —— 会话额度全烧在最冷清的号上,而热闹的号反而排不上。
 """
 
-import asyncio
 import time
 from datetime import datetime
 
@@ -33,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.browser import audience_collect
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.sync_client import SyncClient
 from app.browser.sync_human_actions import SyncHumanActions
@@ -79,8 +79,8 @@ async def execute(account_id: int, payload: dict) -> dict:
 
         async with account_locks.get(account_id):
             async with browser_slot():
-                result = await asyncio.to_thread(
-                    _collect_sync, account_id, cookies, targets, full
+                result = await run_browser(
+                    JOB_KIND, _collect_sync, account_id, cookies, targets, full
                 )
 
         if result.get("wall"):

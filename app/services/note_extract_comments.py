@@ -15,14 +15,16 @@
 **幂等**(纯只读 + 结果按 note_id 覆盖写缓存),进 ``_IDEMPOTENT_KINDS``:僵死可自动重跑。
 """
 
-import asyncio
+from urllib.parse import urlsplit
 
 from loguru import logger
+from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.login_detector import PAGE_TEXT_JS, classify_wall_text, is_wall_url
-from app.browser.note_comments_read import read_note_comments
+from app.browser.note_comments_read import PARENT_COMMENT, read_note_comments
 from app.browser.sync_client import SyncClient
 from app.browser.sync_human_actions import SyncHumanActions
 from app.core.db import get_session
@@ -59,7 +61,7 @@ async def execute(account_id: int, payload: dict) -> dict:
             return {"error": f"账号 {account_id} 无可用 cookie,不开会话"}
         async with account_locks.get(account_id):
             async with browser_slot():
-                result = await asyncio.to_thread(_fetch_sync, account_id, cookies, payload)
+                result = await run_browser(JOB_KIND, _fetch_sync, account_id, cookies, payload)
         if result.get("wall"):
             # 撞墙留痕:与 cookie_check / interaction_backfill 同一张 risk_events 台账,
             # 运营看板才能把"这个号今天撞了几次墙"看全(record_wall 自己不上抛)。
@@ -88,24 +90,48 @@ def _merge_into_cache(note_id: str, result: dict) -> None:
     note_extract.cache_store(note_id, cached)
 
 
+def _matches_note(url: str, note_id: str) -> bool:
+    parsed = urlsplit(url)
+    return (parsed.scheme == "https" and parsed.netloc in {"www.xiaohongshu.com", "xiaohongshu.com"}
+            and parsed.path.rstrip("/") in (f"/explore/{note_id}", f"/discovery/item/{note_id}"))
+
+
 def _fetch_sync(account_id: int, cookies: list[dict], payload: dict) -> dict:
-    """线程内:起浏览器 → 进详情页 → 只读滚动抓评论 → 关。基础设施失败收敛成 error。
+    """线程内借用账号窗口，进详情页并只读滚动抓评论。基础设施失败收敛成 error。
 
     **不拦图**:评论区靠正常渲染出来,拦图省的那点流量不值得冒"页面布局塌掉导致滚动
     落点算错"的险(同 ``note_media`` 的取舍)。
     """
+    if not _matches_note(payload["note_url"], payload["note_id"]):
+        return {"error": "笔记地址与待采集编号不一致"}
     client = SyncClient(account_id, cookies)
     try:
         start = client.start()
         if not start.get("success"):
             return {"error": f"浏览器启动失败:{start.get('error')}"}
         page = client.page
+        if is_wall_url(page.url):
+            return _wall_result(page, account_id, payload["note_url"], [])
         human = SyncHumanActions(page)
+        # 缓存命中不会进入此处。主动更新需在原标签重新加载该笔记的最新评论。
         human.navigate(payload["note_url"])
         human.wait(1.5, 3.0, context="详情页首屏浏览")
 
         if is_wall_url(page.url):
             return _wall_result(page, account_id, payload["note_url"], [])
+        if not _matches_note(page.url, payload["note_id"]):
+            return {"error": "未进入目标笔记，停止采集评论"}
+
+        # 评论异步加载，且首条可能在长图文的视口下方。只读首屏时也要先将它滚入视野。
+        try:
+            first = page.locator(PARENT_COMMENT).first.element_handle(timeout=5000)
+        except BrowserTimeout:
+            pass  # 空列表交由 read_note_comments 与平台标称数量交叉核验
+        else:
+            try:
+                human.scroll_to_element(first)
+            finally:
+                first.dispose()
 
         result = read_note_comments(
             page,
@@ -117,6 +143,8 @@ def _fetch_sync(account_id: int, cookies: list[dict], payload: dict) -> dict:
         if result.get("error") == "wall":
             # 滚动中途撞墙:已抓到的评论一并交出去(证据不丢),但整单判 error
             return _wall_result(page, account_id, payload["note_url"], result["comments"])
+        if not _matches_note(page.url, payload["note_id"]):
+            return {"error": "评论读取期间笔记已切换，未保存结果"}
         return result
     except Exception as exc:  # noqa: BLE001
         return {"error": f"浏览器异常:{exc}"}

@@ -23,11 +23,16 @@
 │   自身不起账号浏览器。After=nbdpsy-api(迁移先就绪)。           │
 │     └─ account_worker 子进程(python -m app.account_worker)      │
 │        每账号独立 OS 进程 + 独立 camoufox 真屏 headed 会话,      │
-│        本批任务串行执行完即退出;同账号同一时刻至多 1 个。       │
+│        跨批次串行处理，同账号同一时刻至多 1 个。                │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
 标准部署中，`nbdpsy-api` 负责接收请求，`nbdpsy-worker` 负责消费任务。
+同一账号的导出、评论、发布和巡检共用浏览器。每个窗口最多保留 4 个标签，含身份核验页。
+空闲 10 分钟的业务标签会回收，账号空闲 20 分钟后退出。总进程数受调度并发上限约束。
+系统可用内存低于 10% 或 worker 服务占用超过 12 GiB 时，调度器优先释放最久未用的空闲进程。
+每分钟检查空闲窗口。窗口关闭或无响应时，凭据仍有效才会恢复主页，业务操作不会随窗口恢复而重放。
+
 `python -m app.worker` 已启动视频调度器，勿同时启用 `nbdpsy-video-worker`。
 视频并发上限按进程计算，多个调度器共用同一数据库可能超出预期并发量。
 
@@ -139,7 +144,7 @@ ps -ef | grep -E "app.worker|app.account_worker|camoufox" | grep -v grep   # 子
 | worker 反复重启 | `journalctl -u nbdpsy-worker -n 50` | 浅探测 `curl :8848/healthz` 失败=api 没起,先修 api;systemd Restart 每 3s 重试属预期 |
 | 任务卡 running 很久 | `check_no_inflight.sh` 明细 + worker 日志 | 心跳 300s 周期 touch;超 900s 无心跳判僵死,按下表语义自动处置 |
 | 结果里 status=error 且 reason 含 unknown | 任务明细 result 字段 | 非幂等任务被杀后的保守终态,需人工核对(见下) |
-| 发布 job 悬挂 publishing | worker 日志 + publish_jobs 行 | account_worker 入口 finally 归位 pending+next_retry;若进程被 SIGKILL,由僵死恢复兜底 |
+| 发布 job 悬挂 publishing | worker 日志 + publish_jobs 行 | 检查提交标记。提交结果未知时人工核对，禁止直接重发 |
 
 ### 僵死恢复语义(重启/强杀后任务去向)
 
@@ -153,8 +158,8 @@ worker 启动时 + 周期扫描把 `running` 且心跳超 900s 的 browser_jobs 
 | op_images | 置 `error`,reason 含 `unknown` + 人工核对指引 | 非幂等:生图配额已可能消耗,自动重跑重复扣费 |
 
 publish_jobs 沿用既有规则:`need_manual_login`/`account_restricted` 直接 failed 不重试;
-普通失败按 `PUBLISH_RETRY_SCHEDULE` 排 `next_retry_at`;进程被杀的 publishing 悬挂由
-入口 finally / 僵死恢复归位 pending 续跑。
+普通失败按 `PUBLISH_RETRY_SCHEDULE` 排 `next_retry_at`。进入提交步骤之前发生中断的任务可恢复到 pending。
+已写入提交标记且未收到明确回执的任务转为 failed，请先到创作中心核对笔记是否发布。
 
 ### 优雅停机语义(restart worker 时发生什么)
 

@@ -25,7 +25,6 @@
 不再参与后续匹配。任何一条不满足就不认——宁可留着 pending_id 等下次,也不认错笔记。
 """
 
-import asyncio
 import random
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -36,6 +35,7 @@ from loguru import logger
 from sqlalchemy import func, select
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.creator_note_list import (
     CreatorNoteListError,
@@ -246,7 +246,7 @@ async def execute(account_id: int, payload: dict) -> dict:
         async with account_locks.get(account_id):
             # 全局浏览器并发闸:封顶总 camoufox 数,超出排队(仅罩浏览器段,不含落库)。
             async with browser_slot():
-                notes = await asyncio.to_thread(_fetch_sync, account_id, cookies)
+                notes = await run_browser("note_ledger_sync", _fetch_sync, account_id, cookies)
         # 抓取成功才落库:用 get_session()(测试对 async_session monkeypatch 生效)。
         async with get_session() as session:
             suspicious = await _empty_but_ledger_has_rows(session, account_id, notes)

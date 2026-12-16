@@ -12,11 +12,10 @@
 **幂等**(纯只读,重跑无任何副作用)→ kind 进 ``_IDEMPOTENT_KINDS``,僵死可自动重跑。
 """
 
-import asyncio
-
 from loguru import logger
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.note_components import read_components_snapshot
 from app.browser.sync_client import SyncClient
@@ -48,7 +47,7 @@ async def execute(account_id: int, payload: dict) -> dict:
             return {"error": "账号无可用 cookie,跳过组件读取"}
         async with account_locks.get(account_id):
             async with browser_slot():
-                return await asyncio.to_thread(_read_sync, account_id, note_id, cookies)
+                return await run_browser(JOB_KIND, _read_sync, account_id, note_id, cookies)
     except Exception as exc:  # noqa: BLE001 — 兜底给终态,别让轮询方死等
         logger.exception(f"组件状态读取任务异常 account_id={account_id}")
         return {"error": f"组件状态读取任务异常:{exc}"}

@@ -51,10 +51,11 @@ import re
 import time
 from io import BytesIO
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlsplit
 
 from loguru import logger
 
-from app.browser.atomic_tasks import XHS_MAX_TOPICS
+from app.browser.atomic_tasks import XHS_MAX_TOPICS, _needs_verification
 from app.browser.creator_export import _goto_creator
 # 已发布笔记编辑的两个实现模块(T4/T5)。**单向依赖**:它们绝不 import 本模块(会成环),
 # 编排点在本文件 —— 这正是设计第二节那条"结构性修正"(新逻辑不再堆进本已 1541 行的文件,
@@ -491,14 +492,28 @@ def open_update_page(page, account_id: int, note_id: str) -> None:
     """
     url = _UPDATE_URL.format(note_id=note_id)
     for attempt in (1, 2):
+        if _needs_verification(page):
+            raise NoteComponentsError("verification_required: 编辑笔记需要先人工验证")
         if attempt == 2:
             logger.info(
                 f"[note_components] 账号{account_id}: 更新页未就绪,"
                 f"走 publish_url 预热 SSO 后重进"
             )
             _goto_creator(page, _PUBLISH_URL)
+            if _needs_verification(page):
+                raise NoteComponentsError("verification_required: 编辑笔记需要先人工验证")
+        # 导航中断时 _goto_creator 可能保留原编辑器。尤其提交后回读不能把未保存的表单当回执。
+        previous = page.evaluate("() => performance.timeOrigin")
         _goto_creator(page, url)
+        if _needs_verification(page):
+            raise NoteComponentsError("verification_required: 编辑笔记需要先人工验证")
         if _wait_editor_ready(page):
+            current = urlsplit(page.url)
+            if (current.scheme != "https" or current.netloc != "creator.xiaohongshu.com"
+                    or current.path.rstrip("/") != "/publish/update"
+                    or parse_qs(current.query, keep_blank_values=True).get("id") != [note_id]
+                    or page.evaluate("() => performance.timeOrigin") == previous):
+                raise NoteComponentsError("editor_mismatch: 未确认本次加载的目标笔记，已停止操作")
             logger.info(f"[note_components] 账号{account_id}: 更新页就绪 note_id={note_id}")
             return
     raise NoteComponentsError(
@@ -2671,8 +2686,11 @@ def _publish_host_rect(page) -> Optional[Dict[str, float]]:
     """只读回 ``<xhs-publish-btn>`` 的视口矩形;host 不在/尺寸为 0 → None。"""
     try:
         return page.evaluate(
-            "() => { const h = document.querySelector('xhs-publish-btn');"
-            " if (!h) return null; const r = h.getBoundingClientRect();"
+            "() => { const hosts = [...document.querySelectorAll('xhs-publish-btn')].filter("
+            " h => h.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}));"
+            " if (hosts.length !== 1 || hosts[0].matches('.disabled, [disabled], [aria-disabled=true i],"
+            " [submit-disabled=true i], [submit-loading=true i]')) return null;"
+            " const r = hosts[0].getBoundingClientRect();"
             " return {x: r.x, y: r.y, w: r.width, h: r.height,"
             "  ih: window.innerHeight}; }"
         )
@@ -2704,20 +2722,22 @@ def _red_centroid(page, rect: Dict[str, float]) -> Optional[tuple]:
         x1 = min(width, int((rect["x"] + rect["w"]) * scale))
         y0 = max(0, int(rect["y"] * scale))
         y1 = min(height, int((rect["y"] + rect["h"]) * scale))
-        xs, ys = [], []
+        # 只累计质心，常驻窗口无需保留每个命中像素的坐标。
+        count = sum_x = sum_y = 0
         for yy in range(y0, y1):
             for xx in range(x0, x1):
                 r, g, b = pixels[xx, yy]
                 if r > 180 and g < 120 and b < 140 and (r - g) > 90 and (r - b) > 60:
-                    xs.append(xx)
-                    ys.append(yy)
+                    count += 1
+                    sum_x += xx
+                    sum_y += yy
         logger.info(
             f"[note_components] 红按钮检测 vp={viewport} shot=({width}x{height}) "
-            f"scale={scale:.3f} 红像素n={len(xs)}"
+            f"scale={scale:.3f} 红像素n={count}"
         )
-        if len(xs) < _RED_MIN_PIXELS:
+        if count < _RED_MIN_PIXELS:
             return None
-        return ((sum(xs) / len(xs)) / scale, (sum(ys) / len(ys)) / scale)
+        return (sum_x / count / scale, sum_y / count / scale)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[note_components] 红按钮检测失败: {exc}")
         return None
@@ -2760,13 +2780,17 @@ def click_publish(page, human: SyncHumanActions) -> None:
             "拒绝按比例猜坐标落点"
         )
     x, y = centroid
+    human.wait(0.4, 1.0, context="确认要提交的内容")
+    if _needs_verification(page):
+        raise NoteComponentsError("verification_required: 提交修改前需要先人工验证")
+    if _publish_host_rect(page) != rect:
+        raise NoteComponentsError("publish_host_changed: 发布按钮已移动或不可用，未提交")
     tag = _element_tag_at(page, x, y)
     if tag != _PUBLISH_HOST.upper():
         raise NoteComponentsError(
             f"publish_point_mismatch: 质心 ({x:.0f},{y:.0f}) 上是 {tag!r} 而非 "
             f"{_PUBLISH_HOST.upper()},拒绝落点"
         )
-    human.wait(0.4, 1.0, context="确认要提交的内容")
     human.click((x, y), reason="发布(closed shadow 红色质心)")
     logger.info(f"[note_components] 已点发布 @({x:.0f},{y:.0f})")
 
@@ -3279,6 +3303,7 @@ def set_note_components(
     wants_images = bool(add_images or remove_image_indexes)
     try:
         open_update_page(page, account_id, note_id)
+        editor = page.evaluate("() => [location.href, performance.timeOrigin]")
         human.wait(0.8, 1.6, context="编辑页浏览")
 
         # ① 权限只读留底:读不出就中止 —— 提交是全量覆盖语义,权限不可确认时不许提交
@@ -3479,6 +3504,8 @@ def set_note_components(
             )
 
         seen_updates = responses.count(_UPDATE_API_MARK)
+        if page.evaluate("() => [location.href, performance.timeOrigin]") != editor:
+            raise NoteComponentsError("editor_changed: 编辑期间页面已切换，未提交")
         click_publish(page, human)
         submitted = _wait_submitted(page, responses, seen_updates)
         if submitted is None:

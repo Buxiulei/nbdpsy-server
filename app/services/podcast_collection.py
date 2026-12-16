@@ -14,12 +14,12 @@
 核对再决定。
 """
 
-import asyncio
 from typing import Any, Optional
 
 from loguru import logger
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.podcast import create_collection
 from app.browser.sync_client import SyncClient
@@ -70,8 +70,8 @@ async def execute(account_id: int, payload: dict) -> dict:
         # 避免 profile_guard.kill_orphans 互杀。
         async with account_locks.get(account_id):
             async with browser_slot():
-                result = await asyncio.to_thread(
-                    _create_sync, account_id, cookies, name, description, cover_path
+                result = await run_browser(
+                    KIND, _create_sync, account_id, cookies, name, description, cover_path
                 )
     except Exception as exc:  # noqa: BLE001 — 兜底也要给终态,别让台账悬挂
         logger.exception(f"播客合集创建任务异常 account_id={account_id} name={name}")

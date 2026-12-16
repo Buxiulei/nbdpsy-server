@@ -68,6 +68,9 @@ class _FakeElement:
     def bounding_box(self):
         return self._box
 
+    def dispose(self):
+        pass
+
 
 class _FakeHuman:
     """记录每一个拟人动作,顺序即断言依据。"""
@@ -117,6 +120,10 @@ class _FakePage:
     def on(self, event, handler):
         assert event == "response"
         self._handlers.append(handler)
+
+    def remove_listener(self, event, handler):
+        assert event == "response"
+        self._handlers.remove(handler)
 
     def evaluate(self, js, arg=None):
         self.evaluate_calls.append(js)
@@ -175,6 +182,10 @@ class _FakeHandle:
 
     def as_element(self):
         return self._element
+
+    def dispose(self):
+        if self._element:
+            self._element.dispose()
 
 
 class _FakeResponse:
@@ -350,6 +361,71 @@ def test_wall_stops_immediately():
 
     assert result["wall"]
     assert result["error"]
+
+
+@pytest.mark.parametrize("case", ["ok", "login", "click_error"])
+def test_collect_releases_owned_resources(monkeypatch, case):
+    page = _FakePage({ac.CHANNEL_LIKES: [_body([], True), _body([], False)]},
+                     logged_in=case != "login")
+    def prior(response):
+        pass
+
+    page.on("response", prior)
+    disposed = []
+    monkeypatch.setattr(_FakeElement, "dispose", lambda element: disposed.append(element))
+    if case == "click_error":
+        def interrupted(*args, **kwargs):
+            raise RuntimeError("遮挡")
+
+        monkeypatch.setattr(_FakeHuman, "click", interrupted)
+        with pytest.raises(RuntimeError, match="遮挡"):
+            _run(page, {ac.CHANNEL_LIKES: None})
+    else:
+        _run(page, {ac.CHANNEL_LIKES: None})
+    assert page._handlers == [prior]
+    assert len(set(disposed)) == {"ok": 2, "login": 0, "click_error": 1}[case]
+
+
+def test_only_accepts_expected_notification_responses(monkeypatch):
+    page = _FakePage({ac.CHANNEL_LIKES: [_body([_msg("real", 3)], False)]})
+    fire = page.fire_page_load
+
+    def with_unrelated_responses():
+        for url in ("https://example.org" + ac.LIKES_MARK,
+                    "https://edith.xiaohongshu.com/api/other?path=" + ac.LIKES_MARK):
+            for listener in page._handlers:
+                listener(_FakeResponse(url, _body([_msg("wrong", 2)], False)))
+        fire()
+
+    monkeypatch.setattr(page, "fire_page_load", with_unrelated_responses)
+    result, _ = _run(page, {ac.CHANNEL_LIKES: None})
+    assert [msg["id"] for msg in result["channels"][ac.CHANNEL_LIKES]["messages"]] == ["real"]
+
+
+def test_reused_notification_visits_visible_tabs_only(monkeypatch):
+    from playwright.sync_api import sync_playwright
+    from app.browser.sync_human_actions import SyncHumanActions
+
+    html = """
+    <meta charset="utf-8">
+    <button onclick="window.missed=true">新增关注</button>
+    <div class="notification-page">
+      <button class="reds-tab-item active">赞和收藏</button>
+      <button class="reds-tab-item" onclick="window.clicked=true">新增关注 3</button>
+      <button class="reds-tab-item" hidden>新增关注</button>
+    </div>
+    """
+    with sync_playwright() as pw, pw.chromium.launch() as browser:
+        with browser.new_context(offline=True) as context:
+            page = context.new_page()
+            context.route("**/*", lambda r: r.fulfill(content_type="text/html", body=html))
+            page.goto(ac.NOTIFICATION_URL)
+            human = SyncHumanActions(page)
+            monkeypatch.setattr(human, "navigate", lambda *a: pytest.fail("不应重新导航"))
+            monkeypatch.setattr(human, "wait", lambda *a, **kw: None)
+            monkeypatch.setattr(ac, "INCREMENTAL_SCROLL_ROUNDS", 0)
+            ac.collect_audience(page, human, targets={ac.CHANNEL_CONNECTIONS: None})
+            assert page.evaluate("window.clicked && !window.missed")
 
 
 @pytest.mark.parametrize("channel", list(ac.CHANNELS))

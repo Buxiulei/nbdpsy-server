@@ -20,13 +20,13 @@
   公开,过期任务重跑会**再次把它藏起来**。与 ``note_delete`` / ``matrix_interact`` 同款纪律。
 """
 
-import asyncio
 from datetime import datetime
 
 from loguru import logger
 from sqlalchemy import select
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.note_visibility import NoteVisibilityError, set_note_visibility
 from app.browser.sync_client import SyncClient
@@ -91,8 +91,8 @@ async def execute(account_id: int, payload: dict) -> dict:
         async with account_locks.get(account_id):
             # 全局浏览器并发闸:封顶总 camoufox 数,超出排队。
             async with browser_slot():
-                result = await asyncio.to_thread(
-                    _set_sync, account_id, cookies, note_id, title, target
+                result = await run_browser(
+                    "note_visibility", _set_sync, account_id, cookies, note_id, title, target
                 )
     except NoteVisibilityError as exc:
         logger.warning(

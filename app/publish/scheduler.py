@@ -4,8 +4,7 @@
 ``settings.retry_delays`` 排期重试(``retries`` + ``next_retry_at``),耗尽转 ``failed``。
 
 - ``scan_once``:选到期 pending job(schedule_time / next_retry_at 空或已到)。
-- ``recover_stale``:``publishing`` 且 ``started_at`` 超 ``PUBLISH_JOB_TIMEOUT`` 的僵死
-  job 复位回 ``pending``(进程重启 / 崩溃留下的中间态)。
+- ``recover_stale``:超时且已进入提交阶段的任务交给人工核对，其余僵死任务回到 ``pending``。
 - ``mark_publishing``:``UPDATE ... WHERE status='pending'`` 原子占用,rowcount 判是否真占到,
   防"扫表 + 队列"双重处理同一 job。
 - ``finish``:成功写 note_id/url 置 published;失败排期重试或置 failed。
@@ -27,6 +26,7 @@ from loguru import logger
 from sqlalchemy import or_, select, update
 
 from app.browser import sync_client
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.images import materialize_images
 from app.core.config import settings
@@ -36,6 +36,7 @@ from app.models.publish_job import PublishJob
 from app.models.xhs_account import XhsAccount
 from app.publish.policy import SUBMISSION_UNCERTAIN_ERROR
 from app.publish.queue import AccountLocks, PublishQueue
+from app.publish.recovery import stale_publish_update
 
 
 def _decrypt_account_cookies(account: XhsAccount | None) -> list[dict]:
@@ -60,9 +61,12 @@ def make_publish_runner(
     """构造真实发布 runner:载 job+account+cookie → 原子占用 → per-account 锁 → 线程发布 → 落状态机。
 
     返回 ``async runner(job_id)``。``sync_client.publish_once`` 的真实浏览器调用经
-    ``asyncio.to_thread`` 下沉到线程,不阻塞事件循环;测试可 monkeypatch
+    ``run_browser`` 进入账号窗口线程,不阻塞事件循环;测试可 monkeypatch
     ``sync_client.publish_once`` 验证状态机而不起浏览器。
     """
+
+    from app import account_worker
+    from app.services import browser_jobs_repo
 
     async def publish_runner(job_id: int) -> None:
         # 先轻量取 account_id 给 per-account 锁做键;非 pending 直接退(可能已被处理/取消)。
@@ -94,8 +98,7 @@ def make_publish_runner(
             # 临时物料目录:URL/base64 图片落成本地文件的落盘处,发布结束(无论成败)清理。
             workdir = Path(settings.UPLOAD_DIR) / f"job_{job_id}"
 
-            # 2. 占用成功后的整个执行(载数据 + 物料化 + 线程发布 + finish)统一兜底:任何一步抛
-            #    异常都显式 finish(success=False),交回重试/退避机制,绝不让 job 卡死 publishing。
+            # 2. 提交前异常按原策略重试，提交阶段或落库时中断则先核对持久化标记。
             try:
                 # 2a. 载 job + account + cookie(会话内取尽所需字段,出会话不再触发 lazy load)
                 async with session_factory() as session:
@@ -142,30 +145,41 @@ def make_publish_runner(
                 # 2c. 全局浏览器并发闸 + 线程内跑 sync 发布(per-account 串行已由外层锁保证)。
                 #     browser_slot 封顶总 camoufox 数,超出排队;publish 不 block_images(保真)。
                 async with browser_slot():
-                    result = await asyncio.to_thread(
-                        partial(
-                            sync_client.publish_once,
-                            account_id,
-                            cookies,
-                            title,
-                            content,
-                            image_paths,
-                            topics,
-                            components,
+                    mark = partial(
+                        account_worker._mark_submitting, browser_jobs_repo.current_db_path(),
+                        account_id, job_id,
+                    )
+                    token = sync_client.before_publish.set(mark)
+                    try:
+                        result = await run_browser(
+                            "publish", sync_client.publish_once, account_id,
+                            cookies, title, content, image_paths, topics, components,
                             video_path=video_path,
                             cover_path=cover_path,
                             audio_path=audio_path,
                             podcast_collection=podcast_collection,
                             mentions=mentions,
                         )
-                    )
+                    finally:
+                        sync_client.before_publish.reset(token)
 
                 # 2d. 落状态机(成功→published;失败→重试排期或 failed)
                 await scheduler.finish(job_id, result)
             except Exception as exc:
-                # publish_once 内部已把可预期失败转成 PublishResult;能逃到这里的是构造/收尾/
-                # 载数据/物料化等意外异常。兜底落失败结果,让状态机排重试而非永久 publishing。
                 logger.exception("发布 runner 处理 job {} 异常,兜底转失败", job_id)
+                # 即使 finish 本身出错，也不能让可能已发出的任务进入自动重试。
+                async with session_factory() as session:
+                    marked = await session.execute(
+                        update(PublishJob).where(
+                            PublishJob.id == job_id,
+                            PublishJob.account_id == account_id,
+                            PublishJob.status == "publishing",
+                            PublishJob.error == account_worker._submission_marker(),
+                        ).values(status="failed", started_at=None, error=SUBMISSION_UNCERTAIN_ERROR)
+                    )
+                    await session.commit()
+                    if marked.rowcount:
+                        return
                 await scheduler.finish(
                     job_id, sync_client.PublishResult(success=False, error=str(exc))
                 )
@@ -239,24 +253,15 @@ class PublishScheduler:
             return list(result.scalars().all())
 
     async def recover_stale(self) -> int:
-        """把 ``publishing`` 且 ``started_at`` 超 ``PUBLISH_JOB_TIMEOUT`` 的僵死 job 复位回 pending。
-
-        返回复位条数。未超时的 publishing job 不动(可能正常在途)。
-        """
+        """回收超时任务，提交前中断的回到 pending，提交结果不明的留给人工核对。"""
         now = datetime.utcnow()
         cutoff = now - timedelta(seconds=settings.PUBLISH_JOB_TIMEOUT)
         async with self._session_factory() as session:
-            stmt = (
-                update(PublishJob)
-                .where(PublishJob.status == "publishing")
-                .where(PublishJob.started_at.is_not(None))
-                .where(PublishJob.started_at <= cutoff)
-            )
+            stmt = stale_publish_update(cutoff)
             # C1:排除本进程在途 job —— runner 已占用且仍在真发布中,墙钟超时不等于僵死,
             # 复位会触发 scan 重投 + 二次发布。集合空(如进程重启后)则不加约束,崩溃恢复语义不变。
             if self._in_flight:
                 stmt = stmt.where(PublishJob.id.not_in(self._in_flight))
-            stmt = stmt.values(status="pending", started_at=None)
             result = await session.execute(stmt)
             await session.commit()
             return result.rowcount

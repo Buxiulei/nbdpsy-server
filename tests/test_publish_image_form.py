@@ -62,6 +62,87 @@ FORM = """
 """
 
 
+@pytest.mark.parametrize("search", ["", '<input placeholder="搜索笔记标题">'])
+def test_reuse_empty_publish_page(upload, search):
+    upload.page.set_content(FORM + search)
+    upload.page.goto = Mock(side_effect=AssertionError("不应再次加载"))
+    assert upload._fast_open_publish_page()
+    upload.page.goto.assert_not_called()
+
+
+@pytest.mark.parametrize("old", [
+    '<input placeholder="填写标题" value="旧草稿">',
+    '<div class=img-list><div class=img-container></div></div>',
+    '<div role=dialog>有历史草稿</div>',
+    '<div class="creator-tab active">发播客</div>',
+])
+def test_refresh_dirty_publish_page(upload, old):
+    upload.page.set_content(FORM + old)
+    upload.page.route("**/publish/publish*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=FORM))
+    upload.page.goto = Mock(wraps=upload.page.goto)
+    assert upload._fast_open_publish_page()
+    upload.page.goto.assert_called_once()
+
+
+def test_popup_belongs_to_publishing_page(upload):
+    opener = upload.page
+    opener.context.route("**/publish/publish*", lambda route: route.fulfill(
+        content_type="text/html; charset=utf-8", body=FORM))
+    upload._fast_open_publish_page = Mock(return_value=False)
+    upload.human.navigate = lambda url: opener.set_content("""
+        <button class=reds-mask>关闭</button>
+        <a target=_blank href="/publish/publish?source=official">发布笔记</a>
+    """)
+    click = upload.human.click
+
+    def open_unrelated_tab(target, reason):
+        if reason == "主站发布按钮":
+            other = opener.context.new_page()
+            other.goto("https://creator.xiaohongshu.com/publish/publish?source=other")
+            opener.bring_to_front()
+        click(target, reason=reason)
+
+    upload.human.click = open_unrelated_tab
+    result = upload.step1_open_publish_page()
+    assert result["success"], result
+    assert upload.page.opener() == opener
+    assert upload.page.url.endswith("?source=official")
+
+
+def test_popup_no_repeat_click(upload):
+    upload._fast_open_publish_page = Mock(return_value=False)
+    upload.human.navigate = lambda url: upload.page.set_content("""
+        <button class=reds-mask>关闭</button>
+        <a target=_blank href="/publish/publish?source=official">发布笔记</a>
+    """)
+    upload.human.click = Mock(side_effect=[None, RuntimeError("打开失败"), RuntimeError("不应重复")])
+    result = upload.step1_open_publish_page()
+    assert not result["success"]
+    assert upload.human.click.call_count == 2  # 关闭遮罩、单击发布入口
+
+
+@pytest.mark.parametrize("where", ["existing", "redirect", "popup"])
+def test_verification_stops_navigation(upload, where):
+    opener = upload.page
+    captcha = FORM + '<div class=slide-verify>需要验证</div>'
+    opener.context.route("**/publish/publish*", lambda route: route.fulfill(
+        content_type="text/html; charset=utf-8", body=captcha))
+    opener.goto = Mock(wraps=opener.goto)
+    upload.human.navigate = Mock(side_effect=AssertionError("不应再次导航"))
+    if where == "existing":
+        opener.set_content(captcha)
+    elif where == "popup":
+        upload._fast_open_publish_page = Mock(return_value=False)
+        upload.human.navigate = Mock(side_effect=lambda url: opener.set_content("""
+            <button class=reds-mask>关闭</button>
+            <a target=_blank href="/publish/publish?source=official">发布笔记</a>
+        """))
+    result = upload.step1_open_publish_page()
+    assert not result["success"] and result["need_manual_login"]
+    assert opener.goto.call_count == int(where == "redirect")
+    assert upload.human.navigate.call_count == int(where == "popup")
+
+
 def test_switch_ignores_offscreen_and_covered_tabs_and_stale_video_active(upload, images):
     upload.page.set_content(FORM)
     chosen = []

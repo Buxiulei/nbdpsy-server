@@ -14,13 +14,13 @@
 - 安全:payload 不存明文 cookie,execute 时从账号行重新解密。
 """
 
-import asyncio
 import os
 from datetime import datetime, timezone
 
 from loguru import logger
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.creator_export import CreatorExportError, export_notes
 from app.browser.sync_client import SyncClient
@@ -90,8 +90,8 @@ async def execute(account_id: int, payload: dict) -> dict:
         async with account_locks.get(account_id):
             # 全局浏览器并发闸:封顶总 camoufox 数,超出排队(仅罩浏览器段,不含落库)。
             async with browser_slot():
-                rows = await asyncio.to_thread(
-                    _export_sync, account_id, cookies, download_dir, ts
+                rows = await run_browser(
+                    "note_export", _export_sync, account_id, cookies, download_dir, ts
                 )
             # 导出成功才落库:用 get_session()(测试对 async_session monkeypatch 生效)。
             async with get_session() as session:
@@ -111,9 +111,9 @@ def _export_sync(
 ) -> list[dict]:
     """同一线程内:建 SyncClient → start 建登录态 page → export_notes 导出 → stop 收尾。
 
-    纯 sync,由 execute 经 asyncio.to_thread 调用(严格单线程建 client→操作→stop)。
+    由 execute 通过 run_browser 在账号窗口线程内执行。
     start 失败或导出失败均抛 CreatorExportError(reason 说明),由上层收成 error 结果。
-    stop 在 finally 收尾:即便导出抛异常也关闭浏览器,不泄漏 camoufox 进程。
+    finally 中调用 stop，常驻模式下把窗口交还给账号管理器。
     """
     client = SyncClient(account_id, cookies, block_images=True)  # 导出纯只读,拦图省内存
     try:

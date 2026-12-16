@@ -5,6 +5,8 @@ import sys
 import time
 from pathlib import Path
 
+from app.browser.account_window import current_window
+
 _MOD = "Meta" if sys.platform == "darwin" else "Control"
 _LOCK = Path.home() / ".cache" / "nbdpsy" / "keyboard" / "clipboard.lock"
 _LOCK_TIMEOUT = 5.0
@@ -97,7 +99,9 @@ def _copy(source, field):
     box = source.locator("#" + field).bounding_box(timeout=2000)
     if not box:
         raise RuntimeError("复制页文本框不可见")
-    source.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    source.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    source.mouse.down()
+    source.mouse.up()
     if not source.evaluate("id => document.activeElement.id === id", field):
         raise RuntimeError("复制页焦点已改变")
     source.keyboard.press(f"{_MOD}+a")
@@ -126,7 +130,9 @@ def paste_text(page, text: str) -> None:
                 time.sleep(0.025)
                 if time.monotonic() >= deadline:
                     raise RuntimeError("等待剪贴板锁超时")
-            source = page.context.new_page()
+            window = current_window()
+            source = window.clipboard_page(page) if window else page.context.new_page()
+            cleared = False
             try:
                 source.set_content(_source_html(text))
                 source.evaluate(_VERIFY_COPY)
@@ -145,8 +151,13 @@ def paste_text(page, text: str) -> None:
                         raise RuntimeError("粘贴被阻止或目标不匹配")
                 finally:
                     _copy(source, "clear")
+                if window and source.url == "about:blank":
+                    # 用新文档清掉文本、监听器和旧的剪贴板事件引用。
+                    source.goto("about:blank", wait_until="commit", timeout=3000)
+                    cleared = True
             finally:
-                source.close()
+                if not cleared:
+                    source.close()
                 page.bring_to_front()
     finally:
         target.dispose()

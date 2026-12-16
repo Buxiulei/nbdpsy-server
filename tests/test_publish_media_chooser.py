@@ -68,6 +68,27 @@ PODCAST = CLICKS + """
 """
 
 
+@pytest.mark.parametrize("media", ["video", "audio"])
+@pytest.mark.parametrize("stale", ["editor", "files", "verification"])
+def test_upload_rejects_prior_editor_or_files(media_task, media_paths, media, stale):
+    task, choosers = media_task
+    html = VIDEO if media == "video" else PODCAST
+    if stale == "editor":
+        html += '<input placeholder="填写标题" value="旧草稿">'
+    if stale == "verification":
+        html += '<div class=slide-verify>验证</div>'
+    task.page.set_content(html)
+    if stale == "files":
+        task.page.locator("#" + media).set_input_files(media_paths[media])
+    upload = task.step2v_upload_video if media == "video" else task.step2a_upload_audio
+    result = upload(media_paths[media])
+    assert not result["success"]
+    if stale == "verification":
+        assert result["need_manual_login"]
+    assert not choosers
+    assert not task.page.evaluate("clicks")
+
+
 def test_video_uses_visible_chooser(media_task, media_paths):
     task, choosers = media_task
     task.page.set_content(VIDEO)

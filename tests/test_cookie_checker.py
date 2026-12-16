@@ -106,6 +106,20 @@ async def test_check_once_only_valid_and_writes_back(smk, monkeypatch):
         assert iv.cookie_status == "invalid"  # 未被巡检,保持原状
 
 
+async def test_worker_patrol_enqueues_once_without_opening_browser(smk, monkeypatch):
+    account_id = await _add_account(smk, "巡检", "valid", [{"name": "c", "value": "secret"}])
+    await _add_account(smk, "停用", "restricted", [{"name": "b", "value": "secret"}])
+    await _add_account(smk, "空号", "valid")
+    monkeypatch.setenv("NBDPSY_ROLE", "worker")
+    monkeypatch.setattr(checker_mod, "_run_check_with_watchdog", lambda *_: pytest.fail("不应直接检测"))
+    checker = CookieChecker(smk, interval=999, account_gap=0)
+    assert await checker.check_once() == 1
+    assert await checker.check_once() == 0
+    row, = await _jobs(smk, "cookie_check")
+    assert (row.account_id, row.status, row.operator_id) == (account_id, "queued", 0)
+    assert json.loads(row.payload) == {"patrol": True}
+
+
 async def test_check_account_holds_lock_during_browser(smk, monkeypatch):
     """周期巡检持账号锁跑浏览器段:check_login_once 被调时同号锁必须已持有,
     使孤儿回收 reaper 视其"有主"不误杀,且与同号 publish/手动检测/导出串行防 profile 争用。"""

@@ -18,6 +18,33 @@ def browser():
         yield browser
 
 
+def test_resident_copy_page(browser, monkeypatch):
+    from types import SimpleNamespace
+    from app.browser.account_window import Window
+
+    window = Window(-1, None)
+    with browser.new_context(offline=True) as context:
+        window.owner = SimpleNamespace(context=context)
+        window.home = context.new_page()
+        window.role = "publish"
+        page = context.new_page()
+        page.set_content("<textarea></textarea>")
+        target = page.locator("textarea")
+        monkeypatch.setattr(keyboard_paste, "current_window", lambda: window)
+        target.click()
+        for text in ("第一段", "第二段"):
+            paste_text(page, text)
+            source, _ = window.tabs["_clipboard"]
+            assert source.url == "about:blank" and not source.locator("textarea").count()
+            assert source.evaluate("typeof window.copied") == "undefined"
+            assert len(context.pages) == 3
+            if text == "第一段":
+                first = source
+            assert source is first
+        assert target.input_value() == "第一段第二段"
+    window.worker.shutdown()
+
+
 @pytest.mark.parametrize("editor", ["<textarea></textarea>", '<div contenteditable="true"></div>'])
 def test_keyboard_paste_round_trip(browser, editor):
     with browser.new_context(offline=True) as context:

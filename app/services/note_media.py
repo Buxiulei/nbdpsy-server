@@ -15,7 +15,6 @@
 纯只读 + 按行 upsert,故**幂等**(进 ``_IDEMPOTENT_KINDS``,僵死可自动重跑)。
 """
 
-import asyncio
 import json
 from datetime import datetime
 
@@ -23,6 +22,7 @@ from loguru import logger
 from sqlalchemy import select
 
 from app.browser.account_locks import account_locks
+from app.browser.account_window import run_browser
 from app.browser.browser_gate import browser_slot
 from app.browser.note_media import fetch_note_media
 from app.browser.sync_client import SyncClient
@@ -113,8 +113,8 @@ async def execute(account_id: int, payload: dict) -> dict:
 
         async with account_locks.get(account_id):
             async with browser_slot():
-                results = await asyncio.to_thread(
-                    _fetch_sync, account_id, cookies, targets
+                results = await run_browser(
+                    JOB_KIND, _fetch_sync, account_id, cookies, targets
                 )
         if "error" in results:
             return results

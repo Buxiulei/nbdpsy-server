@@ -330,7 +330,7 @@ def test_publish_claim_race_skips(wdb, monkeypatch):
         aw,
         "_load_publish_job",
         lambda db, jid: dict(
-            id=jid, status="pending", retries=0,
+            id=jid, account_id=account_id, status="pending", retries=0,
             title="t", content="c", images_json="[]", topics_json="[]",
         ),
     )
@@ -424,6 +424,26 @@ def test_publish_exception_does_not_stick(wdb, monkeypatch):
     assert job.next_retry_at is not None
     assert job.started_at is None
     assert "浏览器炸了" in job.error
+
+
+def test_publish_disconnect_after_submit(wdb, monkeypatch):
+    db_path, engine = wdb
+    account = _make_account(engine)
+    job = _make_job(engine, account, video_path="local.mp4")
+
+    def submit(*args, **kwargs):
+        aw.sync_client.before_publish.get()()
+        assert _get_job(engine, job).error == aw._submission_marker()
+        raise RuntimeError("连接中断")
+
+    monkeypatch.setattr(aw.sync_client, "publish_once", submit)
+    with aw.resident_windows(account):
+        aw.run_publish_job(db_path, account, job)
+    assert aw.sync_client.before_publish.get() is None
+    restored = _get_job(engine, job)
+    assert restored.status == "failed"
+    assert restored.error == aw.SUBMISSION_UNCERTAIN_ERROR
+    assert restored.retries == 0
 
 
 def test_publish_apply_failure_finally_requeues(wdb, monkeypatch):

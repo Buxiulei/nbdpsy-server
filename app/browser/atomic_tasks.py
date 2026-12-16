@@ -20,6 +20,7 @@
 import re
 import time
 import os
+from contextlib import ExitStack, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -339,6 +340,15 @@ def go_publish_enabled(button_state: dict) -> bool:
 _go_publish_enabled = go_publish_enabled
 
 
+def _needs_verification(page: Page) -> bool:
+    """发布和编辑遇到平台验证页均应停止，不能走登录重试。"""
+    return bool(page.evaluate("""() =>
+        /captcha|sec_tbc/i.test(location.href) ||
+        [...document.querySelectorAll('div.nc_wrapper, .nc-container, .slide-verify, iframe[src*="captcha"]')]
+            .some(el => el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true}))
+    """))
+
+
 def _find_button_by_text(page, texts) -> Optional[ElementHandle]:
     """按文案精确匹配找一颗 ``<button>``;找不到返回 None。
 
@@ -554,22 +564,28 @@ class XHSPublishAtomicTasks:
 
     # ==================== 步骤1: 打开发布页面 ====================
 
-    def _fast_open_publish_page(self) -> bool:
-        """Fast-path:直连 creator 发布页,上传区就绪即成功;否则 False 交慢路径兜底。
+    def _is_clean_upload_page(self) -> bool:
+        # 已选文件尚未转成预览时也不能复用，防止上一个任务的素材混入新笔记。
+        return not self._check_edit_page_loaded() and not self.page.evaluate("""() => {
+            const visible = el => el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
+            return [...document.querySelectorAll('input[type=file]')].some(el => el.files.length) ||
+                !!document.querySelector('.img-list .img-container') ||
+                [...document.querySelectorAll('[contenteditable=true], [role=dialog], .audio-upload-modal, ' +
+                    '.cover-container img[src], .cover-container video[src], xhs-publish-btn, .sso-login-wrapper'
+                )].some(visible);
+        }""")
 
-        提速依据(2026-07-25):start() 已在 explore 验证登录,且 cookie 双域注入
-        (normalize_cookies_for_injection 含 .xiaohongshu.com + creator 子域)已让
-        creator 子域带登录态,故绝大多数情况可直接 goto 发布页秒进——**跳过慢路径的
-        explore 重导航 + 8×2s 弹窗串行探测 + 开新窗口 + SSO 认证轮询(合计 ~25s)**。
-        判据用 ``input[type='file']``(发布页必有、登录页必无,比宽泛 upload 类可靠):
-        就绪即登录态生效;落到 /login 或 8s 内上传区未现 → 回退慢路径(cookie 未覆盖
-        creator / 需 SSO / 风控),最坏退化到原状,不会更糟。
-        """
+    def _fast_open_publish_page(self) -> bool:
+        """优先复用默认上传区，否则在原标签打开发布页。交由上层判断是否需要 SSO。"""
+        url = "https://creator.xiaohongshu.com/publish/publish?source=official"
         try:
-            self.page.goto(
-                "https://creator.xiaohongshu.com/publish/publish?source=official",
-                wait_until="domcontentloaded", timeout=30000,
-            )
+            # 仅复用已就绪的默认上传页。编辑器、非默认媒体模式及残留草稿重新导航。
+            if (self._check_upload_area_exists() and self._is_clean_upload_page()
+                    and self.page.locator('.creator-tab.active:visible').count() == 1
+                    and self.page.locator('.creator-tab.active:has-text("上传视频"):visible').count()
+                    and self.page.locator(':text-is("上传图文"):visible').count()):
+                return True
+            self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
         except Exception as e:
             logger.info(f"[fast-path] goto 发布页异常,回退慢路径: {e}")
             return False
@@ -581,260 +597,88 @@ class XHSPublishAtomicTasks:
         deadline = time.monotonic() + 12.0
         while time.monotonic() < deadline:
             url = (self.page.url or "").lower()
-            if "login" in url:
-                logger.info("[fast-path] 落到登录页,回退慢路径")
+            if "login" in url or _needs_verification(self.page):
                 return False
             try:
-                ready = self.page.evaluate(r"""() => {
-                    if (!document.querySelector("input[type='file']")) return false;
-                    return Array.from(document.querySelectorAll('span,div,a,li')).some(el => {
-                        if (el.textContent.trim() !== '上传图文') return false;
-                        const r = el.getBoundingClientRect();
-                        return r.width > 0 && r.height > 0;
-                    });
-                }""")
-                if ready:
+                if self._check_upload_area_exists() and self.page.locator(':text-is("上传图文"):visible').count():
                     self.human.wait(0.3, 0.7, context="发布页就绪")  # 真人看一眼页面的自然短停顿
                     logger.info("✓ [fast-path] 直达发布页,上传区+图文tab 就绪(跳过慢链路)")
                     return True
             except Exception:
                 pass
-            time.sleep(0.3)
+            self.page.wait_for_timeout(300)
         logger.info("[fast-path] 12s 内发布页未就绪,回退慢路径")
         return False
 
     def step1_open_publish_page(self) -> Dict[str, Any]:
-        """步骤1: 打开发布页面。
-
-        策略:**先走 fast-path 直连 creator 发布页**(双域 cookie 带登录态,~3-5s 秒进);
-        失败才回退慢路径——访问主站探索页,点击右上角「发布笔记」link 进入创作中心(会打开
-        新窗口并触发 SSO 自动认证);SSO 失败时回主站再走一次 SSO 入口,仍失败则
-        返回 ``need_manual_login=True``(独立信号,见 §6.4 坑#6)。
-        """
+        """复用发布标签或在当前标签直达，需 SSO 时只点击一次主站的发布入口。"""
         self.current_step = 1
-        logger.info("=" * 60)
-        logger.info("步骤1: 打开发布页面")
-        logger.info("=" * 60)
-
+        manual = {"success": False, "need_manual_login": True,
+                  "error": "创作中心需要登录或安全验证，请先人工处理"}
         try:
-            # 1.0 Fast-path:直连发布页(双域 cookie 已带登录态),成功即跳过整条慢链路
-            if self._fast_open_publish_page():
+            if _needs_verification(self.page):
+                return manual
+            ready = self._fast_open_publish_page()
+            if _needs_verification(self.page):
+                return manual
+            if ready:
                 self._take_screenshot("02_fast_publish_page")
                 return {"success": True, "url": self.page.url}
-            logger.info("fast-path 未命中,回退传统慢路径(explore→点发布→SSO)...")
 
-            # 1.1 访问主站探索页,验证登录状态
-            logger.info("1.1 访问小红书探索页,验证登录状态...")
             self.human.navigate("https://www.xiaohongshu.com/explore")
-            self.page.wait_for_selector("body", timeout=5000, state="visible")
+            if _needs_verification(self.page) or "login" in self.page.url.lower():
+                return manual
             self._take_screenshot("01_explore_page")
 
-            main_url = self.page.url
-            if "login" in main_url.lower():
-                return {
-                    "success": False,
-                    "error": "主站未登录,Cookie可能已失效",
-                    "screenshot": self._take_screenshot("01_main_not_logged_in"),
-                }
-            logger.info("✓ 主站已登录")
+            # 验证页不能尝试关遮罩。普通弹窗只点可见且唯一的关闭按钮。
+            close = self.page.locator(
+                'button.reds-mask:text-is("关闭"):visible, [role=dialog] button:text-is("关闭"):visible, '
+                '[role=dialog] [aria-label="关闭"]:visible, .modal-close:visible'
+            )
+            with ExitStack() as handles:
+                if close.count() == 1:
+                    button = close.element_handle(timeout=1500)
+                    handles.callback(button.dispose)
+                    self.human.click(button, reason="关闭弹窗")
+                    self.human.wait(0.5, 1.0, context="弹窗关闭后")
 
-            # 1.2 关闭可能的弹窗
-            logger.info("1.2 检查并关闭可能的弹窗...")
-            try:
-                close_button_selectors = [
-                    '.reds-mask',
-                    '[aria-label="关闭"]',
-                    '[aria-label="Close"]',
-                    '.close-button',
-                    '.modal-close',
-                    'button:has-text("关闭")',
-                    'button:has-text("取消")',
-                    'svg[class*="close"]',
-                ]
-                for selector in close_button_selectors:
-                    try:
-                        close_btn = self.page.wait_for_selector(selector, timeout=2000, state="visible")
-                        if close_btn:
-                            logger.info(f"找到弹窗,点击关闭: {selector}")
-                            self.human.click(close_btn, reason=f"关闭弹窗 {selector}")
-                            self.human.wait(0.5, 1.0, context="弹窗关闭后")
-                            break
-                    except Exception:
-                        continue
-            except Exception:
-                logger.info("没有发现弹窗,继续...")
-
-            # 1.3 查找并点击「发布」按钮
-            # explore 页右上角本身就有「发布笔记」link(指向 creator.xiaohongshu.com/publish/publish),
-            # 直接点它保留 SSO 跳转新窗口创作中心。禁跳 /user/profile/me(触发风控强制扫码)。
-            logger.info("1.3 查找并点击'发布'按钮...")
-            publish_button_selectors = [
-                'a:has-text("发布笔记")',
-                'a:has-text("发布")',
-                'a[href*="creator.xiaohongshu.com"]',
-                'a[href*="/publish"]',
-                'button:has-text("发布笔记")',
-                'button:has-text("发布")',
-                '.publish-button',
-                '[data-v-*]:has-text("发布")',
-                'svg[class*="publish"]',
-                '[aria-label*="发布"]',
-                '[class*="publish-btn"]',
-                '[class*="create-btn"]',
-            ]
-
-            publish_button = None
-            for selector in publish_button_selectors:
-                try:
-                    publish_button = self.page.wait_for_selector(selector, timeout=3000, state="visible")
-                    if publish_button:
-                        logger.info(f"✓ 找到发布按钮: {selector}")
-                        break
-                except Exception:
-                    continue
-
-            if not publish_button:
-                logger.warning("未找到发布按钮,尝试直接访问创作中心...")
-                self.page.goto("https://creator.xiaohongshu.com/publish/publish", wait_until="domcontentloaded", timeout=60000)
-            else:
-                logger.info("点击发布按钮(会打开新窗口)...")
-                context = self.page.context
-                with context.expect_page() as new_page_info:
-                    try:
-                        self.human.click(publish_button, reason="主站发布按钮")
-                    except Exception as e:
-                        logger.warning(f"拟人化点击失败: {e}")
-                        logger.info("尝试再次点击...")
-                        self.human.click(publish_button, reason="降级-主站发布")
-
-                new_page = new_page_info.value
-                logger.info("✓ 检测到新窗口打开")
-                new_page.wait_for_load_state("domcontentloaded", timeout=60000)
-
-                # 切换到新页面(同步更新拟人化操作层的 page 引用)
-                self.page = new_page
-                self.human.page = new_page
-                # 换窗后复位虚拟光标:置 None 让下一次移动从新页的合理起点起步,
-                # 避免沿用旧窗坐标做贝塞尔起点画错轨迹
+                # 多个任务共享 context，只接收当前主站页派生的弹窗。
+                entry = self.page.locator('a[href*="/publish/publish"]:visible')
+                entry.first.wait_for(state="visible", timeout=8000)
+                if _needs_verification(self.page):
+                    return manual
+                if entry.count() != 1:
+                    return {"success": False, "error": "主站发布入口不唯一，未点击"}
+                link = entry.element_handle(timeout=1500)
+                handles.callback(link.dispose)
+                target = urlsplit(link.evaluate("el => el.href"))
+                if (target.scheme != "https" or target.netloc != "creator.xiaohongshu.com"
+                        or target.path.rstrip("/") != "/publish/publish"):
+                    return {"success": False, "error": "主站发布链接目标异常，未点击"}
+                with self.page.expect_popup(timeout=15000) as popup:
+                    self.human.click(link, reason="主站发布按钮")
+                self.page = self.human.page = popup.value
                 self.human.last_mouse_pos = None
-                logger.info("✓ 已切换到新窗口")
 
-                # 等待页面稳定并监控 URL 变化
-                # 流程:初始URL(/publish/publish) -> 登录页(/login) -> 自动认证(10-15秒) -> 发布页
-                logger.info("等待页面加载和自动认证完成...")
-                try:
-                    logger.info("等待URL稳定在发布页...")
-                    self.page.wait_for_url("**/publish/publish**", timeout=30000)
-                    logger.info("✓ URL已匹配发布页模式")
-                    self.page.wait_for_load_state("domcontentloaded", timeout=10000)
-
-                    final_url = self.page.url
-                    logger.info(f"最终URL: {final_url}")
-
-                    if "login" in final_url.lower():
-                        logger.warning("⚠️ 页面重定向到登录页,等待自动认证...")
-                        for i in range(15):
-                            self.human.wait(0.8, 1.5, context="SSO等待")
-                            current_url = self.page.url
-                            if "login" not in current_url.lower():
-                                logger.info(f"✓ 自动认证完成,当前URL: {current_url}")
-                                final_url = current_url
-                                break
-                            if (i + 1) % 5 == 0:
-                                logger.info(f"等待自动认证... ({i+1}/15秒)")
-                        else:
-                            logger.error("❌ 等待15秒后仍未完成自动认证")
-                except Exception as e:
-                    logger.warning(f"等待URL时出错: {e}")
-                    final_url = self.page.url
-                    logger.info(f"当前URL: {final_url}")
-
-            self._take_screenshot("02_after_click_publish")
-
-            # 1.3 验证是否进入创作中心发布页面
-            logger.info("1.3 验证是否进入创作中心发布页面...")
-            final_url = self.page.url
-
-            # 1.3.1 检查页面内容是否为登录表单(creator 域 SSO 失败时 URL 不变但显示登录页)
-            self.human.wait(2.0, 4.0, context="页面渲染")
-            is_login_page = False
-            try:
-                login_form = self.page.query_selector('input[placeholder*="手机号"], input[type="tel"], button:has-text("登录"), .login-container, [class*="login-form"]')
-                if login_form:
-                    is_login_page = True
-                    logger.warning("⚠️ 检测到页面为登录表单(URL 未变但实际是登录页)")
-            except Exception:
-                pass
-
-            # 1.4 检查是否成功进入创作中心
-            if "login" in final_url.lower() or is_login_page:
-                logger.warning("⚠️ 创作中心未登录,尝试通过主站 SSO 自动认证...")
-                try:
-                    self.page.goto("https://www.xiaohongshu.com/explore", wait_until="domcontentloaded", timeout=30000)
-                    self.human.wait(1.5, 3.0, context="SSO导航")
-                    self.page.goto("https://creator.xiaohongshu.com/creator/home", wait_until="domcontentloaded", timeout=60000)
-                    self.human.wait(4.0, 6.0, context="SSO认证")
-
-                    sso_url = self.page.url
-                    logger.info(f"SSO 重试后 URL: {sso_url}")
-                    self._take_screenshot("02_sso_retry")
-
-                    sso_login_form = self.page.query_selector('input[placeholder*="手机号"], input[type="tel"], button:has-text("登录")')
-                    if sso_login_form or "login" in sso_url.lower():
-                        logger.error("❌ SSO 自动认证失败,创作中心需要手动登录")
-                        return {
-                            "success": False,
-                            "error": "创作中心未登录,请使用远程浏览器手动登录一次",
-                            "screenshot": self._take_screenshot("02_creator_not_logged_in"),
-                            "need_manual_login": True,
-                        }
-
-                    logger.info("✓ SSO 认证成功,跳转到发布页...")
-                    self.page.goto("https://creator.xiaohongshu.com/publish/publish?source=official", wait_until="domcontentloaded", timeout=30000)
-                    self.human.wait(2.0, 4.0, context="发布页加载")
-                    final_url = self.page.url
-                except Exception as sso_err:
-                    logger.error(f"SSO 重试失败: {sso_err}")
-                    return {
-                        "success": False,
-                        "error": "创作中心未登录,请使用远程浏览器手动登录一次",
-                        "screenshot": self._take_screenshot("02_creator_not_logged_in"),
-                        "need_manual_login": True,
-                    }
-
-            # 1.5 验证是否成功打开发布页面
-            if "creator.xiaohongshu.com" in final_url and ("publish" in final_url or self._check_upload_area_exists()):
-                logger.info("✓ 成功进入创作中心发布页面")
-                return {"success": True, "url": final_url}
-            else:
-                logger.warning(f"未能确认是否进入发布页面,当前URL: {final_url}")
-                logger.info("尝试直接访问发布页面...")
-                self.page.goto("https://creator.xiaohongshu.com/publish/publish", wait_until="domcontentloaded", timeout=30000)
-                self.human.wait(2.0, 4.0, context="页面加载")
-
-                final_url = self._wait_for_stable_url(timeout=5)
-                self._take_screenshot("03_direct_access")
-
-                if "login" in final_url.lower():
-                    return {
-                        "success": False,
-                        "error": "无法访问创作中心发布页面",
-                        "screenshot": self._take_screenshot("03_access_failed"),
-                        "need_manual_login": True,
-                    }
-
-                if "publish" in final_url or self._check_upload_area_exists():
-                    logger.info("✓ 直接访问成功")
-                    return {"success": True, "url": final_url}
-                else:
-                    return {
-                        "success": False,
-                        "error": "未能打开发布页面",
-                        "url": final_url,
-                        "screenshot": self._take_screenshot("03_failed_to_open"),
-                    }
-
+            # SSO 自行跳转，出现验证提示就停止，不再次点击或重复访问登录入口。
+            self.page.wait_for_load_state("domcontentloaded", timeout=30000)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if _needs_verification(self.page):
+                    return manual
+                if self._check_upload_area_exists():
+                    self._wait_for_stable_url(timeout=3)
+                    if _needs_verification(self.page):
+                        return manual
+                    if self._check_upload_area_exists():
+                        self._take_screenshot("02_after_click_publish")
+                        return {"success": True, "url": self.page.url}
+                self.page.wait_for_timeout(250)
+            return manual
         except Exception as e:
+            with suppress(Exception):
+                if _needs_verification(self.page):
+                    return manual
             logger.error(f"打开发布页面失败: {e}")
             return {
                 "success": False,
@@ -843,20 +687,11 @@ class XHSPublishAtomicTasks:
             }
 
     def _check_upload_area_exists(self) -> bool:
-        """检查上传区域是否存在。"""
-        upload_selectors = [
-            "input[type='file']",
-            ".upload-wrapper",
-            ".upload-area",
-            "[class*='upload']",
-        ]
-        for selector in upload_selectors:
-            try:
-                if self.page.query_selector_all(selector):
-                    return True
-            except Exception:
-                continue
-        return False
+        """不把其他页面的头像、附件或编辑器上传控件当作新建笔记入口。"""
+        url = urlsplit(self.page.url)
+        return (url.scheme == "https" and url.netloc == "creator.xiaohongshu.com"
+                and url.path.rstrip("/") == "/publish/publish"
+                and self.page.locator('input[type=file]:enabled').count() > 0)
 
     # ==================== 步骤2: 上传图片 ====================
 
@@ -883,7 +718,9 @@ class XHSPublishAtomicTasks:
                     }
 
             self._take_screenshot("03_before_upload")
-            if not self._ensure_image_mode():
+            if _needs_verification(self.page):
+                return {"success": False, "need_manual_login": True, "error": "上传图片前需要人工验证"}
+            if not self._is_clean_upload_page() or not self._ensure_image_mode():
                 return {
                     "success": False,
                     "error": "未确认进入空白的图文上传区，已停止上传",
@@ -891,14 +728,15 @@ class XHSPublishAtomicTasks:
                 }
 
             # 切换后重新确认目标，只接受该控件的可见入口打开的文件选择器。
-            upload = self._image_upload_input()
-            if not upload or (len(image_paths) > 1 and upload.get_attribute("multiple") is None):
-                return {
-                    "success": False,
-                    "error": "未找到可接收本次图片的上传控件",
-                    "screenshot": self._take_screenshot("03_02_no_file_input"),
-                }
-            choose_files(self.page, self.human, upload, image_paths)
+            with ExitStack() as handles:
+                upload = self._image_upload_input(handles)
+                if not upload or (len(image_paths) > 1 and upload.get_attribute("multiple") is None):
+                    return {
+                        "success": False,
+                        "error": "未找到可接收本次图片的上传控件",
+                        "screenshot": self._take_screenshot("03_02_no_file_input"),
+                    }
+                choose_files(self.page, self.human, upload, image_paths)
 
             # 页面还有头像、推荐图等 CDN 图片。只计算图片编辑区已解码的预览。
             for _ in range(15):
@@ -1030,17 +868,21 @@ class XHSPublishAtomicTasks:
 
     def _check_edit_page_loaded(self) -> bool:
         """视频页也可能保留隐藏标题框或搜索框，只认当前可见的笔记标题。"""
-        return self.page.query_selector(
+        title = self.page.query_selector(
             ':is(input[placeholder*="标题"], textarea[placeholder*="标题"], input.title-input)'
             ':visible:not([type=search], [role=searchbox], [placeholder*="搜索"], '
             '[data-placeholder*="搜索"], [aria-hidden=true] *, [role=search] *)'
-        ) is not None
+        )
+        if title is None:
+            return False
+        title.dispose()
+        return True
 
-    def _image_upload_input(self) -> Optional[ElementHandle]:
+    def _image_upload_input(self, handles: ExitStack) -> Optional[ElementHandle]:
         """只接受上传区唯一的图片通道，不把视频、附件或已有草稿当成新图文。"""
         if not self.page.url.startswith("https://creator.xiaohongshu.com/publish/publish"):
             return None
-        if self._check_edit_page_loaded() or self.page.query_selector(".img-list .img-container"):
+        if self._check_edit_page_loaded() or self.page.locator(".img-list .img-container").count():
             return None
 
         # 新版切换后旧的「上传视频」仍可能带 active，图片扩展名才是可靠判据。
@@ -1049,6 +891,8 @@ class XHSPublishAtomicTasks:
             '.drag-over:visible input[type=file]:enabled, '
             'input.upload-input[type=file]:enabled:not(.drag-over *)'
         )
+        for field in inputs:
+            handles.callback(field.dispose)
         candidates = []
         for field in inputs:
             if not field.evaluate("""el => {
@@ -1074,7 +918,8 @@ class XHSPublishAtomicTasks:
 
     def _image_mode_ready(self) -> bool:
         """已存在可用的图片上传控件才算切换成功。"""
-        return self._image_upload_input() is not None
+        with ExitStack() as handles:
+            return self._image_upload_input(handles) is not None
 
     def _click_image_text_tab(self) -> bool:
         """只点唯一命中的页签。需要滚轮时，滚动后重新核实唯一性和原节点。"""
@@ -1091,32 +936,36 @@ class XHSPublishAtomicTasks:
             const hit = document.elementFromPoint(x, y);
             return (hit === tab || el.contains(hit)) ? [x,y] : null;
         }"""
-        scrolled = None
-        for _ in range(2):
-            hits, outside = [], []
-            for tab in tabs.element_handles():
-                point = tab.evaluate(probe)
-                if point == "scroll":
-                    outside.append(tab)
-                elif point:
-                    hits.append((tab, point))
-            # 竖向屏外的同名入口仍可能是真页签，滚动前后都必须只有一个候选。
-            if len(hits) + len(outside) != 1:
-                return False
-            if hits:
-                tab, point = hits[0]
-                if scrolled and not tab.evaluate("(el, old) => el === old", scrolled):
+        with ExitStack() as handles:
+            scrolled = None
+            for _ in range(2):
+                hits, outside = [], []
+                candidates = tabs.element_handles()
+                for tab in candidates:
+                    handles.callback(tab.dispose)
+                for tab in candidates:
+                    point = tab.evaluate(probe)
+                    if point == "scroll":
+                        outside.append(tab)
+                    elif point:
+                        hits.append((tab, point))
+                # 竖向屏外的同名入口仍可能是真页签，滚动前后都必须只有一个候选。
+                if len(hits) + len(outside) != 1:
                     return False
-                self.human.click(tuple(point), reason="上传图文")
-                return True
-            if scrolled:
-                return False
-            scrolled = outside[0]
-            try:
-                self.human.scroll_to_element(scrolled)
-            except RuntimeError:
-                return False
-        return False
+                if hits:
+                    tab, point = hits[0]
+                    if scrolled and not tab.evaluate("(el, old) => el === old", scrolled):
+                        return False
+                    self.human.click(tuple(point), reason="上传图文")
+                    return True
+                if scrolled:
+                    return False
+                scrolled = outside[0]
+                try:
+                    self.human.scroll_to_element(scrolled)
+                except RuntimeError:
+                    return False
+            return False
 
     def _ensure_image_mode(self, tries: int = 4) -> bool:
         """等待异步切换完成，不通过重载 URL 离开正在编辑的笔记。"""
@@ -1125,7 +974,7 @@ class XHSPublishAtomicTasks:
                 return False
             if self._image_mode_ready():
                 return True
-            if self._check_edit_page_loaded() or self.page.query_selector(".img-list .img-container"):
+            if self._check_edit_page_loaded() or self.page.locator(".img-list .img-container").count():
                 return False
             if self._click_image_text_tab():
                 self.page.wait_for_timeout(200)
@@ -1179,6 +1028,10 @@ class XHSPublishAtomicTasks:
 
         try:
             self._take_screenshot("03_before_video_upload")
+            if _needs_verification(self.page):
+                return {"success": False, "need_manual_login": True, "error": "上传视频前需要人工验证"}
+            if not self._is_clean_upload_page():
+                return {"success": False, "error": "发布页存在旧素材或编辑内容，已停止上传视频"}
             extension = Path(video_path).suffix.lower()
             if extension not in XHS_VIDEO_EXTENSIONS:
                 return {"success": False, "error": "不支持的视频文件格式"}
@@ -1194,11 +1047,14 @@ class XHSPublishAtomicTasks:
                     "error": "未找到视频上传 input 元素",
                     "screenshot": self._take_screenshot("03_no_video_file_input"),
                 }
-            accept = (upload_input.get_attribute("accept") or "").lower()
-            tokens = {token.strip() for token in accept.split(",")}
-            if extension not in tokens and not any(token.startswith("video/") for token in tokens):
-                return {"success": False, "error": "无法确认视频上传 input，已停止上传"}
-            choose_files(self.page, self.human, upload_input, [video_path])
+            try:
+                accept = (upload_input.get_attribute("accept") or "").lower()
+                tokens = {token.strip() for token in accept.split(",")}
+                if extension not in tokens and not any(token.startswith("video/") for token in tokens):
+                    return {"success": False, "error": "无法确认视频上传 input，已停止上传"}
+                choose_files(self.page, self.human, upload_input, [video_path])
+            finally:
+                upload_input.dispose()
             if self.page.query_selector(self._UPLOAD_ERROR):
                 return {"success": False, "error": "创作中心提示视频上传失败或转码失败",
                         "observed": self._video_upload_probe(),
@@ -1386,6 +1242,10 @@ class XHSPublishAtomicTasks:
         logger.info("=" * 60)
 
         try:
+            if _needs_verification(self.page):
+                return {"success": False, "need_manual_login": True, "error": "上传音频前需要人工验证"}
+            if not self._is_clean_upload_page():
+                return {"success": False, "error": "发布页存在旧素材或编辑内容，已停止上传音频"}
             if not podcast_page.ensure_podcast_tab(self.page, self.human):
                 return {
                     "success": False,
@@ -2379,7 +2239,7 @@ class XHSPublishAtomicTasks:
         return any(k in notice for k in (
             "违反社区规范", "禁止发笔记", "账号异常", "封禁", "已被封", "限制发布", "违规"))
 
-    def _locate_publish_target(self):
+    def _locate_publish_target(self, handles: ExitStack):
         """只定位，不提交。优先精确按钮，闭合组件内只接受唯一的红色按钮区域。"""
         host = self.page.locator("xhs-publish-btn:visible")
         count = host.count()
@@ -2391,6 +2251,8 @@ class XHSPublishAtomicTasks:
             (!el.hasAttribute('submit-text') || el.getAttribute('submit-text').trim() === '发布')
         )"""
         component = host.element_handle(timeout=1000) if count else None
+        if component:
+            handles.callback(component.dispose)
         if component and not component.evaluate(enabled):
             return None
 
@@ -2401,6 +2263,7 @@ class XHSPublishAtomicTasks:
             ):
                 return None
             button = buttons.element_handle(timeout=1000)
+            handles.callback(button.dispose)
             self.human.scroll_to_element(button)
             if (buttons.count() != 1 or not buttons.evaluate("(el, old) => el === old", button)
                     or not button.is_enabled() or not button.evaluate(enabled)
@@ -2444,10 +2307,13 @@ class XHSPublishAtomicTasks:
 
     def step7_click_publish_and_wait(self, max_wait: int = 30) -> Dict[str, Any]:
         """只提交一次。按主框架导航、可见回执判定，未知结果交人工核对。"""
+        if getattr(self, "_submit_attempted", False):
+            return {"success": False, "submission_uncertain": True, "error": "已尝试提交，请人工核对发布状态"}
         self.current_step = 7
         page = self.page
         success_url = None
         submitted = False
+        handles = ExitStack()
         login = page.locator(".sso-login-wrapper:visible, button.beer-login-btn:visible")
 
         # 只处理本次点击后由主框架发起的提交，排除同页上先前请求的迟到回执。
@@ -2489,7 +2355,7 @@ class XHSPublishAtomicTasks:
 
         try:
             current = urlsplit(page.url)
-            if "login" in current.path.lower() or login.count():
+            if "login" in current.path.lower() or login.count() or _needs_verification(page):
                 return {"success": False, "need_manual_login": True, "error": "发布前需要重新登录"}
             if current.hostname != "creator.xiaohongshu.com" or current.path.rstrip("/") != "/publish/publish":
                 return {"success": False, "error": "已离开创作平台发布页，未提交"}
@@ -2501,22 +2367,22 @@ class XHSPublishAtomicTasks:
                 if not gate["ready"]:
                     return {"success": False, "error": f"发布按钮未就绪，未点击：{gate['observed']}"}
 
-            target = self._locate_publish_target()
+            target = self._locate_publish_target(handles)
             if not target:
                 return {"success": False, "error": "未找到唯一可用的发布按钮",
                         "screenshot": self._take_screenshot("12_no_publish_button")}
             if self._check_success_message():
                 return {"success": False, "submission_uncertain": True, "error": "已存在成功提示，请人工核对发布状态"}
 
-            page.on("framenavigated", on_navigation)
-            page.on("request", on_request)
-            page.on("response", on_response)
-            submitted = True
+            for event, listener in (("framenavigated", on_navigation), ("request", on_request), ("response", on_response)):
+                page.on(event, listener)
+                handles.callback(page.remove_listener, event, listener)
+            self._submit_attempted = submitted = True
             self.human.click(target, random_offset=False, reason="确认发布")
             deadline = time.monotonic() + max_wait
             while not success_url and not receipt_id:
                 notice = self._scan_blocking_notice()
-                needs_login = "login" in urlsplit(page.url).path.lower() or login.count()
+                needs_login = "login" in urlsplit(page.url).path.lower() or login.count() or _needs_verification(page)
                 confirmed = self._check_success_message()
                 if success_url or receipt_id:
                     break
@@ -2548,10 +2414,9 @@ class XHSPublishAtomicTasks:
                         "error": f"提交结果未确认，请人工核对：{exc}" if submitted else str(exc),
                         "screenshot": self._take_screenshot("16_exception")}
         finally:
-            if submitted:
-                page.remove_listener("request", on_request)
-                page.remove_listener("response", on_response)
-                page.remove_listener("framenavigated", on_navigation)
+            # 监听注册到一半失败也要撤销。页面关闭时的清理异常不能覆盖提交回执。
+            with suppress(Exception):
+                handles.close()
 
         if success_url or receipt_id:
             self._take_screenshot("16_publish_success")
